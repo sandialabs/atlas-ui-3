@@ -570,6 +570,7 @@ def test_owner_recovery_of_a_damaged_pin_waits_on_the_row_lock_postgresql(pg_url
 
 def test_conversation_save_lock_timeout_postgresql(pg_url):
     from sqlalchemy.exc import DBAPIError
+
     from atlas.modules.chat_history import ConversationRepository
 
     engine = create_engine(pg_url)
