@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-01
+
+### Features
+- **#1251:** Added optional dictation and read-aloud: a microphone button in the message box transcribes speech into an editable draft, and a speaker button on assistant replies plays them with pause, stop and speed controls. Each is off by default and is configured on its own OpenAI-compatible audio endpoint (`FEATURE_AUDIO_STT_ENABLED` / `FEATURE_AUDIO_TTS_ENABLED` and the `AUDIO_STT_*` / `AUDIO_TTS_*` settings); users can show or hide each button in Settings. See `docs/admin/audio-stt-tts.md`.
+- **#1255:** Dictation and read-aloud can now each use their own provider adapter, chosen with `AUDIO_STT_PROVIDER` / `AUDIO_TTS_PROVIDER`: in-process LiteLLM (`litellm`: OpenAI, ElevenLabs, Groq, Deepgram, Mistral, Vertex AI and more, no proxy server), Google Gemini (`gemini`, using `GOOGLE_API_KEY`), native ElevenLabs (`elevenlabs`), or Chat Completions audio models such as `gpt-audio-1.5` (`openai_chat_audio`). The new optional `AUDIO_TTS_INSTRUCTIONS` and `AUDIO_TTS_SPEED` settings are passed where the provider supports them. The default `openai_compatible` provider is unchanged. See `docs/admin/audio-stt-tts.md`. With `openai_chat_audio` (WAV/MP3 uploads only) the browser hides the microphone, since no browser records those formats; `/api/config/shell` now lists `stt.accepted_media_types`. Audio metrics and failure logs carry the provider name.
+
+### Fixes
+- **#1218:** When a run is cancelled because the server lost its coordination service (Redis) for longer than the run lease, the conversation now shows a notice that the response was interrupted and not saved, and the history list marks it Interrupted. The docs now state that such an outage cancels in-flight runs.
+- **#1219:** A browser that reconnects to a replica other than the one running its agent turn no longer gets stuck on "Agent is running": the conversation opens as running instead of returning 404, the page checks the run list every few seconds, and it clears the running state and loads the saved turn when the run ends, including when the owning replica dies. The reconnect resync now retries instead of giving up after one failed read.
+- **#1220:** Agent Runs API idempotency keys are now shared across replicas when Redis run coordination is enabled, so a retry of the same launch through a load balancer returns the original run instead of starting a second one. Keyed requests are refused with a 503 while Redis is unreachable. With Redis coordination, follow-ups and retained listings also work across replicas, and terminal status includes the same end reason.
+- **#1221:** Frames from a launched sub-conversation no longer carry the parent's "Launch Subagent" tool identity, so the child's transcript no longer shows a phantom tool row while it runs, and a nested child's approval request no longer marks its parent sub-conversation as "Needs approval".
+- **#1222:** A parent conversation can read its sub-conversations from any replica: `atlas_get_subagent_runs` and `atlas_get_subagent_result` now find children that are running on, or were launched by, another replica, and finished children after the run records expire or the server restarts, using the shared run records and the saved child conversations. A sub-conversation listed by a replica that does not own it keeps its parent, title and launch origin. Following up on a child (`atlas_follow_up_subagent`) still needs the replica that launched it.
+- **#1223:** The browser now holds a New Chat or conversation switch made while the WebSocket is down and re-sends it on reconnect until the server confirms it, tells the user when it cannot be confirmed, and no longer replays it after the login session ends. Reconnects back off when the upgrade is refused, retry as soon as the network or tab returns, ignore events from replaced sockets, and a dropped elicitation answer, Stop, agent answer or file attach is reported instead of silently lost.
+- **#1225:** A sub-conversation launched into a workspace with an approval-mandatory tool now pauses only on that tool; its other tools run without asking. A message sent to a running sub-conversation is refused with text saying it cannot take messages until it finishes, instead of advice to wait for a next step.
+- **#1244:** After a reconnect, a chat message sent without naming its conversation now starts a new conversation instead of running in, and overwriting, the one the connection was last in. This protects a New Chat that was lost while the connection was down. A client that keeps going in a saved conversation after reconnecting must send its `conversation_id` on every chat message.
+
+### Internal
+- **#1226:** Corrected the multi-replica documentation: stop, steer, approval and auto-approve are routed across replicas (no sticky sessions), `list_runs` does not replay pending approvals, and the per-replica limits, Redis requirements (single logical primary, `noeviction`, failover) and rollout behavior are now documented.
+- **#1253:** Removed the last MCP sampling leftovers (orphaned demo screenshots, an archived sampling test plan, and stale notes in docs and code comments). No behavior change.
+
 ## [0.14.0] - 2026-11-24
 
 ### Features
