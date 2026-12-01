@@ -128,15 +128,22 @@ def _atlas_tools_info(
 
 
 def _all_compliance_level_names(app_settings: Any) -> Optional[List[str]]:
-    """Every configured compliance level, or None when levels are disabled."""
+    """Every configured compliance level, or None when there is no list to give.
+
+    None when levels are disabled, when none are defined, or when they cannot
+    be loaded. Clients read ``all_data_classifications`` first; this list is
+    only an enumeration of it, so an empty list must not stand in for "no
+    classification permitted".
+    """
     if not app_settings.feature_compliance_levels_enabled:
         return None
     try:
         from atlas.core.compliance import get_compliance_manager
-        return get_compliance_manager().get_all_levels()
+        levels = get_compliance_manager().get_all_levels()
     except Exception as e:  # never let level loading break the config payload
         logger.warning("Could not load compliance levels for the atlas server: %s", e)
         return None
+    return list(levels) or None
 
 
 def _add_classification_fields(model_info: Dict[str, Any], model_config: Any) -> None:

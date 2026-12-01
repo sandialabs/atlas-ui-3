@@ -159,7 +159,7 @@ print_result $RC "Focused backend tests"
 
 if [ -d "$PROJECT_ROOT/frontend/node_modules" ]; then
     print_header "Frontend badge tests"
-    (cd "$PROJECT_ROOT/frontend" && npx vitest run src/test/compliance-display.test.js src/test/tools-panel.test.jsx) > "$WORK_DIR/frontend.log" 2>&1
+    (cd "$PROJECT_ROOT/frontend" && npx vitest run src/test/compliance-display.test.js src/test/tools-panel.test.jsx src/test/atlas-server-compliance-filter.test.jsx) > "$WORK_DIR/frontend.log" 2>&1
     RC=$?
     grep -E "Tests +[0-9]" "$WORK_DIR/frontend.log" | tail -1
     print_result $RC "Frontend badge tests"

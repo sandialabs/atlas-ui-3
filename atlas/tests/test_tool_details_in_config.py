@@ -197,6 +197,11 @@ def test_all_compliance_level_names_follows_the_feature_flag(monkeypatch):
     assert _all_compliance_level_names(enabled) == ["Public", "Internal"]
     assert _all_compliance_level_names(disabled) is None
 
+    # No levels defined: no list rather than an empty one, which a client
+    # filtering on the list would read as "permitted for nothing".
+    manager.get_all_levels = lambda: []
+    assert _all_compliance_level_names(enabled) is None
+
     def boom():
         raise RuntimeError("levels unavailable")
 

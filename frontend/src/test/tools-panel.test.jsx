@@ -2016,7 +2016,7 @@ describe('ToolsPanel - built-in atlas server classification badge (#1261)', () =
     )
   }
 
-  it.each([['all'], ['secret']])('shows "All classifications" for atlas (filter %s)', (filter) => {
+  it.each([[null], ['secret']])('shows "All classifications" for atlas (filter %s)', (filter) => {
     renderPanel(filter)
 
     const badges = screen.getAllByTestId('server-classification-badge')
@@ -2028,7 +2028,7 @@ describe('ToolsPanel - built-in atlas server classification badge (#1261)', () =
   })
 
   it('still lists a scoped server by its own classifications', () => {
-    renderPanel('all')
+    renderPanel(null)
 
     const badges = screen.getAllByTestId('server-classification-badge')
     const scoped = badges.find(b => b.textContent === 'Secret')
