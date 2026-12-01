@@ -1,7 +1,7 @@
 """Configuration API routes."""
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends
 
@@ -67,7 +67,11 @@ def _search_config_paths(config_manager, filename):
 
 
 def _atlas_tools_info(
-    *, sleep_enabled: bool, search_enabled: bool, launch_enabled: bool = False
+    *,
+    sleep_enabled: bool,
+    search_enabled: bool,
+    launch_enabled: bool = False,
+    all_classifications: Optional[List[str]] = None,
 ) -> dict:
     """Build the consolidated built-in ``atlas`` server entry for the tools panel.
 
@@ -75,6 +79,9 @@ def _atlas_tools_info(
     pseudo-servers (#855).
     They are one server now; the gated ones simply drop out of the tool list
     when their feature is off, rather than the whole server disappearing.
+
+    ``all_classifications`` is every configured compliance level name, passed
+    only when compliance levels are enabled.
     """
     tool_names = []
     tools_detailed = []
@@ -103,17 +110,33 @@ def _atlas_tools_info(
         "author": "Atlas",
         "short_description": "Built-in ATLAS tools",
         "help_email": "",
-        # The tools-panel compliance filter hides any server with a falsy
-        # compliance_level once a compliance level is selected (strict mode).
-        # Mark the built-in server "Public" for clients that filter on it; the
-        # web UI exempts this server from the filter outright, since Public is
-        # not in the allowlist of the stricter levels. The RAG
-        # *sources* search reads are still compliance-filtered independently in
-        # the RAG panel and at query time, so this does not widen data access.
-        "compliance_level": "Public",
+        # The built-in server runs in-process and is exempt from the
+        # classification policy on both sides (the turn check skips ``atlas_*``
+        # tools; the web UI never filters this server out). Say so instead of
+        # pinning it to one level (issue #1261): it is permitted under every
+        # configured classification. The RAG *sources* that search reads are
+        # still compliance-filtered on their own in the RAG panel and at query
+        # time, so this does not widen data access.
+        "all_data_classifications": True,
+        "compliance_level": None,
+        "allowed_data_classifications": (
+            list(all_classifications) if all_classifications is not None else None
+        ),
         "auth_type": "none",
         "auth_required": False,
     }
+
+
+def _all_compliance_level_names(app_settings: Any) -> Optional[List[str]]:
+    """Every configured compliance level, or None when levels are disabled."""
+    if not app_settings.feature_compliance_levels_enabled:
+        return None
+    try:
+        from atlas.core.compliance import get_compliance_manager
+        return get_compliance_manager().get_all_levels()
+    except Exception as e:  # never let level loading break the config payload
+        logger.warning("Could not load compliance levels for the atlas server: %s", e)
+        return None
 
 
 def _add_classification_fields(model_info: Dict[str, Any], model_config: Any) -> None:
@@ -363,6 +386,7 @@ async def get_config(
                     sleep_enabled=atlas_sleep_enabled,
                     search_enabled=atlas_search_enabled,
                     launch_enabled=atlas_launch_enabled,
+                    all_classifications=_all_compliance_level_names(app_settings),
                 ))
             else:
                 # Config comes from mcp.json rather than the discovery result,
