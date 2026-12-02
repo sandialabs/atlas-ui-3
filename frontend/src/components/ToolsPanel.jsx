@@ -665,6 +665,10 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           author: promptServer.author,
           help_email: promptServer.help_email,
           is_exclusive: false,
+          // Carry the classification metadata the same way tool rows do, so a
+          // prompt-only server shows its badge too (issue #1262).
+          compliance_level: promptServer.compliance_level,
+          allowed_data_classifications: promptServer.allowed_data_classifications,
           auth_type: promptServer.auth_type,
           tools: [],
           tools_detailed: [],
@@ -678,6 +682,15 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
         // Also update auth_type if not already set
         if (!allServers[promptServer.server].auth_type && promptServer.auth_type) {
           allServers[promptServer.server].auth_type = promptServer.auth_type
+        }
+        // Fill classification metadata the tool entry lacks, so a server is
+        // badged the same whether it offers tools, prompts, or both.
+        const merged = allServers[promptServer.server]
+        if (merged.compliance_level == null && promptServer.compliance_level != null) {
+          merged.compliance_level = promptServer.compliance_level
+        }
+        if (merged.allowed_data_classifications == null && promptServer.allowed_data_classifications != null) {
+          merged.allowed_data_classifications = promptServer.allowed_data_classifications
         }
       }
     })
