@@ -1960,3 +1960,79 @@ describe('ToolsPanel - control semantics', () => {
     expect(screen.getByRole('textbox', { name: 'Search installed tools' })).toBeInTheDocument()
   })
 })
+
+describe('ToolsPanel - built-in atlas server classification badge (#1261)', () => {
+  const atlasServer = {
+    server: 'atlas',
+    description: 'Built-in ATLAS tools',
+    tools: ['canvas'],
+    tools_detailed: [],
+    tool_count: 1,
+    all_data_classifications: true,
+    compliance_level: null,
+    allowed_data_classifications: ['Public', 'secret'],
+  }
+  const scopedServer = {
+    server: 'scoped',
+    description: 'A scoped server',
+    tools: ['lookup'],
+    tools_detailed: [],
+    tool_count: 1,
+    allowed_data_classifications: ['secret'],
+  }
+
+  const renderPanel = (complianceLevelFilter) => {
+    const tools = [atlasServer, scopedServer]
+    useChat.mockReturnValue({
+      selectedTools: new Set(),
+      selectedPrompts: new Set(),
+      toggleTool: vi.fn(),
+      togglePrompt: vi.fn(),
+      addTools: vi.fn(),
+      addPrompts: vi.fn(),
+      removeTools: vi.fn(),
+      removePrompts: vi.fn(),
+      clearToolsAndPrompts: vi.fn(),
+      complianceLevelFilter,
+      tools,
+      prompts: [],
+      features: { compliance_levels: true }
+    })
+    useMarketplace.mockReturnValue({
+      getComplianceFilteredTools: vi.fn(() => tools),
+      getComplianceFilteredPrompts: vi.fn(() => []),
+      getFilteredTools: vi.fn(() => tools),
+      getFilteredPrompts: vi.fn(() => []),
+      isComplianceAccessible: vi.fn(() => true),
+      complianceLevels: [
+        { name: 'Public', aliases: [] },
+        { name: 'secret', display_name: 'Secret', aliases: [] },
+      ],
+    })
+    return render(
+      <BrowserRouter>
+        <ToolsPanel isOpen={true} onClose={vi.fn()} />
+      </BrowserRouter>
+    )
+  }
+
+  it.each([[null], ['secret']])('shows "All classifications" for atlas (filter %s)', (filter) => {
+    renderPanel(filter)
+
+    const badges = screen.getAllByTestId('server-classification-badge')
+    const atlasBadge = badges.find(b => b.textContent === 'All classifications')
+    expect(atlasBadge).toBeTruthy()
+    expect(atlasBadge.getAttribute('title')).toBe('Permitted for all data classifications')
+    // Never the old single hardcoded level.
+    expect(badges.some(b => b.textContent === 'Public')).toBe(false)
+  })
+
+  it('still lists a scoped server by its own classifications', () => {
+    renderPanel(null)
+
+    const badges = screen.getAllByTestId('server-classification-badge')
+    const scoped = badges.find(b => b.textContent === 'Secret')
+    expect(scoped).toBeTruthy()
+    expect(scoped.getAttribute('title')).toBe('Allowed data classifications: Secret')
+  })
+})
