@@ -202,6 +202,12 @@ def test_all_compliance_level_names_follows_the_feature_flag(monkeypatch):
     manager.get_all_levels = lambda: []
     assert _all_compliance_level_names(enabled) is None
 
+    # A malformed answer degrades to no list instead of failing /api/config.
+    manager.get_all_levels = lambda: None
+    assert _all_compliance_level_names(enabled) is None
+    manager.get_all_levels = lambda: 42
+    assert _all_compliance_level_names(enabled) is None
+
     def boom():
         raise RuntimeError("levels unavailable")
 

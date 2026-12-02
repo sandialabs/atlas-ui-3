@@ -139,11 +139,11 @@ def _all_compliance_level_names(app_settings: Any) -> Optional[List[str]]:
         return None
     try:
         from atlas.core.compliance import get_compliance_manager
-        levels = get_compliance_manager().get_all_levels()
+        levels = list(get_compliance_manager().get_all_levels() or [])
     except Exception as e:  # never let level loading break the config payload
         logger.warning("Could not load compliance levels for the atlas server: %s", e)
         return None
-    return list(levels) or None
+    return levels or None
 
 
 def _add_classification_fields(model_info: Dict[str, Any], model_config: Any) -> None:
