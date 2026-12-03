@@ -38,6 +38,7 @@ import {
 	enqueueElicitation as enqueueElicitationRequest,
 	settleElicitation as settleElicitationRequest,
 	reconcileElicitations,
+	scopeElicitations,
 } from '../utils/elicitationQueue'
 
 // Safety timeout for stuck thinking state (no backend response)
@@ -1506,6 +1507,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// Through the adopt helper so frames from the abandoned conversation
 		// that land before the next render are not routed to the fresh chat.
 		adoptConversationId(null)
+		// A question of the conversation left behind is asked again when it
+		// is reopened; it must not sit over the new chat.
+		setElicitationQueue(queue => scopeElicitations(queue, null))
 		setFollowUpSuggestions([])
 		// A deferred workspace restore queued by a previous load must not
 		// fire into the fresh chat once the workspace list finishes loading.
@@ -1673,6 +1677,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// otherwise the replay is filed as background activity and dropped.
 		activeConversationIdRef.current = conversationData.id
 		setActiveConversationId(conversationData.id)
+		// Questions of another conversation leave the screen; the restore
+		// below has the server send this conversation's own again.
+		setElicitationQueue(queue => scopeElicitations(queue, conversationData.id))
 		setIsWelcomeVisible(false)
 
 		// Load messages into the chat view

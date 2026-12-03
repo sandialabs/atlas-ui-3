@@ -14,7 +14,7 @@ import {
   parseResponseSchema,
   safeElicitationUrl,
 } from '../utils/elicitationSchema'
-import { enqueueElicitation, reconcileElicitations, settleElicitation } from '../utils/elicitationQueue'
+import { enqueueElicitation, reconcileElicitations, scopeElicitations, settleElicitation } from '../utils/elicitationQueue'
 
 const schemaOf = (properties, required = []) => ({ type: 'object', properties, required })
 
@@ -294,5 +294,25 @@ describe('string formats', () => {
   it('starts blank when a date-time default cannot be read', () => {
     const fields = parseResponseSchema(schemaOf({ when: { type: 'string', format: 'date-time', default: 'soon' } }))
     expect(initialFormData(fields).when).toBe('')
+  })
+})
+
+describe('scopeElicitations', () => {
+  const here = { elicitation_id: 'a', conversation_id: 'c1' }
+  const elsewhere = { elicitation_id: 'b', conversation_id: 'c2' }
+  const unplaced = { elicitation_id: 'c' }
+
+  it('drops questions of another conversation when one is opened', () => {
+    expect(scopeElicitations([elsewhere, here, unplaced], 'c1')).toEqual([here, unplaced])
+  })
+
+  it('drops every conversation question for a new chat', () => {
+    expect(scopeElicitations([elsewhere, here, unplaced], null)).toEqual([unplaced])
+  })
+
+  it('returns the same queue when nothing is out of place', () => {
+    const queue = [here, unplaced]
+    expect(scopeElicitations(queue, 'c1')).toBe(queue)
+    expect(scopeElicitations(null, 'c1')).toEqual([])
   })
 })

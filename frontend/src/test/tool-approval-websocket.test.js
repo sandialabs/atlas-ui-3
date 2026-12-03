@@ -521,6 +521,7 @@ describe('Tool Approval WebSocket Tests', () => {
         response_schema: { type: 'object', properties: { value: { type: 'string' } } },
         run_id: 'run-1',
         execution_revision: 7,
+        conversation_id: 'conv-1',
       })
       expect(deps.enqueueElicitation).toHaveBeenCalledTimes(2)
       expect(deps.enqueueElicitation.mock.calls[0][0]).toMatchObject({
@@ -528,7 +529,7 @@ describe('Tool Approval WebSocket Tests', () => {
       })
       // An event from a server that predates the mode field is a form.
       expect(deps.enqueueElicitation.mock.calls[1][0]).toMatchObject({
-        elicitation_id: 'e2', mode: 'form', run_id: 'run-1', execution_revision: 7,
+        elicitation_id: 'e2', mode: 'form', run_id: 'run-1', execution_revision: 7, conversation_id: 'conv-1',
       })
     })
 

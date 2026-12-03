@@ -50,3 +50,19 @@ export function reconcileElicitations(queue, execution) {
   })
   return next.length === list.length ? list : next
 }
+
+/**
+ * Keep only the questions that belong on screen with `conversationId`.
+ *
+ * Called when the user opens another conversation or starts a new chat. A
+ * question of the conversation left behind would otherwise stay at the head
+ * of the queue, over a conversation it has nothing to do with, and hold back
+ * every later prompt. It is not lost: its run still holds it, and the server
+ * sends it again when that conversation is reopened. A question with no
+ * conversation cannot be re-sent that way, so it stays.
+ */
+export function scopeElicitations(queue, conversationId) {
+  const list = Array.isArray(queue) ? queue : []
+  const next = list.filter(item => !item.conversation_id || item.conversation_id === conversationId)
+  return next.length === list.length ? list : next
+}

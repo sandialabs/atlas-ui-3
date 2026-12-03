@@ -1223,7 +1223,9 @@ export function createWebSocketHandler(deps) {
               url: data.url,
               // What a later execution snapshot is matched against.
               run_id: data.run_id,
-              execution_revision: data.execution_revision
+              execution_revision: data.execution_revision,
+              // Which conversation it is shown with; see scopeElicitations.
+              conversation_id: data.conversation_id
             })
           } else {
             console.error('enqueueElicitation is not available', {
