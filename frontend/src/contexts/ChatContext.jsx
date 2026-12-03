@@ -37,6 +37,7 @@ import { clientMayAutoApprove } from '../utils/toolApproval'
 import {
 	enqueueElicitation as enqueueElicitationRequest,
 	settleElicitation as settleElicitationRequest,
+	reconcileElicitations,
 } from '../utils/elicitationQueue'
 
 // Safety timeout for stuck thinking state (no backend response)
@@ -1689,6 +1690,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			)
 			if (reconciled) {
 				loadedMessages = reconciled
+				setElicitationQueue(queue => reconcileElicitations(queue, loadedExecution))
 				executionRevisionRef.current[conversationData.id] = {
 					revision: loadedExecution.revision,
 					run_id: loadedExecution.run_id || null,
@@ -2189,6 +2191,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 				mapMessages(() => reconciled)
 				viewMessages = reconciled
 			}
+			// A question answered in another tab never settles here by frame.
+			setElicitationQueue(queue => reconcileElicitations(queue, execution))
 			executionRevisionRef.current[conversationData.id] = {
 				revision: execution.revision,
 				run_id: execution.run_id || null,

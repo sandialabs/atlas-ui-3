@@ -325,6 +325,20 @@ class RoutingMixin:
                 response_schema = params.requested_schema or {}
 
             elicitation_id = None
+            # True while the client holds a question nothing has settled yet.
+            announced = False
+
+            async def _publish_settled() -> None:
+                try:
+                    await routing.update_cb({
+                        "type": "elicitation_settled",
+                        "elicitation_id": elicitation_id,
+                        "tool_call_id": routing.tool_call.id,
+                        "tool_name": routing.tool_call.name,
+                    })
+                except Exception:
+                    logger.debug("elicitation_settled update callback failed", exc_info=True)
+
             try:
                 import uuid
 
@@ -355,6 +369,7 @@ class RoutingMixin:
                 }
                 if is_url_mode:
                     event["url"] = request_url
+                announced = True
                 await routing.update_cb(event)
 
                 try:
@@ -368,15 +383,8 @@ class RoutingMixin:
                 # Tell the run state and every open client that this question
                 # is settled. The tool call itself is still running, and a
                 # sibling question raised in the same round may still be open.
-                try:
-                    await routing.update_cb({
-                        "type": "elicitation_settled",
-                        "elicitation_id": elicitation_id,
-                        "tool_call_id": routing.tool_call.id,
-                        "tool_name": routing.tool_call.name,
-                    })
-                except Exception:
-                    logger.debug("elicitation_settled update callback failed", exc_info=True)
+                announced = False
+                await _publish_settled()
 
                 if action != "accept":
                     # Anything that is not a recognised refusal is a cancel.
@@ -409,6 +417,7 @@ class RoutingMixin:
                 # A settle frame is what clears the pause. Without it the run
                 # stays waiting_for_input and the card is replayed on reopen.
                 if elicitation_id is not None and routing.update_cb is not None:
+                    announced = False
                     try:
                         await routing.update_cb({
                             "type": "tool_error",
@@ -427,6 +436,14 @@ class RoutingMixin:
             except Exception as e:
                 logger.error(f"Error handling elicitation for server '{server_name}': {e}", exc_info=True)
                 return ElicitResult(action="cancel", content=None)
+            finally:
+                # The wait ended without an answer or a timeout: the enclosing
+                # tool call was cancelled or timed out, or the handler failed.
+                # The request is gone from the manager, so the question must
+                # leave the client's queue and the run state too, or it sits
+                # in front of every later prompt.
+                if announced:
+                    await _publish_settled()
 
         return handler
 

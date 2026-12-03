@@ -722,3 +722,79 @@ class TestElicitationModes:
 
         assert result.action == "decline"
         callback.assert_not_called()
+
+
+class TestSettlementWithoutAnAnswer:
+    """A question that ends without an answer still leaves the client's queue."""
+
+    @pytest.fixture
+    def manager(self):
+        from atlas.modules.mcp_tools.client import MCPToolManager
+        return MCPToolManager(config_path="/tmp/nonexistent_mcp_test.json")
+
+    def _route(self, manager, callback):
+        from atlas.modules.mcp_tools.client import _ElicitationRoutingContext
+
+        tool_call = ToolCall(id="call_1", name="ask", arguments={})
+        manager._elicitation_routing[("srv", tool_call.id)] = _ElicitationRoutingContext(
+            server_name="srv", tool_call=tool_call, update_cb=callback,
+        )
+        return manager._create_elicitation_handler("srv")
+
+    @pytest.mark.asyncio
+    async def test_cancelled_call_settles_its_open_question(self, manager):
+        """The enclosing tool call timing out or being stopped cancels the wait."""
+        from atlas.application.chat.elicitation_manager import get_elicitation_manager
+
+        callback = AsyncMock()
+        handler = self._route(manager, callback)
+
+        task = asyncio.create_task(handler("Name?", str, None, None))
+        for _ in range(50):
+            if callback.call_count:
+                break
+            await asyncio.sleep(0.01)
+        assert _types(callback) == ["elicitation_request"]
+        elicitation_id = callback.call_args_list[0].args[0]["elicitation_id"]
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert _types(callback) == ["elicitation_request", "elicitation_settled"]
+        settled = callback.call_args_list[1].args[0]
+        assert settled["elicitation_id"] == elicitation_id
+        assert settled["tool_call_id"] == "call_1"
+        assert elicitation_id not in get_elicitation_manager().get_all_pending_requests()
+
+    @pytest.mark.asyncio
+    async def test_failed_wait_settles_its_open_question(self, manager):
+        callback = AsyncMock()
+        handler = self._route(manager, callback)
+
+        with patch('atlas.application.chat.elicitation_manager.get_elicitation_manager') as get_mgr:
+            request = Mock()
+            request.wait_for_response = AsyncMock(side_effect=RuntimeError("boom"))
+            get_mgr.return_value = Mock(
+                create_elicitation_request=Mock(return_value=request), cleanup_request=Mock(),
+            )
+            result = await handler("Name?", str, None, None)
+
+        assert result.action == "cancel"
+        assert _types(callback) == ["elicitation_request", "elicitation_settled"]
+
+    @pytest.mark.asyncio
+    async def test_timeout_settles_once_with_its_expiry_frame(self, manager):
+        callback = AsyncMock()
+        handler = self._route(manager, callback)
+
+        with patch('atlas.application.chat.elicitation_manager.get_elicitation_manager') as get_mgr:
+            request = Mock()
+            request.wait_for_response = AsyncMock(side_effect=asyncio.TimeoutError())
+            get_mgr.return_value = Mock(
+                create_elicitation_request=Mock(return_value=request), cleanup_request=Mock(),
+            )
+            result = await handler("Name?", str, None, None)
+
+        assert result.action == "cancel"
+        assert _types(callback) == ["elicitation_request", "tool_error"]

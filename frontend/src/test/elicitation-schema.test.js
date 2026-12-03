@@ -14,7 +14,7 @@ import {
   parseResponseSchema,
   safeElicitationUrl,
 } from '../utils/elicitationSchema'
-import { enqueueElicitation, settleElicitation } from '../utils/elicitationQueue'
+import { enqueueElicitation, reconcileElicitations, settleElicitation } from '../utils/elicitationQueue'
 
 const schemaOf = (properties, required = []) => ({ type: 'object', properties, required })
 
@@ -220,5 +220,79 @@ describe('elicitation queue', () => {
     expect(settleElicitation(queue, 'zzz')).toBe(queue)
     expect(settleElicitation(queue, undefined)).toBe(queue)
     expect(settleElicitation(null, 'a')).toEqual([])
+  })
+})
+
+describe('reconcileElicitations', () => {
+  const asked = { elicitation_id: 'a', run_id: 'r1', execution_revision: 4 }
+  const later = { elicitation_id: 'b', run_id: 'r1', execution_revision: 9 }
+  const snapshot = pending => ({ run_id: 'r1', revision: 6, pending_requests: pending })
+
+  it('drops a question the run no longer holds (answered in another tab)', () => {
+    expect(reconcileElicitations([asked], snapshot([]))).toEqual([])
+  })
+
+  it('keeps a question the run is still waiting on', () => {
+    const queue = [asked]
+    expect(reconcileElicitations(queue, snapshot([{ type: 'elicitation_request', elicitation_id: 'a' }]))).toBe(queue)
+  })
+
+  it('keeps a question asked after the snapshot was taken', () => {
+    const queue = [later]
+    expect(reconcileElicitations(queue, snapshot([]))).toBe(queue)
+  })
+
+  it('keeps questions of other runs and questions it cannot place', () => {
+    const queue = [
+      { elicitation_id: 'c', run_id: 'r2', execution_revision: 1 },
+      { elicitation_id: 'd' },
+      { elicitation_id: 'e', run_id: 'r1' },
+    ]
+    expect(reconcileElicitations(queue, snapshot([]))).toBe(queue)
+  })
+
+  it('ignores a snapshot with no run or revision', () => {
+    const queue = [asked]
+    expect(reconcileElicitations(queue, null)).toBe(queue)
+    expect(reconcileElicitations(queue, { run_id: 'r1', pending_requests: [] })).toBe(queue)
+    expect(reconcileElicitations(queue, { revision: 6, pending_requests: [] })).toBe(queue)
+  })
+})
+
+describe('string formats', () => {
+  const field = format => parseResponseSchema(schemaOf({ value: { type: 'string', format } }, ['value']))[0]
+
+  it('rejects an answer that does not match the declared format', () => {
+    expect(isFieldValid(field('email'), 'not-an-email')).toBe(false)
+    expect(isFieldValid(field('email'), 'ada@example.com')).toBe(true)
+    expect(isFieldValid(field('uri'), 'example')).toBe(false)
+    expect(isFieldValid(field('uri'), 'https://example.com/a')).toBe(true)
+    expect(isFieldValid(field('date'), '2027-02-30')).toBe(false)
+    expect(isFieldValid(field('date'), '15/01/2027')).toBe(false)
+    expect(isFieldValid(field('date'), '2027-01-15')).toBe(true)
+    expect(isFieldValid(field('date-time'), 'soon')).toBe(false)
+    expect(isFieldValid(field('date-time'), '2027-01-15T09:30')).toBe(true)
+  })
+
+  it('leaves an unknown format and a blank optional field alone', () => {
+    expect(isFieldValid(field('hostname'), 'anything')).toBe(true)
+    const optional = parseResponseSchema(schemaOf({ value: { type: 'string', format: 'email' } }))[0]
+    expect(isFieldValid(optional, '')).toBe(true)
+  })
+
+  it('shows a date-time default as local time and answers with the same instant', () => {
+    const fields = parseResponseSchema(schemaOf({
+      when: { type: 'string', format: 'date-time', default: '2027-01-15T09:30:00Z' },
+      note: { type: 'string' },
+    }))
+    const start = initialFormData(fields)
+    // What a datetime-local input accepts: no offset, no "Z".
+    expect(start.when).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/)
+    expect(buildResponseData(fields, start)).toEqual({ when: '2027-01-15T09:30:00.000Z' })
+  })
+
+  it('starts blank when a date-time default cannot be read', () => {
+    const fields = parseResponseSchema(schemaOf({ when: { type: 'string', format: 'date-time', default: 'soon' } }))
+    expect(initialFormData(fields).when).toBe('')
   })
 })

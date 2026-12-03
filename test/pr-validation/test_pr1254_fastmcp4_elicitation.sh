@@ -76,7 +76,9 @@ WORK_DIR=$(mktemp -d)
 cat > "$WORK_DIR/mcp.json" <<JSON
 {"session_state_demo": {"url": "http://127.0.0.1:$PORT/mcp", "transport": "http", "groups": ["users"], "compliance_level": "Public"}}
 JSON
-cd "$ATLAS_DIR" && MCP_SESSION_STATE_PORT=$PORT python mcp/session_state_demo/main.py > "$WORK_DIR/server.log" 2>&1 &
+# exec, so that $! is the server itself and not a wrapper shell that would
+# leave it running when killed.
+(cd "$ATLAS_DIR" && MCP_SESSION_STATE_PORT=$PORT exec python mcp/session_state_demo/main.py) > "$WORK_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 cleanup() {
     kill "$SERVER_PID" 2>/dev/null

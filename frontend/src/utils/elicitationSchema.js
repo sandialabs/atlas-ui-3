@@ -76,13 +76,48 @@ export function parseResponseSchema(schema) {
   })
 }
 
+// A `date-time` default is an RFC 3339 instant ("2027-01-15T09:30:00Z"), which
+// a datetime-local input cannot show: it would look empty while the hidden
+// default was still submitted. Give the input the local wall-clock text it
+// understands; wireValue turns the answer back into an instant.
+function localDateTimeText(value) {
+  if (typeof value !== 'string' || !value) return ''
+  const instant = new Date(value)
+  if (Number.isNaN(instant.getTime())) return ''
+  const pad = number => String(number).padStart(2, '0')
+  const date = `${String(instant.getFullYear()).padStart(4, '0')}-${pad(instant.getMonth() + 1)}-${pad(instant.getDate())}`
+  const seconds = instant.getSeconds() ? `:${pad(instant.getSeconds())}` : ''
+  return `${date}T${pad(instant.getHours())}:${pad(instant.getMinutes())}${seconds}`
+}
+
+// The dialog's Accept button is not a form submit, so the browser's own
+// checks for these input types never run; a malformed answer would reach the
+// server, fail its schema, and fail the tool call with it.
+function matchesFormat(format, text) {
+  if (format === 'email') return /^[^\s@]+@[^\s@]+$/.test(text)
+  if (format === 'uri') {
+    try {
+      return Boolean(new URL(text).protocol)
+    } catch {
+      return false
+    }
+  }
+  if (format === 'date') {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false
+    const day = new Date(`${text}T00:00:00Z`)
+    return !Number.isNaN(day.getTime()) && day.toISOString().slice(0, 10) === text
+  }
+  if (format === 'date-time') return !Number.isNaN(new Date(text).getTime())
+  return true
+}
+
 /** The starting value of every field. */
 export function initialFormData(fields) {
   const data = {}
   fields.forEach(field => {
     if (field.type === 'none') return
     if (field.default !== undefined) {
-      data[field.name] = field.default
+      data[field.name] = field.format === 'date-time' ? localDateTimeText(field.default) : field.default
     } else if (field.type === 'boolean') {
       data[field.name] = false
     } else if (field.type === 'multiselect') {
@@ -132,6 +167,7 @@ export function isFieldValid(field, value) {
     const text = String(value)
     if (typeof field.minLength === 'number' && text.length < field.minLength) return false
     if (typeof field.maxLength === 'number' && text.length > field.maxLength) return false
+    if (field.format && !matchesFormat(field.format, text)) return false
   }
   return true
 }

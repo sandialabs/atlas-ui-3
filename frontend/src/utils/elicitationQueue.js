@@ -23,3 +23,30 @@ export function settleElicitation(queue, elicitationId) {
   const next = list.filter(item => item.elicitation_id !== elicitationId)
   return next.length === list.length ? list : next
 }
+
+/**
+ * Drop queued requests the run no longer holds.
+ *
+ * A run streams only to the connection that started it, so a tab that picked
+ * a question up on reopening the conversation never hears that it was answered
+ * elsewhere. `execution` is the run's execution snapshot, which every tab
+ * reloads; a queued question of that run that is missing from its
+ * `pending_requests` has been settled. Questions of other runs, questions with
+ * no run, and questions that arrived after the snapshot was taken are kept.
+ */
+export function reconcileElicitations(queue, execution) {
+  const list = Array.isArray(queue) ? queue : []
+  if (!execution || !execution.run_id || typeof execution.revision !== 'number') return list
+  const pending = new Set((Array.isArray(execution.pending_requests) ? execution.pending_requests : [])
+    .map(request => request && request.elicitation_id)
+    .filter(Boolean))
+  const next = list.filter((item) => {
+    if (item.run_id !== execution.run_id) return true
+    // Without the revision its frame produced there is no telling whether the
+    // snapshot was taken before the question was asked.
+    if (typeof item.execution_revision !== 'number') return true
+    if (item.execution_revision > execution.revision) return true
+    return pending.has(item.elicitation_id)
+  })
+  return next.length === list.length ? list : next
+}

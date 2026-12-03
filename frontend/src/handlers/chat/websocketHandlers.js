@@ -1220,7 +1220,10 @@ export function createWebSocketHandler(deps) {
               message: data.message,
               response_schema: data.response_schema,
               mode: data.mode === 'url' ? 'url' : 'form',
-              url: data.url
+              url: data.url,
+              // What a later execution snapshot is matched against.
+              run_id: data.run_id,
+              execution_revision: data.execution_revision
             })
           } else {
             console.error('enqueueElicitation is not available', {
