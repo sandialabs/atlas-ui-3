@@ -4,7 +4,7 @@ import { memo, useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useMarketplace } from '../contexts/MarketplaceContext'
 import { classificationsOf } from '../utils/complianceAccess'
-import { classificationsDisplayLabel } from '../utils/complianceDisplay'
+import { classificationsDisplayLabel, permitsAllClassifications } from '../utils/complianceDisplay'
 import UnsavedChangesDialog from './UnsavedChangesDialog'
 import TokenInputModal from './TokenInputModal'
 import { useServerAuthStatus } from '../hooks/useServerAuthStatus'
@@ -645,6 +645,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           is_exclusive: toolServer.is_exclusive,
           compliance_level: toolServer.compliance_level,
           allowed_data_classifications: toolServer.allowed_data_classifications,
+          all_data_classifications: toolServer.all_data_classifications,
           auth_type: toolServer.auth_type,
           tools: toolServer.tools || [],
           tools_detailed: toolServer.tools_detailed || [],
@@ -665,6 +666,10 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           author: promptServer.author,
           help_email: promptServer.help_email,
           is_exclusive: false,
+          // Carry the classification metadata the same way tool rows do, so a
+          // prompt-only server shows its badge too (issue #1262).
+          compliance_level: promptServer.compliance_level,
+          allowed_data_classifications: promptServer.allowed_data_classifications,
           auth_type: promptServer.auth_type,
           tools: [],
           tools_detailed: [],
@@ -678,6 +683,15 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
         // Also update auth_type if not already set
         if (!allServers[promptServer.server].auth_type && promptServer.auth_type) {
           allServers[promptServer.server].auth_type = promptServer.auth_type
+        }
+        // Fill classification metadata the tool entry lacks, so a server is
+        // badged the same whether it offers tools, prompts, or both.
+        const merged = allServers[promptServer.server]
+        if (merged.compliance_level == null && promptServer.compliance_level != null) {
+          merged.compliance_level = promptServer.compliance_level
+        }
+        if (merged.allowed_data_classifications == null && promptServer.allowed_data_classifications != null) {
+          merged.allowed_data_classifications = promptServer.allowed_data_classifications
         }
       }
     })
@@ -1071,7 +1085,13 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                 </span>
                               )}
                               {complianceEnabled && classificationsDisplayLabel(server, complianceLevels) && (
-                                <span className="px-1.5 py-0.5 bg-blue-600 text-xs rounded text-white flex items-center gap-1 flex-shrink-0">
+                                <span
+                                  className="px-1.5 py-0.5 bg-blue-600 text-xs rounded text-white flex items-center gap-1 flex-shrink-0"
+                                  data-testid="server-classification-badge"
+                                  title={permitsAllClassifications(server)
+                                    ? 'Permitted for all data classifications'
+                                    : `Allowed data classifications: ${classificationsDisplayLabel(server, complianceLevels)}`}
+                                >
                                   <Shield className="w-3 h-3" />
                                   {classificationsDisplayLabel(server, complianceLevels)}
                                 </span>
