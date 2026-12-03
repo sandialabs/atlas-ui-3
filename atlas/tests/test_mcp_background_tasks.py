@@ -102,6 +102,26 @@ class TestSlowTaskAnnouncement:
         assert events[1]["tool_call_id"] == "tc-1"
 
     @pytest.mark.asyncio
+    async def test_started_never_arrives_after_completed(self, manager):
+        """A tool_task_started still being sent when the call ends is settled first."""
+        client = _client(tasked=True, duration=0.3)
+        _use(manager, client)
+        seen = []
+
+        async def update_cb(event):
+            if event["type"] == "tool_task_started":
+                try:
+                    await asyncio.sleep(5)
+                finally:
+                    seen.append(event["type"])
+            else:
+                seen.append(event["type"])
+
+        await manager.call_tool("srv", "tool", {}, conversation_id="conv-1", update_cb=update_cb)
+
+        assert seen == ["tool_task_started", "tool_task_completed"]
+
+    @pytest.mark.asyncio
     async def test_slow_synchronous_call_is_not_announced(self, manager):
         """Only a call the server actually tasked is reported as a task."""
         client = _client(tasked=False, duration=0.3)

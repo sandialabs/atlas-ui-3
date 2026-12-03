@@ -798,3 +798,91 @@ class TestSettlementWithoutAnAnswer:
 
         assert result.action == "cancel"
         assert _types(callback) == ["elicitation_request", "tool_error"]
+
+
+class TestPerUserConnectionBinding:
+    """A per-user connection's handler never delivers to another user's call."""
+
+    LEGACY = "2025-11-25"
+
+    @pytest.fixture
+    def manager(self):
+        from atlas.modules.mcp_tools.client import MCPToolManager
+        return MCPToolManager(config_path="/tmp/nonexistent_mcp_test.json")
+
+    @pytest.mark.asyncio
+    async def test_meta_naming_another_users_call_is_refused(self, manager):
+        alice_cb, bob_cb = AsyncMock(), AsyncMock()
+        alice = ToolCall(id="call_a", name="tool_a", arguments={})
+        bob = ToolCall(id="call_b", name="tool_a", arguments={})
+        alice_handler = manager._create_elicitation_handler("srv", owner_email="Alice@example.com")
+
+        async with manager._use_elicitation_context("srv", alice, alice_cb, "alice@example.com"):
+            async with manager._use_elicitation_context("srv", bob, bob_cb, "bob@example.com"):
+                result = await alice_handler(
+                    "Password?", str, MagicMock(),
+                    _session_context(self.LEGACY, meta={"tool_call_id": "call_b"}),
+                )
+
+        assert result.action == "cancel"
+        alice_cb.assert_not_awaited()
+        bob_cb.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_lone_call_of_another_user_is_refused(self, manager):
+        bob_cb = AsyncMock()
+        bob = ToolCall(id="call_b", name="tool_a", arguments={})
+        alice_handler = manager._create_elicitation_handler("srv", owner_email="alice@example.com")
+
+        async with manager._use_elicitation_context("srv", bob, bob_cb, "bob@example.com"):
+            result = await alice_handler("Password?", str, MagicMock(), _session_context(self.LEGACY))
+
+        assert result.action == "cancel"
+        bob_cb.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_owners_own_call_is_delivered(self, manager):
+        alice_cb = AsyncMock()
+        alice = ToolCall(id="call_a", name="tool_a", arguments={})
+        alice_handler = manager._create_elicitation_handler("srv", owner_email="Alice@Example.com")
+
+        async with manager._use_elicitation_context("srv", alice, alice_cb, "alice@example.com"):
+            task = asyncio.create_task(alice_handler(
+                "Name?", str, MagicMock(),
+                _session_context(self.LEGACY, meta={"tool_call_id": "call_a"}),
+            ))
+            for _ in range(50):
+                if alice_cb.await_count:
+                    break
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert _types(alice_cb)[0] == "elicitation_request"
+
+    def test_per_user_clients_bind_their_handler(self, manager):
+        with patch.object(manager, "_create_elicitation_handler", return_value=AsyncMock()) as create:
+            manager._client_input_kwargs("srv", owner_email="alice@example.com")
+        create.assert_called_once_with("srv", owner_email="alice@example.com")
+
+
+class TestRequestCleanup:
+
+    @pytest.mark.asyncio
+    async def test_a_request_that_could_not_be_sent_is_not_left_pending(self):
+        from atlas.application.chat.elicitation_manager import get_elicitation_manager
+        from atlas.modules.mcp_tools.client import MCPToolManager, _ElicitationRoutingContext
+
+        manager = MCPToolManager(config_path="/tmp/nonexistent_mcp_test.json")
+        tool_call = ToolCall(id="call_1", name="ask", arguments={})
+        callback = AsyncMock(side_effect=[RuntimeError("socket closed"), None])
+        manager._elicitation_routing[("srv", tool_call.id)] = _ElicitationRoutingContext(
+            server_name="srv", tool_call=tool_call, update_cb=callback,
+        )
+        before = set(get_elicitation_manager().get_all_pending_requests())
+
+        result = await manager._create_elicitation_handler("srv")("Name?", str, None, None)
+
+        assert result.action == "cancel"
+        assert set(get_elicitation_manager().get_all_pending_requests()) == before

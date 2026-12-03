@@ -23,6 +23,7 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional
 
 from atlas.core.log_sanitizer import sanitize_for_logging
+from atlas.core.user_identity import normalize_user_email
 from atlas.domain.messages.models import ToolCall
 
 logger = logging.getLogger(__name__)
@@ -265,27 +266,33 @@ class RoutingMixin:
                 holders.pop(routing_key, None)
                 self._elicitation_routing.pop(routing_key, None)
 
-    def _client_input_kwargs(self, server_name: str) -> Dict[str, Any]:
+    def _client_input_kwargs(
+        self, server_name: str, owner_email: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Client() arguments that let a server ask the user for input.
 
         The elicitation handler answers both foreground requests and prompts
         raised by a background task, so the tasks extension is built around
-        the same handler.
+        the same handler. ``owner_email`` is the user a per-user connection
+        was opened for; its handler never delivers to anyone else.
         """
         from atlas.modules.mcp_tools.mcp_task_extension import AtlasTasksClientExtension
 
-        handler = self._create_elicitation_handler(server_name)
+        handler = self._create_elicitation_handler(server_name, owner_email=owner_email)
         return {
             "elicitation_handler": handler,
             "extensions": [AtlasTasksClientExtension(handler)],
         }
 
-    def _create_elicitation_handler(self, server_name: str):
+    def _create_elicitation_handler(self, server_name: str, owner_email: Optional[str] = None):
         """
         Create an elicitation handler for a specific MCP server.
 
         Returns a handler function that captures the server_name,
         allowing dictionary-based routing that works across async tasks.
+        ``owner_email`` binds the handler of a per-user connection to that
+        user: a request arriving on it is only ever delivered to a tool call
+        of the same user, whatever call the server names.
         """
         async def handler(message, response_type, params, _context):
             """Per-server elicitation handler with captured server_name."""
@@ -293,6 +300,19 @@ class RoutingMixin:
             from mcp_types import ElicitRequestFormParams, ElicitRequestURLParams
 
             routing = self._resolve_routing(self._elicitation_routing, server_name, _context)
+            if (
+                owner_email
+                and routing is not None
+                and routing is not AMBIGUOUS_ROUTING
+                and normalize_user_email(getattr(routing, "user_email", None) or "")
+                != normalize_user_email(owner_email)
+            ):
+                logger.warning(
+                    "Elicitation for server '%s' refused: the request arrived on one "
+                    "user's connection but resolves to another user's tool call",
+                    sanitize_for_logging(server_name),
+                )
+                return ElicitResult(action="cancel", content=None)
 
             if routing is AMBIGUOUS_ROUTING:
                 return ElicitResult(action="cancel", content=None)
@@ -325,6 +345,7 @@ class RoutingMixin:
                 response_schema = params.requested_schema or {}
 
             elicitation_id = None
+            elicitation_manager = None
             # True while the client holds a question nothing has settled yet.
             announced = False
 
@@ -372,10 +393,9 @@ class RoutingMixin:
                 announced = True
                 await routing.update_cb(event)
 
-                try:
-                    response = await request.wait_for_response(timeout=resolve_approval_timeout())
-                finally:
-                    elicitation_manager.cleanup_request(elicitation_id)
+                response = await request.wait_for_response(timeout=resolve_approval_timeout())
+                # Answered: no late or duplicate response may be accepted.
+                elicitation_manager.cleanup_request(elicitation_id)
 
                 action = response.get("action", "cancel")
                 data = response.get("data")
@@ -437,6 +457,10 @@ class RoutingMixin:
                 logger.error(f"Error handling elicitation for server '{server_name}': {e}", exc_info=True)
                 return ElicitResult(action="cancel", content=None)
             finally:
+                # Whatever happened (including a failed send of the request
+                # itself), the manager must not keep the request.
+                if elicitation_manager is not None and elicitation_id is not None:
+                    elicitation_manager.cleanup_request(elicitation_id)
                 # The wait ended without an answer or a timeout: the enclosing
                 # tool call was cancelled or timed out, or the handler failed.
                 # The request is gone from the manager, so the question must

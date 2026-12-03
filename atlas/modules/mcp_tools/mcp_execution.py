@@ -311,6 +311,11 @@ class ExecutionMixin:
         finally:
             if watcher is not None:
                 watcher.cancel()
+                # Wait for it to stop: a tool_task_started still being sent
+                # must not arrive after the tool_task_completed below, or the
+                # finished row stays marked as a running background task.
+                # asyncio.wait does not swallow a cancellation of this call.
+                await asyncio.wait({watcher})
             if announced and update_cb:
                 try:
                     await update_cb({
