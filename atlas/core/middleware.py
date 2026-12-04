@@ -17,6 +17,38 @@ from atlas.infrastructure.app_factory import app_factory
 logger = logging.getLogger(__name__)
 
 
+def is_document_navigation(request: Request) -> bool:
+    """Whether the browser is loading a page, as opposed to a sub-resource.
+
+    Only a top-level page load may be answered with a redirect to sign in.
+    A stylesheet, script, image or ``fetch()`` that is redirected ends up at
+    the identity provider, where the browser blocks it (the CSP violation
+    reported in issue #1266) -- and with OIDC login enabled every such
+    redirect also starts a login flow of its own, overwriting the state of
+    the one the page navigation started, so that login then fails its state
+    check. Those requests get a 401 instead; the page decides how to sign in.
+
+    Decided from the Fetch Metadata headers every current browser sends. A
+    client that sends none (an older browser, curl) keeps the redirect it
+    always got.
+    """
+    mode = request.headers.get("sec-fetch-mode")
+    if mode is None:
+        return True
+    if mode != "navigate":
+        return False
+    return request.headers.get("sec-fetch-dest") in (None, "document")
+
+
+def unauthorized_json(detail: str) -> JSONResponse:
+    """A 401 that no cache may keep: a stale one would outlive a fresh login."""
+    return JSONResponse(
+        status_code=401,
+        content={"detail": detail},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 class AuthMiddleware(BaseHTTPMiddleware):
     """Middleware to handle authentication and logging."""
 
@@ -189,17 +221,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
             proxy_secret_value = request.headers.get(self.proxy_secret_header)
 
             if not proxy_secret_value or proxy_secret_value != self.proxy_secret:
-                logger.warning(f"Invalid or missing proxy secret for {request.url.path}")
-                # Distinguish between API endpoints (return 401) and browser endpoints (redirect)
-                if request.url.path.startswith('/api/'):
-                    return JSONResponse(
-                        status_code=401,
-                        content={"detail": "Unauthorized: Invalid proxy secret"}
-                    )
-                else:
-                    return RedirectResponse(
-                        url=self._unauthenticated_redirect_url(request), status_code=302
-                    )
+                logger.warning(f"[AUTH] Invalid or missing proxy secret for {request.url.path}")
+                # API endpoints and sub-resources get a 401; only a page
+                # navigation is redirected to sign in.
+                if request.url.path.startswith('/api/') or not is_document_navigation(request):
+                    return unauthorized_json("Unauthorized: Invalid proxy secret")
+                return RedirectResponse(
+                    url=self._unauthenticated_redirect_url(request), status_code=302
+                )
 
         # Check for capability token in /api/files/download/ (backward compatibility).
         # Browser requests normally authenticate via X-User-Email from nginx, but
@@ -259,17 +288,23 @@ class AuthMiddleware(BaseHTTPMiddleware):
         """401 for API callers, a redirect to sign in for browser navigation."""
         # /mcp/ paths are handled above (token-only auth), but included here
         # defensively for any future /mcp/ endpoints that reach this point.
+        # [AUTH] marks an authentication failure in the logs, so it is not
+        # mistaken for a connectivity problem ([CONN]) -- issue #1266.
         if request.url.path.startswith('/api/') or request.url.path.startswith('/mcp/'):
-            logger.warning(f"Missing authentication for API endpoint: {request.url.path}")
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Unauthorized"}
+            logger.warning(f"[AUTH] Missing authentication for API endpoint: {request.url.path}")
+            return unauthorized_json("Unauthorized")
+        if not is_document_navigation(request):
+            # A sub-resource is never sent to the identity provider (see
+            # is_document_navigation); the page itself handles sign-in.
+            logger.warning(
+                f"[AUTH] Missing authentication for sub-resource request: {request.url.path}"
             )
+            return unauthorized_json("Unauthorized")
         redirect_target = self._unauthenticated_redirect_url(request)
         if self.header_auth_enabled:
-            logger.warning(f"Missing {self.auth_header_name}, redirecting to {redirect_target}")
+            logger.warning(f"[AUTH] Missing {self.auth_header_name}, redirecting to {redirect_target}")
         else:
-            logger.warning(f"No OIDC login session, redirecting to {redirect_target}")
+            logger.warning(f"[AUTH] No OIDC login session, redirecting to {redirect_target}")
         return RedirectResponse(url=redirect_target, status_code=302)
 
     async def _finish(self, request: Request, call_next, user_email: str) -> Response:

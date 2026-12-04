@@ -112,7 +112,7 @@ const ChatArea = () => {
     settings,
     contextCompaction,
   } = useChat()
-  const { isConnected, connectionStatus, sessionEnded } = useWS()
+  const { isConnected, connectionStatus, sessionEnded, authRequired, reauthenticate } = useWS()
   const audioControls = useAudioControls()
   const toast = useToast()
   // Optional onboarding copy can be switched off in Tools and Settings.
@@ -1239,7 +1239,7 @@ const ChatArea = () => {
               </span>
             </div>
           )}
-          {!isConnected && (
+          {(!isConnected || authRequired) && (
             <div
               className="mb-2 px-3 py-2 bg-red-900/40 border border-red-600/50 rounded-lg flex items-center gap-2 text-red-300 text-sm"
               role="status"
@@ -1257,6 +1257,22 @@ const ChatArea = () => {
                     Sign in again
                   </a>{' '}
                   to continue chatting.
+                </span>
+              ) : authRequired ? (
+                // Issue #1266: the login expired and the automatic sign-in
+                // redirect was held back (it already ran moments ago). The
+                // conversation on screen is kept across the sign-in.
+                <span data-testid="auth-required-banner">
+                  Your session expired.{' '}
+                  <button
+                    type="button"
+                    onClick={() => reauthenticate?.()}
+                    className="underline font-medium hover:text-red-200"
+                    data-testid="auth-signin-button"
+                  >
+                    Sign in again
+                  </button>{' '}
+                  to continue. This conversation will be kept.
                 </span>
               ) : (
                 <span>

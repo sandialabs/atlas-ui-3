@@ -36,6 +36,8 @@ import { SEARCH_TOOL, ATLAS_SERVER, migrateToolName } from '../constants/atlasTo
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
+import { authRecovery, PROBE_OK } from '../utils/authRecovery'
+import { hasReauthSnapshot, saveReauthSnapshot, takeReauthSnapshot } from '../utils/reauthConversationSnapshot'
 
 // Safety timeout for stuck thinking state (no backend response)
 // How long to wait for a `conversation_saved` after a joined run ends before
@@ -594,6 +596,7 @@ export const ChatProvider = ({ children }) => {
 	// delegates to; clearChat's Undo action reaches it through this ref rather
 	// than reordering the callbacks.
 	const restoreUndoSnapshotRef = useRef(null)
+	const buildViewSnapshotRef = useRef(null)
 
 	// clearChat needs the full transcript to build its Undo snapshot, but must
 	// not take `messages` as a dependency: its identity would then change on
@@ -1599,6 +1602,31 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		})
 	}, [sendChatMessage, isThinking, isSynthesizing, isStreaming, toast])
 
+	// What the view would lose: the transcript, canvas and the conversation's
+	// bindings. Undo (New Chat) and the sign-in round trip (issue #1266) put it
+	// back through restoreUndoSnapshot. Rebuilt every render, read through a
+	// ref so callbacks always see the current view.
+	buildViewSnapshotRef.current = () => ({
+		id: activeConversationId || null,
+		// Replayed placeholder bubbles (issue #957) are transient -- a
+		// mid-answer fragment the run's stored transcript supersedes --
+		// so they are not part of what Undo puts back.
+		messages: latestMessagesRef.current.filter(m => !isReplayPlaceholder(m)).map(m => buildPersistedMessage(m)),
+		canvasContent: files.canvasContent || '',
+		metadata: {
+			workspace_id: conversationWorkspaceIdRef.current || null,
+			// The conversation's recorded classification (issue #1042):
+			// Undo reloads through loadSavedConversation, which reads it
+			// back, so the restored view keeps its level instead of being
+			// read as legacy (and the local autosave keeps the record).
+			...(conversationClassificationRef.current?.recorded
+				? { data_classification: conversationClassificationRef.current.level }
+				// An unreadable record stays unreadable (any non-string,
+				// non-null value reads back as invalid), never legacy.
+				: conversationClassificationRef.current?.invalid ? { data_classification: { invalid: true } } : {}),
+		},
+	})
+
 	const clearChat = useCallback(({ skipConfirm = false } = {}) => {
 		const isGenerating = isThinking || isSynthesizing || isStreaming
 		// Issue #884: when the current conversation is a tracked run, New Chat is
@@ -1621,26 +1649,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// frame and no re-seed while the UI happily shows the transcript back.
 		// With no id we skip the backend round-trip entirely and say so.
 		const undoSnapshot = (!skipConfirm && hasContent && !mustStopCurrentTurn)
-			? {
-				id: activeConversationId || null,
-				// Replayed placeholder bubbles (issue #957) are transient -- a
-				// mid-answer fragment the run's stored transcript supersedes --
-				// so they are not part of what Undo puts back.
-				messages: latestMessagesRef.current.filter(m => !isReplayPlaceholder(m)).map(m => buildPersistedMessage(m)),
-				canvasContent: files.canvasContent || '',
-				metadata: {
-					workspace_id: conversationWorkspaceIdRef.current || null,
-					// The conversation's recorded classification (issue #1042):
-					// Undo reloads through loadSavedConversation, which reads it
-					// back, so the restored view keeps its level instead of being
-					// read as legacy (and the local autosave keeps the record).
-					...(conversationClassificationRef.current?.recorded
-						? { data_classification: conversationClassificationRef.current.level }
-						// An unreadable record stays unreadable (any non-string,
-						// non-null value reads back as invalid), never legacy.
-						: conversationClassificationRef.current?.invalid ? { data_classification: { invalid: true } } : {}),
-				},
-			}
+			? buildViewSnapshotRef.current()
 			: null
 
 		// A second New Chat supersedes any offer still on screen.
@@ -2616,6 +2625,37 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	}, [loadSavedConversation, resetMessages, bulkAdd, addMessage, complianceEnabled, selections])
 
 	restoreUndoSnapshotRef.current = restoreUndoSnapshot
+
+	// Issue #1266: signing in again is a full-page navigation. Keep the open
+	// conversation in this tab's sessionStorage just before it, for this user
+	// only (see reauthConversationSnapshot.js).
+	const reauthUserRef = useRef(config.user)
+	reauthUserRef.current = config.user
+	useEffect(() => authRecovery.onBeforeReauth(() => {
+		if (!latestMessagesRef.current?.length || !buildViewSnapshotRef.current) return
+		saveReauthSnapshot(buildViewSnapshotRef.current(), reauthUserRef.current)
+	}), [])
+
+	// ...and put it back once the tab returns signed in. The identity is the
+	// server's answer to the session probe, not the cached config, so a
+	// different person signing in on the same tab never sees it.
+	useEffect(() => {
+		if (!hasReauthSnapshot()) return
+		let cancelled = false
+		authRecovery.probe().then(({ result, user }) => {
+			if (cancelled || result !== PROBE_OK || !user) return
+			const snapshot = takeReauthSnapshot(user)
+			if (!snapshot || latestMessagesRef.current.length > 0) return
+			const restore = restoreUndoSnapshotRef.current
+			if (!restore) return
+			Promise.resolve(restore(snapshot)).then(() => {
+				if (snapshot.canvasContent) files.setCanvasContent(snapshot.canvasContent)
+			})
+		})
+		return () => { cancelled = true }
+	// Once, on load.
+	// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [])
 
 	// Ask the backend for the file by name and let it answer. The name a chat
 	// or canvas download control carries is the one the tool advertised, while

@@ -101,6 +101,26 @@ describe('session_ended sign-in flow', () => {
       expect(url.searchParams.get('next')).toBe(window.location.pathname + window.location.search)
     })
 
+    it('asks the user to sign in when the automatic sign-in was held back (issue #1266)', () => {
+      const reauthenticate = vi.fn()
+      useWS.mockReturnValue({
+        // An authenticating proxy keeps an established socket open after the
+        // login behind it expired, so the banner shows while connected.
+        isConnected: true,
+        connectionStatus: 'Connected',
+        sessionEnded: false,
+        authRequired: true,
+        reauthenticate,
+        sendMessage: vi.fn(),
+      })
+      renderChat()
+
+      expect(screen.getByTestId('auth-required-banner')).toHaveTextContent('Your session expired.')
+      expect(screen.queryByText(/Disconnected from server/)).not.toBeInTheDocument()
+      screen.getByTestId('auth-signin-button').click()
+      expect(reauthenticate).toHaveBeenCalledTimes(1)
+    })
+
     it('keeps the ordinary disconnected banner when the session did not end', () => {
       useWS.mockReturnValue({
         isConnected: false,

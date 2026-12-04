@@ -1,6 +1,6 @@
 # Authentication & Authorization
 
-Last updated: 2026-10-21
+Last updated: 2026-12-04
 
 This page describes Atlas's **default** authentication mode: the application
 operates behind a reverse proxy and trusts an identity header injected by an
@@ -84,8 +84,30 @@ WebSocket connections follow the same authentication model as HTTP requests:
 **Security Note:** The WebSocket endpoint validates authentication **before** accepting the connection. This prevents unauthenticated users from establishing a connection that could receive error messages or timing information.
 
 **Frontend Behavior on Authentication Failure:**
-- If the `/api/config` endpoint returns an error (e.g., 401), the UI displays "Chat UI (Unauthenticated)" with user shown as "Unauthenticated"
-- If the WebSocket connection is rejected with code 1008, the connection status displays the authentication error reason
+- If the `/api/config` endpoint returns an error (e.g., 401) on first load, the UI displays "Chat UI (Unauthenticated)" with user shown as "Unauthenticated"
+- A refused upgrade reaches the browser as a bare 1006 close (the same code a dropped network gives), so the page never decides from the close code alone. It asks `GET /api/auth/session` instead; see [Session Expiry and Connection Recovery](#session-expiry-and-connection-recovery)
+
+### Session Expiry and Connection Recovery
+
+A tab left open overnight, a backend restart, a network drop and an expired login all look alike from inside the page. The frontend (`frontend/src/utils/authRecovery.js`, wired into `WSContext`) settles each suspected failure with one probe of `GET /api/auth/session`, an ordinary authenticated route that does no other work and is fetched with `redirect: 'manual'`:
+
+| Probe answer | Meaning | What the page does |
+| --- | --- | --- |
+| `200` | Signed in; the problem is connectivity | Reconnects the WebSocket (resuming its server session) |
+| `401`, or any redirect (an authenticating proxy bouncing to the IdP) | The login expired | Sends the tab through sign-in once (see below) |
+| Network error, `5xx`, timeout | The server is unreachable | Backs off with jitter (5 s doubling to 30 s) and retries |
+
+The probe runs when the socket drops or a reconnect is refused, when any same-origin `/api/` call gets a 401 or fails outright (throttled to one probe per 10 s), and when the tab wakes after sitting dormant: hidden for 60 s or more, restored from the back-forward cache, back online, or a timer that fired far too late because the machine slept. On wake, an open socket is also sent a `connection_ping`; a socket that does not answer within 10 s is treated as dead and replaced.
+
+**Signing in again.** A confirmed expired login triggers a top-level navigation to the page the user is on. The server (or the reverse proxy in front of it) answers that unauthenticated page load with its normal sign-in redirect, so the same flow works in proxy and OIDC mode, and the user returns to the same URL. Just before the navigation the open conversation is copied to the tab's `sessionStorage` and restored on return, but only to the same user, as confirmed by the probe, and only within 30 minutes.
+
+**No redirect loops.** The automatic redirect happens at most once every two minutes per tab. If the tab returns from the identity provider and the probe still fails, the page stops, shows *Your session expired. Sign in again*, and waits for the user. While sign-in is required, background pollers skip their requests and the socket re-checks slowly (30 s doubling to 5 min, plus whenever the user returns to the tab) instead of polling a 401.
+
+**Sub-resources are never redirected.** Only a page navigation (`Sec-Fetch-Mode: navigate` with destination `document`, or a client that sends no Fetch Metadata) is redirected to sign in. An unauthenticated stylesheet, script, image or `fetch()` gets a `401` with `Cache-Control: no-store`. A redirected stylesheet would only be blocked by the Content Security Policy at the identity provider, and with OIDC login enabled it would also start a login of its own, overwriting the state of the real one, which then fails with `invalid_state`. If your reverse proxy authenticates requests itself, configure it the same way: redirect page loads, answer other requests with 401.
+
+**Telling the two apart in logs.** Backend authentication failures are logged with an `[AUTH]` prefix (`[AUTH] Missing authentication for API endpoint`, `[AUTH] WebSocket authentication failed`, `[AUTH] OIDC session behind an open WebSocket ended`) and socket closes with `[CONN]` (`[CONN] WebSocket closed code=...`). The browser console uses the same `[auth]` and `[conn]` prefixes.
+
+**Multiple replicas.** The probe and the recovery logic keep no per-replica state. A reconnect resumes its session on any replica through the shared session store. One limitation remains in OIDC login mode: its session store is in-process (see [OIDC authentication](oidc-authentication.md)), so without sticky sessions a request routed to a replica that did not handle the login is unauthenticated. The loop guard above turns that into one sign-in prompt instead of a redirect loop. Multi-replica OIDC deployments should terminate login at the proxy (trusted-header mode) or route each session to one replica.
 
 ### WebSocket Origin Validation
 
@@ -234,7 +256,8 @@ location / {
 - When enabled, the middleware validates the proxy secret on every request (except static files and the auth endpoint)
 - If the secret is missing or incorrect:
   - **API endpoints** (`/api/*`): Return 401 Unauthorized
-  - **Browser endpoints**: Redirect to the configured auth URL
+  - **Page navigations**: Redirect to the configured auth URL
+  - **Sub-resources** (stylesheets, scripts, images, `fetch()` outside `/api/`): Return 401 Unauthorized, never a redirect
 - **Debug mode** (`DEBUG_MODE=true`): Proxy secret validation is automatically disabled for local development
 
 **Security Best Practices:**

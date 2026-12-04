@@ -158,6 +158,7 @@ from atlas.routes.oidc_auth_routes import api_router as oidc_api_router
 from atlas.routes.oidc_auth_routes import browser_router as oidc_browser_router
 from atlas.routes.persona_routes import router as persona_router
 from atlas.routes.prompt_library_routes import router as prompt_library_router
+from atlas.routes.session_check_routes import router as session_check_router
 from atlas.routes.suggestion_routes import suggestion_router
 from atlas.routes.telemetry_routes import telemetry_router
 from atlas.routes.user_prompt_routes import router as user_prompt_router
@@ -1787,6 +1788,7 @@ app.include_router(coordination_router)
 app.include_router(files_router)
 app.include_router(mcp_files_router)
 app.include_router(health_router)
+app.include_router(session_check_router)
 app.include_router(feedback_router)
 app.include_router(capture_router)
 app.include_router(llm_auth_router)
@@ -1962,6 +1964,7 @@ async def _enforce_oidc_frame_session(
         return
     if await _resolve_oidc_websocket_user(websocket, app_settings) == established_user:
         return
+    logger.warning("[AUTH] OIDC session behind an open WebSocket ended; closing with 4401")
     try:
         await websocket.send_json({
             "type": "session_ended",
@@ -2048,7 +2051,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # there can reopen header auth on WebSocket alone.
     if not config_manager.app_settings.feature_header_auth_enabled and oidc_ws_user is None:
         logger.warning(
-            "WebSocket authentication failed - no OIDC login session (header auth disabled). Client: %s",
+            "[AUTH] WebSocket authentication failed - no OIDC login session (header auth disabled). Client: %s",
             sanitize_for_logging(websocket.client)
         )
         raise WebSocketException(code=1008, reason="Authentication required. Please sign in.")
@@ -2061,14 +2064,14 @@ async def websocket_endpoint(websocket: WebSocket):
     ):
         if not config_manager.app_settings.proxy_secret:
             # Fail closed: proxy secret is required but not configured
-            logger.error("Proxy secret validation enabled but PROXY_SECRET is not set — rejecting WebSocket")
+            logger.error("[AUTH] Proxy secret validation enabled but PROXY_SECRET is not set — rejecting WebSocket")
             raise WebSocketException(code=1008, reason="Server misconfigured: proxy secret not set")
 
         proxy_secret_header = config_manager.app_settings.proxy_secret_header
         proxy_secret_value = websocket.headers.get(proxy_secret_header)
         if proxy_secret_value != config_manager.app_settings.proxy_secret:
             logger.warning(
-                "WS proxy secret mismatch on %s",
+                "[AUTH] WS proxy secret mismatch on %s",
                 sanitize_for_logging(websocket.client)
             )
             raise WebSocketException(code=1008, reason="Invalid proxy secret")
@@ -2113,7 +2116,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # PRODUCTION: Reject unauthenticated connections
     if not user_email:
         logger.warning(
-            "WebSocket authentication failed - no user found in %s header. Client: %s",
+            "[AUTH] WebSocket authentication failed - no user found in %s header. Client: %s",
             sanitize_for_logging(auth_header_name),
             sanitize_for_logging(websocket.client)
         )
@@ -2225,6 +2228,16 @@ async def websocket_endpoint(websocket: WebSocket):
             data = await websocket.receive_json()
             await _enforce_oidc_frame_session(websocket, app_settings, oidc_ws_user)
             message_type = data.get("type")
+
+            # Liveness probe (issue #1266). A tab that slept can hold a socket
+            # the browser still reports OPEN while the TCP connection behind it
+            # is gone; the client sends this after waking and replaces the
+            # socket when no answer comes. It runs after the per-frame OIDC
+            # check above, so an expired login is reported here too. It
+            # touches no session state.
+            if message_type == "connection_ping":
+                await websocket.send_json({"type": "connection_pong"})
+                continue
 
             # Debug: Log ALL incoming messages
             logger.debug(
@@ -3533,8 +3546,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     "message": f"Unknown message type: {sanitize_for_logging(message_type)}"
                 })
 
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as exc:
+        # [CONN] marks a connectivity event; authentication problems are
+        # logged as [AUTH] (issue #1266), so the two can be told apart.
+        logger.info(
+            "[CONN] WebSocket closed code=%s session=%s",
+            exc.code,
+            sanitize_for_logging(str(session_id)),
+        )
     finally:
         usage_timer = last_usage_request.get("timer")
         if usage_timer is not None and not usage_timer.done():
