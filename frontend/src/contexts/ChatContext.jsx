@@ -2682,10 +2682,12 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			if (latestMessagesRef.current.length > 0) return
 			const restore = restoreUndoSnapshotRef.current
 			if (!restore) return
-			// Unsaved (or unreachable) conversations come back display-only:
-			// there is no server record to reopen by id.
-			const displayOnly = snapshot.serverStored ? snapshot : { ...snapshot, id: null }
-			await Promise.resolve(restore(displayOnly))
+			// Everything that was not reopened from the server comes back
+			// display-only. Without a fetched record there is no proof the id
+			// exists (the save mode may have been switched to server after the
+			// conversation started), and a restore by an unknown id is refused,
+			// leaving navigation out of sync.
+			await Promise.resolve(restore({ ...snapshot, id: null }))
 			if (snapshot.canvasContent) files.setCanvasContent(snapshot.canvasContent)
 		} finally {
 			reauthRestoreBusyRef.current = false

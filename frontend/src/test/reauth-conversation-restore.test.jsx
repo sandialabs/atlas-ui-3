@@ -310,5 +310,8 @@ describe('keeping the conversation across sign-in (issue #1266)', () => {
     const { result } = renderChat()
     await flush()
     expect(result.current.messages.map(m => m.content)).toContain('Here is a draft')
+    // No record was confirmed (e.g. a 404 after switching to server save
+    // mode mid-chat), so it is never reopened by that id.
+    expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
   })
 })
