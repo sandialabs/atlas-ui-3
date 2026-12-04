@@ -101,6 +101,22 @@ describe('session_ended sign-in flow', () => {
       expect(url.searchParams.get('next')).toBe(window.location.pathname + window.location.search)
     })
 
+    it('sends the sign-in link through the recovery action, keeping the conversation', () => {
+      const reauthenticate = vi.fn()
+      useWS.mockReturnValue({
+        isConnected: false,
+        connectionStatus: `Unauthenticated: ${SESSION_ENDED_REASON}`,
+        sessionEnded: true,
+        authRequired: true,
+        reauthenticate,
+        sendMessage: vi.fn(),
+      })
+      renderChat()
+      const link = screen.getByTestId('session-signin-link')
+      link.click()
+      expect(reauthenticate).toHaveBeenCalledWith(link.getAttribute('href'))
+    })
+
     it('asks the user to sign in when the automatic sign-in was held back (issue #1266)', () => {
       const reauthenticate = vi.fn()
       useWS.mockReturnValue({

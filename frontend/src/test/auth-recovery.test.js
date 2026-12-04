@@ -23,6 +23,7 @@ import {
 import {
   REAUTH_SNAPSHOT_KEY,
   REAUTH_SNAPSHOT_MAX_AGE_MS,
+  discardReauthSnapshot,
   hasReauthSnapshot,
   saveReauthSnapshot,
   takeReauthSnapshot,
@@ -157,6 +158,23 @@ describe('createAuthRecovery', () => {
     expect(navigate).toHaveBeenCalledTimes(1)
   })
 
+  it('stays asked once asked: no automatic redirect after the cooldown either', async () => {
+    storage.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: clock }))
+    fetchImpl.mockResolvedValue(response(401))
+    await recovery.check('first')
+    expect(recovery.getState()).toBe(AUTH_STATE_REQUIRED)
+
+    clock += 10 * REAUTH_COOLDOWN_MS
+    await recovery.check('slow re-check')
+    expect(navigate).not.toHaveBeenCalled()
+    expect(recovery.getState()).toBe(AUTH_STATE_REQUIRED)
+  })
+
+  it('a manual sign-in can name its destination', () => {
+    recovery.reauthenticate({ manual: true, url: '/auth/oidc/login?next=%2Fchat' })
+    expect(navigate).toHaveBeenCalledWith('/auth/oidc/login?next=%2Fchat')
+  })
+
   it('never redirects automatically without storage for the loop guard', async () => {
     storage = null
     recovery = build()
@@ -276,6 +294,13 @@ describe('reauth conversation snapshot', () => {
     saveReauthSnapshot(snapshot, 'alice@example.com', { storage, now: () => 0 })
     expect(takeReauthSnapshot('mallory@example.com', { storage, now: () => 0 })).toBeNull()
     expect(storage.getItem(REAUTH_SNAPSHOT_KEY)).toBeNull()
+  })
+
+  it('can be dropped unread', () => {
+    const storage = memoryStorage()
+    saveReauthSnapshot(snapshot, 'alice@example.com', { storage, now: () => 0 })
+    discardReauthSnapshot({ storage })
+    expect(hasReauthSnapshot({ storage })).toBe(false)
   })
 
   it('expires', () => {

@@ -231,6 +231,29 @@ describe('WebSocket auth and connectivity recovery (issue #1266)', () => {
       expect(storage.getItem(REAUTH_ATTEMPT_KEY)).toBeNull()
     })
 
+    it('keeps re-checking while an authenticating proxy leaves the socket open', async () => {
+      // The loop guard already ran, so the failure is not redirected.
+      storage.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: Date.now() }))
+      mount()
+      await openStable()
+      const socket = latest()
+      fetchImpl.mockImplementation(async () => unauthorized())
+      await act(async () => {
+        await recovery.check('API request /api/config')
+      })
+      expect(ws.authRequired).toBe(true)
+      expect(ws.isConnected).toBe(true)
+
+      // The user signs in in another tab; no browser event reaches this one.
+      fetchImpl.mockImplementation(async () => ok())
+      await advance(60_000)
+      expect(ws.authRequired).toBe(false)
+      // The healthy socket was never replaced.
+      expect(sockets().length).toBe(1)
+      expect(latest()).toBe(socket)
+      expect(navigate).not.toHaveBeenCalled()
+    })
+
     it('the sign-in button is always honoured', async () => {
       storage.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: Date.now() }))
       fetchImpl.mockImplementation(async () => unauthorized())

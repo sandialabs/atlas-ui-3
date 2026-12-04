@@ -37,7 +37,7 @@ import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
 import { authRecovery, PROBE_OK } from '../utils/authRecovery'
-import { hasReauthSnapshot, saveReauthSnapshot, takeReauthSnapshot } from '../utils/reauthConversationSnapshot'
+import { discardReauthSnapshot, hasReauthSnapshot, saveReauthSnapshot, takeReauthSnapshot } from '../utils/reauthConversationSnapshot'
 
 // Safety timeout for stuck thinking state (no backend response)
 // How long to wait for a `conversation_saved` after a joined run ends before
@@ -2631,31 +2631,72 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	// only (see reauthConversationSnapshot.js).
 	const reauthUserRef = useRef(config.user)
 	reauthUserRef.current = config.user
+	const reauthSaveModeRef = useRef(saveMode)
+	reauthSaveModeRef.current = saveMode
 	useEffect(() => authRecovery.onBeforeReauth(() => {
 		if (!latestMessagesRef.current?.length || !buildViewSnapshotRef.current) return
-		saveReauthSnapshot(buildViewSnapshotRef.current(), reauthUserRef.current)
+		saveReauthSnapshot({
+			...buildViewSnapshotRef.current(),
+			// Only a server-saved conversation can be reopened by id: in the
+			// other modes the id has no record behind it and a restore by id
+			// would be refused, leaving the navigation unconfirmed.
+			serverStored: reauthSaveModeRef.current === 'server' && !!activeConversationIdRef.current,
+		}, reauthUserRef.current)
 	}), [])
 
 	// ...and put it back once the tab returns signed in. The identity is the
 	// server's answer to the session probe, not the cached config, so a
-	// different person signing in on the same tab never sees it.
-	useEffect(() => {
-		if (!hasReauthSnapshot()) return
-		let cancelled = false
-		authRecovery.probe().then(({ result, user }) => {
-			if (cancelled || result !== PROBE_OK || !user) return
+	// different person signing in on the same tab never sees it. Retried each
+	// time the socket (re)connects, so a probe that failed right after the
+	// sign-in does not lose the conversation; a conversation the user started
+	// in the meantime wins, and the stored copy is dropped.
+	const reauthRestoreBusyRef = useRef(false)
+	const restoreAfterReauth = useCallback(async () => {
+		if (reauthRestoreBusyRef.current || !hasReauthSnapshot()) return
+		if (latestMessagesRef.current.length > 0) {
+			discardReauthSnapshot()
+			return
+		}
+		reauthRestoreBusyRef.current = true
+		try {
+			const { result, user } = await authRecovery.probe()
+			if (result !== PROBE_OK || !user) return
 			const snapshot = takeReauthSnapshot(user)
 			if (!snapshot || latestMessagesRef.current.length > 0) return
+			if (snapshot.serverStored && snapshot.id) {
+				// A run may have finished while the user was signing in: open
+				// the server's current copy, as the sidebar would.
+				const level = snapshot.metadata?.data_classification
+				const query = typeof level === 'string' ? `?${new URLSearchParams({ compliance_level: level })}` : ''
+				try {
+					const res = await fetch(`/api/conversations/${encodeURIComponent(snapshot.id)}${query}`)
+					if (res.ok) {
+						const fullConv = await res.json()
+						if (latestMessagesRef.current.length === 0) loadSavedConversationRef.current(fullConv)
+						return
+					}
+				} catch {
+					// Fall back to the copy kept in the tab.
+				}
+			}
+			if (latestMessagesRef.current.length > 0) return
 			const restore = restoreUndoSnapshotRef.current
 			if (!restore) return
-			Promise.resolve(restore(snapshot)).then(() => {
-				if (snapshot.canvasContent) files.setCanvasContent(snapshot.canvasContent)
-			})
-		})
-		return () => { cancelled = true }
-	// Once, on load.
+			// Unsaved (or unreachable) conversations come back display-only:
+			// there is no server record to reopen by id.
+			const displayOnly = snapshot.serverStored ? snapshot : { ...snapshot, id: null }
+			await Promise.resolve(restore(displayOnly))
+			if (snapshot.canvasContent) files.setCanvasContent(snapshot.canvasContent)
+		} finally {
+			reauthRestoreBusyRef.current = false
+		}
+	// Stable on purpose: it probes, so it must run on (re)connect only, never
+	// on every render.
 	// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [])
+	useEffect(() => {
+		restoreAfterReauth()
+	}, [isConnected, restoreAfterReauth])
 
 	// Ask the backend for the file by name and let it answer. The name a chat
 	// or canvas download control carries is the one the tool advertised, while

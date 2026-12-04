@@ -72,6 +72,8 @@ export const WSProvider = ({ children, recovery = defaultAuthRecovery }) => {
   // reveal a tab that sat dormant (hidden, or the machine asleep).
   const hiddenAtRef = useRef(null)
   const healthCheckDueAtRef = useRef(0)
+  // When an open socket next re-checks a required sign-in.
+  const authRecheckAtRef = useRef(0)
   const wsRef = useRef(null)
   const messageHandlersRef = useRef([])
   // Consecutive failed connection attempts (a socket that closed before it
@@ -553,7 +555,19 @@ export const WSProvider = ({ children, recovery = defaultAuthRecovery }) => {
         // Connected (or connecting): nothing to fetch. Check again at the
         // normal interval, after a dormancy check if the timer overslept.
         scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
-        if (lateBy >= DORMANT_THRESHOLD_MS) validateAfterDormancy('the computer slept')
+        if (lateBy >= DORMANT_THRESHOLD_MS) {
+          validateAfterDormancy('the computer slept')
+        } else if (recovery.getState() === AUTH_STATE_REQUIRED && Date.now() >= authRecheckAtRef.current) {
+          // Sign-in is required but an authenticating proxy left the socket
+          // open: keep re-checking slowly, so a sign-in made in another tab
+          // clears the prompt. The healthy socket is left alone.
+          authFailuresRef.current += 1
+          authRecheckAtRef.current = Date.now() +
+            calculateBackoffDelay(authFailuresRef.current, AUTH_RECHECK_BASE_MS, AUTH_RECHECK_MAX_MS)
+          recovery.check('sign-in re-check').then(({ result }) => {
+            if (result === PROBE_OK) authFailuresRef.current = 0
+          })
+        }
         return
       }
       // The socket is down, or its login was ended. Ask the server which of
@@ -681,7 +695,8 @@ export const WSProvider = ({ children, recovery = defaultAuthRecovery }) => {
     sessionEnded,
     authRequired,
     // The user's own request to sign in again; always honoured.
-    reauthenticate: () => recovery.reauthenticate({ manual: true }),
+    // `url` overrides the destination (the OIDC login link after a 4401).
+    reauthenticate: (url) => recovery.reauthenticate({ manual: true, url }),
     sendMessage,
     navigationState,
     addMessageHandler,

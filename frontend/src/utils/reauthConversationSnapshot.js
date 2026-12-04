@@ -77,3 +77,12 @@ export function takeReauthSnapshot(user, {
     return null
   }
 }
+
+/** Drops a stored snapshot unread (the user has moved on). */
+export function discardReauthSnapshot({ storage = browserSessionStorage() } = {}) {
+  try {
+    storage?.removeItem(REAUTH_SNAPSHOT_KEY)
+  } catch {
+    // Nothing stored, or storage unavailable.
+  }
+}

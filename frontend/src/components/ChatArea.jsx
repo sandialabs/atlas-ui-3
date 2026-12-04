@@ -1253,6 +1253,13 @@ const ChatArea = () => {
                     href={`/auth/oidc/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`}
                     className="underline font-medium hover:text-red-200"
                     data-testid="session-signin-link"
+                    onClick={(event) => {
+                      // Through the recovery action, so the open conversation
+                      // is kept across the sign-in (issue #1266).
+                      if (!reauthenticate) return
+                      event.preventDefault()
+                      reauthenticate(event.currentTarget.getAttribute('href'))
+                    }}
                   >
                     Sign in again
                   </a>{' '}

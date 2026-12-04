@@ -139,8 +139,10 @@ export function createAuthRecovery({
   }
 
   // Sends the tab through sign-in. `manual` is the user's own click, which is
-  // always honoured; the loop guard only limits automatic redirects.
-  const reauthenticate = ({ manual = false, source = 'user' } = {}) => {
+  // always honoured; the loop guard only limits automatic redirects. `url`
+  // overrides the destination (by default the page itself, which the server
+  // or proxy answers with its sign-in redirect).
+  const reauthenticate = ({ manual = false, source = 'user', url } = {}) => {
     try {
       storage?.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: now(), source }))
     } catch {
@@ -160,13 +162,17 @@ export function createAuthRecovery({
     })
     setState(AUTH_STATE_REDIRECTING)
     logger.warn(`[auth] Signing in again (${manual ? 'requested by the user' : `automatic, after ${source}`}).`)
-    navigate(currentUrl())
+    navigate(url || currentUrl())
     return true
   }
 
   // A confirmed authentication failure: redirect once, then ask.
   const handleAuthFailure = (source) => {
     if (state === AUTH_STATE_REDIRECTING) return
+    // Once the user has been asked, stay asked: only a successful probe or
+    // their own click ends it. An automatic redirect after the cooldown would
+    // be the loop the guard exists to stop.
+    if (state === AUTH_STATE_REQUIRED) return
     logger.warn(`[auth] Authentication failure confirmed (${source}): the login session is no longer valid.`)
     if (canRedirectAutomatically()) {
       reauthenticate({ source })
@@ -181,7 +187,7 @@ export function createAuthRecovery({
   const probe = () => {
     if (inFlight) return inFlight
     inFlight = (async () => {
-      let result = PROBE_UNAVAILABLE
+      let result
       let user
       try {
         const init = {
