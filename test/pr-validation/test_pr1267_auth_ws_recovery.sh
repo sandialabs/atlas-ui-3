@@ -1,5 +1,5 @@
 #!/bin/bash
-# Test script for issue #1266: recovery from expired sign-ins and persistent
+# Test script for PR #1267 (issue #1266): recovery from expired sign-ins and persistent
 # WebSocket disconnections.
 #
 # Against a real backend (header auth, DEBUG_MODE=false, so nothing falls back
