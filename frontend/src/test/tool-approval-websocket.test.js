@@ -533,6 +533,24 @@ describe('Tool Approval WebSocket Tests', () => {
       })
     })
 
+    it('scopes an elicitation frame that names no conversation', () => {
+      deps.enqueueElicitation = vi.fn()
+      deps.getVisibleConversationId = () => 'conv-on-screen'
+      handler = createWebSocketHandler(deps)
+      // The run this connection started: its conversation is known.
+      handler({ type: 'run_status', run: { run_id: 'run-7', conversation_id: 'conv-of-run', status: 'running' } })
+      handler({
+        type: 'elicitation_request', elicitation_id: 'e1', tool_call_id: 'c1', tool_name: 'ask',
+        message: 'Name?', response_schema: {}, run_id: 'run-7',
+      })
+      handler({
+        type: 'elicitation_request', elicitation_id: 'e2', tool_call_id: 'c2', tool_name: 'ask',
+        message: 'Name?', response_schema: {},
+      })
+      expect(deps.enqueueElicitation.mock.calls[0][0].conversation_id).toBe('conv-of-run')
+      expect(deps.enqueueElicitation.mock.calls[1][0].conversation_id).toBe('conv-on-screen')
+    })
+
     it('drops a queued elicitation the server no longer knows', () => {
       deps.settleElicitation = vi.fn()
       handler = createWebSocketHandler(deps)

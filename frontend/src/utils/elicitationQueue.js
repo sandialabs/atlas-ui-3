@@ -8,11 +8,22 @@
  * never be answered and its tool would sit until the elicitation timed out.
  */
 
+/**
+ * Most questions held at once. The server already cancels questions past its
+ * own per-user limit (see MAX_OPEN_ELICITATIONS_PER_USER in mcp_routing.py),
+ * so this only guards the browser against a backend that does not.
+ */
+export const MAX_QUEUED_ELICITATIONS = 50
+
 /** Add a request, ignoring one that is already queued (a replayed event). */
 export function enqueueElicitation(queue, request) {
   const list = Array.isArray(queue) ? queue : []
   if (!request || !request.elicitation_id) return list
   if (list.some(item => item.elicitation_id === request.elicitation_id)) return list
+  if (list.length >= MAX_QUEUED_ELICITATIONS) {
+    console.warn('Elicitation queue is full; request ignored', request.elicitation_id)
+    return list
+  }
   return [...list, request]
 }
 
@@ -58,11 +69,24 @@ export function reconcileElicitations(queue, execution) {
  * question of the conversation left behind would otherwise stay at the head
  * of the queue, over a conversation it has nothing to do with, and hold back
  * every later prompt. It is not lost: its run still holds it, and the server
- * sends it again when that conversation is reopened. A question with no
- * conversation cannot be re-sent that way, so it stays.
+ * sends it again when that conversation is reopened.
+ *
+ * A question with no conversation (the frame named none and nothing was on
+ * screen when it arrived) belongs to no conversation the user can return to,
+ * so it leaves too; see `unplacedElicitations` for answering it.
  */
 export function scopeElicitations(queue, conversationId) {
   const list = Array.isArray(queue) ? queue : []
-  const next = list.filter(item => !item.conversation_id || item.conversation_id === conversationId)
+  const next = list.filter(item => !!conversationId && item.conversation_id === conversationId)
   return next.length === list.length ? list : next
+}
+
+/**
+ * Questions `scopeElicitations` drops that no reopened conversation will
+ * bring back. Their tools are still waiting, so the caller cancels them
+ * rather than leave each to its timeout.
+ */
+export function unplacedElicitations(queue) {
+  const list = Array.isArray(queue) ? queue : []
+  return list.filter(item => !item.conversation_id)
 }

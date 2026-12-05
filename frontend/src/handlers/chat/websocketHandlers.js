@@ -275,6 +275,15 @@ export function resetInterruptedRunNotices() {
   liveRunByConversation.clear()
 }
 
+/** The conversation a live run belongs to, if this connection has seen it start. */
+function conversationOfRun(runId) {
+  if (!runId) return null
+  for (const [conversationId, liveRunId] of liveRunByConversation) {
+    if (liveRunId === runId) return conversationId
+  }
+  return null
+}
+
 function noteLiveRun(type, run) {
   if (!run?.conversation_id || !run.run_id) return
   const live = type === 'run_started' || (run.status !== 'completed' && run.status !== 'failed' && run.status !== 'cancelled')
@@ -1272,7 +1281,13 @@ export function createWebSocketHandler(deps) {
               run_id: data.run_id,
               execution_revision: data.execution_revision,
               // Which conversation it is shown with; see scopeElicitations.
+              // A frame that names none is applied to the conversation on
+              // screen (only a background run's frames are filed elsewhere),
+              // so it is scoped to its run's conversation or to that one.
               conversation_id: data.conversation_id
+                || conversationOfRun(data.run_id)
+                || (typeof getVisibleConversationId === 'function' ? getVisibleConversationId() : null)
+                || null
             })
           } else {
             console.error('enqueueElicitation is not available', {

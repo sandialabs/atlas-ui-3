@@ -14,7 +14,14 @@ import {
   parseResponseSchema,
   safeElicitationUrl,
 } from '../utils/elicitationSchema'
-import { enqueueElicitation, reconcileElicitations, scopeElicitations, settleElicitation } from '../utils/elicitationQueue'
+import {
+  MAX_QUEUED_ELICITATIONS,
+  enqueueElicitation,
+  reconcileElicitations,
+  scopeElicitations,
+  settleElicitation,
+  unplacedElicitations,
+} from '../utils/elicitationQueue'
 
 const schemaOf = (properties, required = []) => ({ type: 'object', properties, required })
 
@@ -303,16 +310,37 @@ describe('scopeElicitations', () => {
   const unplaced = { elicitation_id: 'c' }
 
   it('drops questions of another conversation when one is opened', () => {
-    expect(scopeElicitations([elsewhere, here, unplaced], 'c1')).toEqual([here, unplaced])
+    expect(scopeElicitations([elsewhere, here], 'c1')).toEqual([here])
   })
 
-  it('drops every conversation question for a new chat', () => {
-    expect(scopeElicitations([elsewhere, here, unplaced], null)).toEqual([unplaced])
+  it('drops every question for a new chat', () => {
+    expect(scopeElicitations([elsewhere, here, unplaced], null)).toEqual([])
+  })
+
+  it('never lets a question with no conversation block the next one', () => {
+    // It would otherwise sit at the head of the queue over every later prompt.
+    expect(scopeElicitations([unplaced, here], 'c1')).toEqual([here])
   })
 
   it('returns the same queue when nothing is out of place', () => {
-    const queue = [here, unplaced]
+    const queue = [here]
     expect(scopeElicitations(queue, 'c1')).toBe(queue)
     expect(scopeElicitations(null, 'c1')).toEqual([])
+  })
+
+  it('names the dropped questions no reopened conversation brings back', () => {
+    expect(unplacedElicitations([elsewhere, here, unplaced])).toEqual([unplaced])
+    expect(unplacedElicitations(null)).toEqual([])
+  })
+})
+
+describe('elicitation queue bound', () => {
+  it('ignores requests past the limit', () => {
+    let queue = []
+    for (let i = 0; i < MAX_QUEUED_ELICITATIONS + 5; i += 1) {
+      queue = enqueueElicitation(queue, { elicitation_id: `e${i}` })
+    }
+    expect(queue).toHaveLength(MAX_QUEUED_ELICITATIONS)
+    expect(queue[0].elicitation_id).toBe('e0')
   })
 })
