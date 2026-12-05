@@ -94,8 +94,9 @@ const AudioSettingsSection = ({ reduceHelpText = false }) => {
               ? null
               : `${help}${hasExplicitAudioPreference(preference) ? '' : ' Currently following your administrator\'s default.'}`}
           />,
-          // Directly under the microphone switch it qualifies.
-          row.capability === 'stt' && (
+          // Directly under the microphone switch it qualifies, and only
+          // while that button is shown: with no microphone it does nothing.
+          row.capability === 'stt' && checked && (
             <SettingSwitch
               key={AUTO_SUBMIT_ROW.id}
               id={AUTO_SUBMIT_ROW.id}

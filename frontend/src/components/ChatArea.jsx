@@ -529,13 +529,26 @@ const ChatArea = () => {
       }
 
       // Keep the user's text if the send was rejected (e.g. disconnected) so
-      // they don't lose their message.
-      if (!sendChatMessage(message, allFiles)) return false
+      // they don't lose their message. A throw counts as a refusal: retrying
+      // could send the same message twice.
+      let sent
+      try {
+        sent = sendChatMessage(message, allFiles)
+      } catch (error) {
+        console.error('Error in handleSubmit:', error)
+        sent = false
+      }
+      if (!sent) return false
       resumeFollowing()
-      // Clear only the draft that was sent. A different draft written while
-      // this send waited on @file processing (and refused by the in-flight
-      // guard) stays in the box instead of being lost.
-      setInputValue(current => (current === draft ? '' : current))
+      // Clear only what was sent. Text added while this send waited on @file
+      // processing (refused by the in-flight guard) stays in the box; when it
+      // was appended to the sent draft, as a second dictation is, only the
+      // new part stays, so the next send does not repeat the first.
+      setInputValue(current => {
+        if (current === draft) return ''
+        if (current.startsWith(draft)) return current.slice(draft.length).replace(/^\s+/, '')
+        return current
+      })
 
       // Reset textarea height through the shared helper so the send path
       // cannot displace the transcript either (#866).
@@ -685,13 +698,7 @@ const ChatArea = () => {
     }
     // Sent: no focus, so a phone does not raise its keyboard for a message
     // that is already on its way. Refused: the user edits or resends it.
-    submitDraft(draft).then(
-      sent => { if (!sent) focusDraft() },
-      error => {
-        console.error('Error sending dictated message:', error)
-        focusDraft()
-      },
-    )
+    submitDraft(draft).then(sent => { if (!sent) focusDraft() })
   }
 
   const handleInputChange = (e) => {

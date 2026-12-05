@@ -318,7 +318,7 @@ A user preference can never turn on a capability that step 1 denies.
 
 The same Voice section has an **Automatically submit voice queries** switch
 (`autoSubmitDictation` in `chatui-settings`, off by default, no administrator
-default). With it on, a successful, non-empty transcript is sent through the
+default; shown only while the microphone button is). With it on, a successful, non-empty transcript is sent through the
 composer's normal send path as soon as it arrives, so the usual send guards and
 tool-approval rules apply; cancelled, failed and empty transcriptions are never
 sent. **Reset to defaults** turns it off.

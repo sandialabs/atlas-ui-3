@@ -156,6 +156,13 @@ describe('the setting', () => {
     expect(updateSettings).toHaveBeenCalledWith({ autoSubmitDictation: false })
   })
 
+  it('is only offered while the microphone button is shown', () => {
+    useChat.mockReturnValue({ audio: { stt: AVAILABLE, tts: AVAILABLE }, settings: { showSttButton: false }, updateSettings: vi.fn() })
+    render(<AudioSettingsSection />)
+    expect(screen.getByRole('switch', { name: 'Show microphone button' }).getAttribute('aria-checked')).toBe('false')
+    expect(screen.queryByRole('switch', { name: 'Automatically submit voice queries' })).toBeNull()
+  })
+
   it('is not offered when dictation is not available', () => {
     useChat.mockReturnValue({ audio: { stt: UNAVAILABLE, tts: AVAILABLE }, settings: {}, updateSettings: vi.fn() })
     render(<AudioSettingsSection />)
@@ -257,6 +264,18 @@ describe('dictation with automatic submission on', () => {
     await waitFor(() => expect(textarea.value).toBe('not delivered'))
   })
 
+  it('keeps the draft, sending once, when the connection throws', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    sendChatMessage.mockImplementation(() => { throw new Error('socket gone') })
+    stubFetch(transcript('thrown away?'))
+    const textarea = renderChat()
+    await dictate()
+    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(textarea.value).toBe('thrown away?'))
+    expect(consoleError).toHaveBeenCalled()
+    consoleError.mockRestore()
+  })
+
   it('does not send while signed out', async () => {
     useWS.mockReturnValue({ isConnected: true, connectionStatus: 'Connected', sendMessage: vi.fn(), authRequired: true })
     stubFetch(transcript('needs a login'))
@@ -353,7 +372,8 @@ describe('dictation with automatic submission on', () => {
 
     await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(1))
     expect(sendChatMessage).toHaveBeenCalledWith('summarize @file notes.txt', { 'notes.txt': 'Zm9v' })
-    // The newer draft is not cleared by the first send's completion.
-    expect(textarea.value).toBe('summarize @file notes.txt and list the owners')
+    // The newer words are not cleared by the first send's completion, and
+    // the part already sent is not left in the box to be sent again.
+    await waitFor(() => expect(textarea.value).toBe('and list the owners'))
   })
 })

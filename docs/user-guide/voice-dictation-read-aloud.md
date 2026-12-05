@@ -25,7 +25,8 @@ or neither.
 ### Sending dictated prompts automatically
 
 To skip step 4, open **Settings**, go to **General**, find **Voice**, and turn
-on **Automatically submit voice queries**. It is off until you turn it on, and
+on **Automatically submit voice queries** (shown while the microphone button
+is). It is off until you turn it on, and
 your choice is saved in this browser. With it on, the message is sent as soon
 as the transcription finishes, including anything you had already typed in the
 message box. It works the same on desktop and on a phone.
