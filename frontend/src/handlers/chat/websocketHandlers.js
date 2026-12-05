@@ -1265,8 +1265,20 @@ export function createWebSocketHandler(deps) {
             } : msg))
           })
           break
-        case 'elicitation_request':
+        case 'elicitation_request': {
           // Queue the request; the dialog shows one at a time, oldest first.
+          // A frame naming its run but not its conversation skipped the
+          // background-run routing above. When that run belongs to a
+          // conversation that is not on screen, file it the same way: the
+          // server asks again when that conversation is reopened.
+          const runConversation = !data.conversation_id ? conversationOfRun(data.run_id) : null
+          const visibleNow = typeof getVisibleConversationId === 'function' ? getVisibleConversationId() : null
+          if (runConversation && runConversation !== visibleNow) {
+            if (typeof onRunStatus === 'function') {
+              onRunStatus({ type: 'background_activity', conversation_id: runConversation, run_id: data.run_id, frame: data })
+            }
+            break
+          }
           try { setIsThinking(false) } catch { /* no-op */ }
           if (typeof enqueueElicitation === 'function') {
             enqueueElicitation({
@@ -1296,6 +1308,7 @@ export function createWebSocketHandler(deps) {
             })
           }
           break
+        }
         case 'elicitation_settled':
           // The question was answered (here, in another tab, or by a timeout
           // on the server). Take it out of the queue if it is still there.

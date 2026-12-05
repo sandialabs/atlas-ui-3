@@ -287,6 +287,23 @@ describe('string formats', () => {
     expect(isFieldValid(optional, '')).toBe(true)
   })
 
+  it('keeps the milliseconds of a date-time default', () => {
+    const fields = parseResponseSchema(schemaOf({
+      when: { type: 'string', format: 'date-time', default: '2027-01-15T09:30:00.500Z' },
+    }))
+    const start = initialFormData(fields)
+    expect(start.when).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.500$/)
+    expect(buildResponseData(fields, start)).toEqual({ when: '2027-01-15T09:30:00.500Z' })
+  })
+
+  it('counts string lengths in code points, as JSON Schema does', () => {
+    const [atLeastTwo] = parseResponseSchema(schemaOf({ value: { type: 'string', minLength: 2 } }, ['value']))
+    const [atMostOne] = parseResponseSchema(schemaOf({ value: { type: 'string', maxLength: 1 } }, ['value']))
+    const mathBold = '\u{1D400}' // one code point, two UTF-16 units
+    expect(isFieldValid(atLeastTwo, mathBold)).toBe(false)
+    expect(isFieldValid(atMostOne, mathBold)).toBe(true)
+  })
+
   it('shows a date-time default as local time and answers with the same instant', () => {
     const fields = parseResponseSchema(schemaOf({
       when: { type: 'string', format: 'date-time', default: '2027-01-15T09:30:00Z' },

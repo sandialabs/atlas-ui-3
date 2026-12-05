@@ -86,7 +86,12 @@ function localDateTimeText(value) {
   if (Number.isNaN(instant.getTime())) return ''
   const pad = number => String(number).padStart(2, '0')
   const date = `${String(instant.getFullYear()).padStart(4, '0')}-${pad(instant.getMonth() + 1)}-${pad(instant.getDate())}`
-  const seconds = instant.getSeconds() ? `:${pad(instant.getSeconds())}` : ''
+  // Seconds and milliseconds only when present, so the untouched default
+  // answers with exactly the instant it was given.
+  const millis = instant.getMilliseconds()
+  const seconds = instant.getSeconds() || millis
+    ? `:${pad(instant.getSeconds())}${millis ? `.${String(millis).padStart(3, '0')}` : ''}`
+    : ''
   return `${date}T${pad(instant.getHours())}:${pad(instant.getMinutes())}${seconds}`
 }
 
@@ -165,8 +170,10 @@ export function isFieldValid(field, value) {
   }
   if (field.type === 'string') {
     const text = String(value)
-    if (typeof field.minLength === 'number' && text.length < field.minLength) return false
-    if (typeof field.maxLength === 'number' && text.length > field.maxLength) return false
+    // JSON Schema lengths count code points, not UTF-16 units (`.length`).
+    const length = [...text].length
+    if (typeof field.minLength === 'number' && length < field.minLength) return false
+    if (typeof field.maxLength === 'number' && length > field.maxLength) return false
     if (field.format && !matchesFormat(field.format, text)) return false
   }
   return true

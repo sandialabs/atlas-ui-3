@@ -305,8 +305,8 @@ const FormField = ({ field, value, onChange }) => {
             className={INPUT_CLASS}
             placeholder={description || `Enter ${label}`}
             required={required}
-            minLength={field.minLength}
-            maxLength={field.maxLength}
+            // No native minLength/maxLength: they count UTF-16 units, while
+            // the schema counts code points. isFieldValid enforces them.
             aria-label={label}
           />
         )
