@@ -62,7 +62,6 @@ const ChatArea = () => {
   const [isDragOver, setIsDragOver] = useState(false)
   // Short windows collapse the attached-file list until the user asks for it.
   const [attachedFilesOpen, setAttachedFilesOpen] = useState(false)
-  const [composerFocused, setComposerFocused] = useState(false)
   const textareaRef = useRef(null)
   const messagesRef = useRef(null)
   const followBottomRef = useRef(true)
@@ -1619,8 +1618,6 @@ const ChatArea = () => {
                 onChange={handleInputChange}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
-                onFocus={() => setComposerFocused(true)}
-                onBlur={() => setComposerFocused(false)}
                 placeholder={isMobile ? "Type a message..." : "Type a message... (/ or @ for help)"}
                 rows={1}
                 className={`w-full px-4 py-3 bg-gray-800 rounded-lg text-gray-200 placeholder-gray-400 resize-none focus:outline-none focus:ring-2 focus:border-transparent ${
@@ -1769,9 +1766,6 @@ const ChatArea = () => {
                 contextCompaction={contextCompaction}
                 disabled={!isConnected || isThinking || isStreaming || isAgentRunning}
               />
-              {(!shortViewport || composerFocused) && (
-                <span className="hidden sm:inline">Press Shift + Enter for new line</span>
-              )}
             </div>
           </div>
           </div>

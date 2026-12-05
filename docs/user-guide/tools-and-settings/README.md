@@ -1,6 +1,6 @@
 # Tools and Settings Panel (issue #836)
 
-Last updated: 2026-11-08
+Last updated: 2026-12-05
 
 The top bar used to carry three separate entry points -- a wrench for tools and
 integrations, a gear for settings, and a sun/moon for the theme. They are now
@@ -70,11 +70,14 @@ activate it to get the same file list and extraction controls back. When the
 window is also wide, the agent status and the active-tools row share one
 line. The longer status explanation is still there for a screen reader. The
 workspace switcher stays in the header on these windows, so it is not repeated
-under the message box. The Shift+Enter hint appears while the message box is
-focused. With a mouse or trackpad the feedback button sits in the composer
+under the message box. With a mouse or trackpad the feedback button sits in the composer
 band, beside the controls, instead of over the transcript; on a touch screen
 it floats above the composer instead (see below). Taller windows keep the
 previous layout.
+
+In the message box, **Enter** sends and **Shift+Enter** starts a new line. The
+composer does not show a permanent reminder of this shortcut (issue #1270), so
+the space goes to the conversation.
 
 On a phone (narrower than 640px) the composer switches to a mobile layout
 rather than the desktop one squeezed down. The message box takes the full
