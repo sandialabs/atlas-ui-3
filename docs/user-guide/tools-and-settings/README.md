@@ -70,11 +70,15 @@ activate it to get the same file list and extraction controls back. When the
 window is also wide, the agent status and the active-tools row share one
 line. The longer status explanation is still there for a screen reader. The
 workspace switcher stays in the header on these windows, so it is not repeated
-under the message box. The Shift+Enter hint appears while the message box is
-focused. With a mouse or trackpad the feedback button sits in the composer
+under the message box. With a mouse or trackpad the feedback button sits in the composer
 band, beside the controls, instead of over the transcript; on a touch screen
 it floats above the composer instead (see below). Taller windows keep the
 previous layout.
+
+In the message box, **Enter** sends and **Shift+Enter** starts a new line. The
+composer does not show a permanent reminder of this shortcut (issue #1270), so
+the space goes to the conversation; screen readers still announce it when the
+message box takes focus.
 
 The composer is one box: the message box spans its full width, and every
 control sits on a toolbar underneath -- attach on the left, then the model,
@@ -96,8 +100,7 @@ the toolbar, and it is the same text field throughout, so the keyboard,
 the cursor and a dictation in progress are not interrupted. The toolbar
 controls shrink to icons (the prompt and context controls name themselves in
 their tooltip and to a screen reader), their panels open across the full
-composer width, and the Shift+Enter hint and the second workspace switcher
-are left out. On the narrowest phones, if the controls still do not fit, the
+composer width, and the second workspace switcher is left out. On the narrowest phones, if the controls still do not fit, the
 model, tools, prompt and context group scrolls sideways; attach, dictation,
 Stop and Send always stay in place.
 

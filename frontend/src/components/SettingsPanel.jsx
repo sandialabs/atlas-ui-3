@@ -345,8 +345,9 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
     // context-owned switches. updateSettings merges over the latest stored
     // snapshot, so the payload must name them explicitly.
     // The audio switches go back to "no choice made", so the administrator's
-    // default visibility applies again (#1251).
-    updateCtxSettings({ ...defaults, autoApproveTools: false, compactMessages: true, showSttButton: null, showTtsButton: null, ttsPlaybackRate: 1 })
+    // default visibility applies again (#1251); automatic dictation
+    // sending goes back off (#1269).
+    updateCtxSettings({ ...defaults, autoApproveTools: false, compactMessages: true, showSttButton: null, showTtsButton: null, autoSubmitDictation: false, ttsPlaybackRate: 1 })
     setSettings(defaults)
     setHasChanges(false)
   }

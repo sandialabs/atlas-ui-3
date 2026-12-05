@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = {
   // administrator's default visibility applies; true/false is the user's own.
   showSttButton: null,
   showTtsButton: null,
+  autoSubmitDictation: false,  // Send a dictated draft once transcribed (#1269)
   ttsPlaybackRate: 1  // Read-aloud speed, remembered between messages
 }
 

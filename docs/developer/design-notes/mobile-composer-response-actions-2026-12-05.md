@@ -41,7 +41,6 @@ beneath. On a 375px phone the buttons took about 40% of the row's width.
   `composer-xnarrow-hide`, `composer-model-anchor`) apply the same look from
   the container query. Tailwind 3 has no container variants without a plugin,
   so these live as plain CSS.
-  - `max-width: 48rem`: drop the Shift+Enter hint.
   - `max-width: 40rem`: two-line minimum once focused or with a draft
     (`:focus-within` / `data-has-text`), icon-only prompt control, short
     context estimate, tool count without the word, no second workspace
@@ -111,3 +110,19 @@ result still shows. Code-block copy buttons are unchanged.
   stay in the header.
 - `test_e2e/tests/mobile-toolbar-panel.spec.js` (local only) still opens the
   first panel through the "Chat controls" group.
+
+## Screenshots
+
+Taken with Playwright against a built bundle (mock LLM and mock audio
+service).
+
+| | |
+|---|---|
+| ![375px, empty composer](images/1268/phone-375-empty.png) | ![375px, typing a three-line prompt](images/1268/phone-375-typing.png) |
+| ![375px, Copy and Read aloud under the reply](images/1268/phone-375-response-actions.png) | ![375px, Read aloud playing: pause, stop, speed](images/1268/phone-375-read-aloud.png) |
+| ![375px, dictation recording](images/1268/phone-375-dictation.png) | ![320px, typing](images/1268/phone-320-typing.png) |
+| ![375px, light theme](images/1268/phone-375-light.png) | ![768px with the sidebar open: narrow composer on a wide screen](images/1268/tablet-768-sidebar-typing.png) |
+
+![1000px with a long model name: the settings wrap above the action buttons](images/1268/desktop-1000-long-model.png)
+
+![1280px: response actions under the reply, composer toolbar](images/1268/desktop-1280-response-actions.png)

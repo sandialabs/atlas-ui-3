@@ -161,30 +161,11 @@ describe('short-viewport composer (issue #1135)', () => {
     expect(screen.queryByText(/file\(s\) uploaded/)).not.toBeInTheDocument()
   })
 
-  it('shows the newline hint only while the message box is focused', () => {
-    short = true
-    vi.useFakeTimers()
-    try {
-      renderChat()
-      expect(screen.queryByText(/Press Shift \+ Enter/)).not.toBeInTheDocument()
-      const box = screen.getByPlaceholderText(/Type a message/)
-      fireEvent.focus(box)
-      expect(screen.getByText(/Press Shift \+ Enter/)).toBeInTheDocument()
-      fireEvent.blur(box)
-      expect(screen.queryByText(/Press Shift \+ Enter/)).not.toBeInTheDocument()
-    } finally {
-      cleanup()
-      vi.clearAllTimers()
-      vi.useRealTimers()
-    }
-  })
-
   it('keeps the full composer on a tall window', () => {
     short = false
     renderChat()
 
     expect(screen.getByRole('button', { name: 'Workspaces' })).toBeInTheDocument()
-    expect(screen.getByText(/Press Shift \+ Enter/)).toBeInTheDocument()
     // Visible from the sm breakpoint up; under sm (a phone) it is
     // screen-reader only so the status stays one line.
     expect(within(screen.getByTestId('agent-run-status')).getByText(/using tools as needed/i))

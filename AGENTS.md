@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Last updated: 2026-11-13
+Last updated: 2026-12-05
 
 This project is developed for the U.S. Department of Energy (DOE). Operational security (OPSEC) requirements apply to all project artifacts -- see the Security section for details. Note: `AGENTS.md` is an industry-standard configuration format recognized by all major AI coding agents. The filename itself is not an OPSEC violation.
 
@@ -225,6 +225,18 @@ When the same concept appears in several places, it should use the same interact
 Examples: tool selectors should behave the same wherever the user chooses tools. Entering per-user LLM keys already reuses `TokenInputModal` instead of a separate dialog. Periodic checks already go through `usePollingWithBackoff` instead of a different timer in each feature.
 
 Principle: Learn an interaction once and use it everywhere.
+
+### Conversation Over Instructions and Configuration
+
+**The chat interface should prioritize conversation over instructions and configuration.** Avoid persistent instructional text, redundant labels, and secondary configuration controls that unnecessarily compete with the conversation. Prefer contextual help, tooltips, and progressive disclosure where appropriate.
+
+For example, the composer no longer shows a persistent "Press Shift + Enter for new line" hint (issue #1270); the shortcut still works.
+
+### Agent Scope, Actions, and Authority Stay Visible
+
+**Clearly communicating the scope, actions, and authority of AI agents is critical for national security applications.** The interface must enable users to understand what an agent is authorized to do, what tools and resources it can access, what actions it is taking or has taken, and when human approval is required. Security-relevant information, data classification, approval state, and meaningful changes in agent permissions must remain clear and discoverable. UI simplification must not come at the expense of transparency, accountability, or informed human oversight.
+
+Distinguish between unnecessary interface clutter and information essential to understanding and controlling agent behavior.
 
 ## Configuration
 

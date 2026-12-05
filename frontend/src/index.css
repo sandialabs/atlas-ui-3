@@ -898,13 +898,6 @@
   border-color: rgb(185 28 28);
 }
 
-@container composer (max-width: 48rem) {
-  /* The key hint is the first thing to go when the toolbar gets tight. */
-  .composer-hint {
-    display: none !important;
-  }
-}
-
 @container composer (max-width: 40rem) {
   /* Composing in a narrow box: once the user is in it (focus) or has a draft,
      open it to two lines so a multiline prompt is comfortable to write and
