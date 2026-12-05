@@ -13,7 +13,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { render, screen, cleanup, within } from '@testing-library/react'
+import { render, screen, cleanup, within, fireEvent } from '@testing-library/react'
 import { BrowserRouter } from 'react-router-dom'
 import ChatArea from '../components/ChatArea'
 import { useChat } from '../contexts/ChatContext'
@@ -126,22 +126,32 @@ describe('phone-width composer layout', () => {
     expectPinnedPhoneStop()
   })
 
-  it('lets the message box take the remaining row width', () => {
+  it('puts the message box full width above one toolbar of controls (#1268)', () => {
     renderChat()
 
-    const box = screen.getByPlaceholderText(/Type a message/)
-    // min-w-0 lets the flex item shrink and grow with the row instead of
-    // being sized by its placeholder.
-    expect(box.parentElement).toHaveClass('flex-1', 'min-w-0')
-    expect(screen.getByRole('button', { name: 'Upload files' })).toHaveClass('w-12', 'h-12')
-    expect(screen.getByTestId('send-button')).toHaveClass('w-12', 'h-12')
+    const box = screen.getByRole('textbox', { name: 'Message' })
+    const shell = screen.getByTestId('composer-shell')
+    // The message box is the first thing in the composer box; every control
+    // is on the toolbar row beneath it, so none of them takes its width.
+    expect(shell.firstElementChild.contains(box)).toBe(true)
+    expect(box).toHaveClass('composer-textarea', 'w-full')
+    const row = shell.querySelector('.composer-toolbar-row')
+    expect(row).not.toBeNull()
+    expect(shell.firstElementChild.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    for (const name of ['Upload files', 'Send message', 'Stop agent']) {
+      const control = screen.getByRole('button', { name })
+      expect(row.contains(control)).toBe(true)
+      expect(control).toHaveClass('composer-icon-button')
+    }
   })
 
-  it('keeps the chat controls on one row under sm and wrapping from sm up', () => {
+  it('keeps the chat controls on one non-wrapping row', () => {
     renderChat()
 
     const controls = screen.getByRole('group', { name: 'Chat controls' })
-    expect(controls).toHaveClass('composer-toolbar', 'flex-nowrap', 'sm:flex-wrap', 'min-w-0')
+    expect(controls).toHaveClass('composer-toolbar', 'flex-nowrap', 'min-w-0', 'flex-1')
+    expect(controls.className).not.toMatch(/(^|\s)(sm:)?flex-wrap(\s|$)/)
+    expect(controls.closest('.composer-toolbar-row')).not.toBeNull()
     // The selectors mark their wrappers so the phone CSS can open their
     // panels from the row rather than from each trigger. (The context meter
     // carries the same marker but renders nothing without usage data.)
@@ -154,6 +164,35 @@ describe('phone-width composer layout', () => {
       expect(trigger).toBeInTheDocument()
       expect(trigger.closest('.composer-toolbar-anchor')).not.toBeNull()
     }
+  })
+
+  it('never remounts the message box between the compact and the expanded look', () => {
+    renderChat()
+
+    const box = screen.getByRole('textbox', { name: 'Message' })
+    const shell = screen.getByTestId('composer-shell')
+    expect(shell).toHaveAttribute('data-has-text', 'false')
+    fireEvent.focus(box)
+    fireEvent.change(box, { target: { value: 'First line' } })
+    expect(shell).toHaveAttribute('data-has-text', 'true')
+    fireEvent.blur(box)
+    fireEvent.change(box, { target: { value: '' } })
+    expect(shell).toHaveAttribute('data-has-text', 'false')
+    // Same element throughout: focus, caret and the keyboard survive.
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBe(box)
+  })
+
+  it('sizes the composer by its own width with a container query', () => {
+    // The composer answers the width it has, not the viewport, so an open
+    // canvas or a split screen narrows it like a phone does.
+    expect(css).toMatch(/\.composer-pinned\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*composer;/)
+    const narrow = css.indexOf('@container composer (max-width: 40rem)')
+    expect(narrow).toBeGreaterThan(-1)
+    const rule = css.slice(narrow, css.indexOf('@container', narrow + 1) === -1 ? undefined : css.indexOf('@container', narrow + 1))
+    expect(rule).toMatch(/\.composer-shell:focus-within \.composer-textarea/)
+    expect(rule).toMatch(/\.composer-shell\[data-has-text="true"\] \.composer-textarea/)
+    // A 16px message box keeps iOS from zooming the page on focus.
+    expect(css).toMatch(/\.composer-textarea\s*\{[^}]*font-size:\s*1rem;/)
   })
 
   it('places the phone blocks after the short-window block so they win', () => {
@@ -195,7 +234,7 @@ describe('phone-width composer layout', () => {
     const phone = css.slice(phoneBlock, end)
     const cap = phone.match(/\.composer-toolbar \.composer-toolbar-popover \{[^}]*max-height:\s*([^;]+);/)
     expect(cap).not.toBeNull()
-    expect(cap[1]).toContain('calc(var(--app-viewport-height, 100vh) - var(--atlas-chat-top, 5rem) - 3.5rem)')
+    expect(cap[1]).toContain('calc(var(--app-viewport-height, 100vh) - var(--atlas-chat-top, 5rem) - 4rem)')
     // Any floor must stay a sliver: one taller than the room clips the top.
     const floor = cap[1].match(/max\(\s*([\d.]+)rem/)
     expect(floor).not.toBeNull()

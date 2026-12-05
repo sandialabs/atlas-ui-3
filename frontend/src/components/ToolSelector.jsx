@@ -175,10 +175,15 @@ const ToolSelector = () => {
         aria-controls={isOpen ? popoverId : undefined}
       >
         <Wrench className="w-3 h-3" aria-hidden="true" />
-        <span className="underline decoration-dotted">
-          {selectedCount > 0 ? `${selectedCount} tool${selectedCount === 1 ? '' : 's'}` : 'Tools'}
+        {/* In a narrow composer the count stands alone ("3"); the word stays
+            for screen readers (composer-narrow-sr in index.css), so the
+            pill does not wrap onto two lines or squeeze the model name. */}
+        <span className="underline decoration-dotted whitespace-nowrap">
+          {selectedCount > 0
+            ? <>{selectedCount}<span className="composer-narrow-sr">{` tool${selectedCount === 1 ? '' : 's'}`}</span></>
+            : 'Tools'}
         </span>
-        <ChevronDown aria-hidden="true" className={`w-3 h-3 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+        <ChevronDown aria-hidden="true" className={`composer-xnarrow-hide w-3 h-3 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
       {isOpen && (

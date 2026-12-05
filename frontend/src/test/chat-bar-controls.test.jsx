@@ -68,7 +68,10 @@ describe('ToolSelector in the chat bar', () => {
 
   it('summarises the selection on the closed control', () => {
     render(<ToolSelector />)
-    expect(screen.getByText('1 tool')).toBeInTheDocument()
+    // The count and the word are split so a narrow composer can drop the
+    // word visually (#1268); the trigger still reads "1 tool".
+    expect(screen.getByRole('button', { name: /^1 tool$/ })).toBeInTheDocument()
+    expect(screen.getByText(/^\s*tool$/)).toHaveClass('composer-narrow-sr')
   })
 
   it('lists each tool with a description and an on/off state', () => {

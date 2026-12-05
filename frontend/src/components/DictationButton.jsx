@@ -4,9 +4,11 @@ import { useToast } from './ui/toastContext'
 
 const formatClock = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
 
-// Sized and coloured like the composer's other square buttons (attach, stop)
-// so the row reads as one set of controls at phone and desktop widths.
-const BUTTON = 'w-12 h-12 sm:w-auto sm:h-auto sm:px-4 sm:py-3 min-w-[48px] min-h-[48px] rounded-lg flex items-center justify-center gap-2 transition-colors flex-shrink-0 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400'
+// Sized like the composer toolbar's other icon buttons (attach, stop, send;
+// .composer-icon-button in index.css) so the row reads as one set of controls
+// at phone and desktop widths. The class sets a minimum width, so the
+// recording clock widens the button instead of overflowing it.
+const BUTTON = 'composer-icon-button gap-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400'
 
 /**
  * The composer's microphone button (issue #1251): record, stop or cancel,
@@ -41,7 +43,7 @@ const DictationButton = ({ onTranscript, maxDurationSeconds, maxAudioBytes, acce
         <button
           type="button"
           onClick={start}
-          className={`${BUTTON} bg-gray-700 hover:bg-gray-600 text-gray-300`}
+          className={`${BUTTON} bg-transparent hover:bg-gray-700 text-gray-300`}
           title="Dictate"
           aria-label="Dictate with the microphone"
           data-testid="dictation-start"
@@ -53,7 +55,7 @@ const DictationButton = ({ onTranscript, maxDurationSeconds, maxAudioBytes, acce
         <button
           type="button"
           onClick={cancel}
-          className={`${BUTTON} bg-gray-700 hover:bg-gray-600 text-gray-300`}
+          className={`${BUTTON} bg-transparent hover:bg-gray-700 text-gray-300`}
           title="Waiting for microphone permission. Click to cancel."
           aria-label="Cancel dictation"
           data-testid="dictation-cancel"
@@ -77,7 +79,7 @@ const DictationButton = ({ onTranscript, maxDurationSeconds, maxAudioBytes, acce
           <button
             type="button"
             onClick={cancel}
-            className={`${BUTTON} bg-gray-700 hover:bg-gray-600 text-gray-300`}
+            className={`${BUTTON} bg-transparent hover:bg-gray-700 text-gray-300`}
             title="Cancel recording"
             aria-label="Cancel recording"
             data-testid="dictation-cancel"
@@ -90,7 +92,7 @@ const DictationButton = ({ onTranscript, maxDurationSeconds, maxAudioBytes, acce
         <button
           type="button"
           onClick={cancel}
-          className={`${BUTTON} bg-gray-700 hover:bg-gray-600 text-gray-300`}
+          className={`${BUTTON} bg-transparent hover:bg-gray-700 text-gray-300`}
           title="Transcribing. Click to cancel."
           aria-label="Cancel transcription"
           data-testid="dictation-cancel"

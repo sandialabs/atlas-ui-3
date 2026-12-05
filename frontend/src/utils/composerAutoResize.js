@@ -19,8 +19,20 @@
 /**
  * Height cap for the composer, in px. Shared by the measurement, the call sites
  * and the element's inline `max-height` so the three cannot drift apart.
+ * Tall enough to review a multi-paragraph prompt without scrolling inside the
+ * box (issue #1268); COMPOSER_MAX_HEIGHT_CSS lowers it on a short screen.
  */
-export const COMPOSER_MAX_HEIGHT = 128
+export const COMPOSER_MAX_HEIGHT = 240
+
+/**
+ * The element's CSS `max-height`: the px cap, or 40% of the visible viewport
+ * when that is smaller, so a phone with the on-screen keyboard up keeps most
+ * of its room for the transcript. `--app-viewport-height` tracks the visual
+ * viewport (utils/visualViewportHeight.js). The measurement may set a height
+ * above this; the stylesheet cap wins and the box scrolls inside.
+ */
+export const COMPOSER_MAX_HEIGHT_CSS =
+  `min(${COMPOSER_MAX_HEIGHT}px, calc(var(--app-viewport-height, 100vh) * 0.4))`
 
 /**
  * Run `mutateHeight` with the transcript's scroll position held steady.

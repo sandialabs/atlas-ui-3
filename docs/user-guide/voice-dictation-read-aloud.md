@@ -1,6 +1,6 @@
 # Dictation and Read-Aloud
 
-Last updated: 2026-11-25
+Last updated: 2026-12-05
 
 If your administrator has turned them on, Atlas can type what you say and
 read replies to you. The two features are separate; you may have one, both
@@ -8,13 +8,14 @@ or neither.
 
 ## Dictating a prompt
 
-1. Click the **microphone** button next to the message box. The first time,
-   your browser asks for permission to use the microphone.
+1. Click the **microphone** button on the toolbar under the message box,
+   next to **Send**. The first time, your browser asks for permission to use
+   the microphone.
 2. Speak. The button turns into a red **stop** button with a timer, and a
    **cancel** (X) button appears beside it.
 3. Click **stop** to finish. Atlas transcribes the recording and puts the
    text into the message box at the cursor.
-   ![The message box while recording: a red stop button with a timer and a cancel button](voice-dictation-recording.png)
+   ![The composer while recording: a red stop button with a timer and a cancel button beside Send](voice-dictation-recording.png)
 
    ![The transcript placed in the message box, ready to edit](voice-dictation-transcript.png)
 
@@ -34,17 +35,18 @@ the address bar) and try again.
 
 ## Having a reply read aloud
 
-1. Hover over a finished assistant reply and click the **speaker** button in
-   its header, next to Copy.
+1. Under a finished assistant reply, click the **speaker** button in the row
+   of actions beneath it, next to **Copy**.
 2. After a moment the audio starts, and the button becomes **pause**,
    **stop** and a **speed** menu (0.75x to 2x). The speed you pick is
    remembered.
 3. Starting another reply stops the one that is playing.
 
-![An assistant reply being read aloud, with pause, stop and speed controls in its header](voice-read-aloud-playing.png)
+![An assistant reply being read aloud, with pause, stop and speed controls in the action row under it](voice-read-aloud-playing.png)
 
-On a phone or tablet the speaker button is always shown; with a mouse it
-appears when you point at the reply.
+The action row is always shown under a finished reply, on a phone and with a
+mouse, so you never have to scroll back to the top of a long answer or hover
+to find it.
 
 Code blocks are skipped rather than read character by character. A very long
 reply is read up to the limit your administrator set, and Atlas tells you

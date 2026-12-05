@@ -40,6 +40,7 @@ docs that describe how the system works today, see the
 - [Agent Steering](agent-steering-2026-08-27.md) - Mid-run user messages injected as normal user turns without stopping the loop (issue #824)
 - [Atlas Launch: Sub-Conversations](atlas-launch-sub-conversations-2026-09-13.md) - `atlas_launch` starts a bounded, workspace-scoped sub-conversation and returns a handle (issue #925)
 - [Mobile and In-Car Composer Friendliness](mobile-composer-friendliness-2026-09-16.md) - Feedback button anchored to the live composer height, New Chat confirm replaced with an Undo toast, bigger touch targets
+- [Responsive Composer and Response Actions](mobile-composer-response-actions-2026-12-05.md) - Full-width message box above one toolbar, container queries for narrow composers, Copy / Read aloud under the reply (issue #1268)
 - [RAG Sources Drawer as an Overlay](rag-drawer-overlay-2026-10-08.md) - The Data Sources drawer overlays the chat at every width instead of reflowing it (issue #1037)
 - [Parent-Child Conversations in the Sidebar](conversation-tree-sidebar-2026-10-17.md) - Launched sub-conversations nest under their parent, durably and with owner-scoped links (issue #1081)
 - [Empty Checkpoint Recovery](empty-checkpoint-recovery-2026-11-01.md) - Diagnostics, reasoning-aware output budget and one bounded retry for blank summarizer replies (issue #1138)
