@@ -293,4 +293,36 @@ describe('dictation with automatic submission on', () => {
     expect(sendChatMessage).toHaveBeenCalledWith('summarize @file notes.txt', { 'notes.txt': 'Zm9v' })
     expect(fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/files/'))).toHaveLength(1)
   })
+
+  it('keeps a draft edited while the dictated send was going out, instead of clearing it', async () => {
+    let releaseFile
+    vi.stubGlobal('fetch', vi.fn((url) => {
+      if (url === '/api/audio/transcriptions') {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ text: 'summarize @file notes.txt' }) })
+      }
+      if (String(url).startsWith('/api/files/')) {
+        return new Promise((resolve) => { releaseFile = () => resolve({ ok: true, json: async () => ({ content_base64: 'Zm9v' }) }) })
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) })
+    }))
+    const textarea = renderChat({ sessionFiles: { files: [{ filename: 'notes.txt', s3_key: 'k/notes.txt' }], total_files: 1, categories: {} } })
+    await dictate()
+    await waitFor(() => expect(releaseFile).toBeTypeOf('function'))
+
+    // The user writes a different message and tries to send it meanwhile:
+    // refused by the in-flight guard, so it must survive the first send.
+    fireEvent.change(textarea, { target: { value: 'a second question' } })
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    await act(async () => { releaseFile() })
+
+    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(1))
+    expect(sendChatMessage).toHaveBeenCalledWith('summarize @file notes.txt', { 'notes.txt': 'Zm9v' })
+    expect(textarea.value).toBe('a second question')
+
+    // And it can be sent once the first send has finished.
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(2))
+    expect(sendChatMessage).toHaveBeenLastCalledWith('a second question', {})
+    await waitFor(() => expect(textarea.value).toBe(''))
+  })
 })

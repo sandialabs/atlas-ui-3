@@ -532,11 +532,17 @@ const ChatArea = () => {
       // they don't lose their message.
       if (!sendChatMessage(message, allFiles)) return false
       resumeFollowing()
-      setInputValue('')
+      // Clear only the draft that was sent. A different draft written while
+      // this send waited on @file processing (and refused by the in-flight
+      // guard) stays in the box instead of being lost.
+      setInputValue(current => (current === draft ? '' : current))
 
       // Reset textarea height through the shared helper so the send path
       // cannot displace the transcript either (#866).
       resetComposerHeight(textareaRef.current, messagesRef.current)
+      requestAnimationFrame(() => {
+        if (textareaRef.current?.value) autoResizeTextarea()
+      })
       return true
     } finally {
       submitInFlightRef.current = false
@@ -679,7 +685,13 @@ const ChatArea = () => {
     }
     // Sent: no focus, so a phone does not raise its keyboard for a message
     // that is already on its way. Refused: the user edits or resends it.
-    submitDraft(draft).then(sent => { if (!sent) focusDraft() })
+    submitDraft(draft).then(
+      sent => { if (!sent) focusDraft() },
+      error => {
+        console.error('Error sending dictated message:', error)
+        focusDraft()
+      },
+    )
   }
 
   const handleInputChange = (e) => {
