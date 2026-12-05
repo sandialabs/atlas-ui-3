@@ -1618,6 +1618,7 @@ const ChatArea = () => {
                 onChange={handleInputChange}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
+                aria-describedby="composer-keyboard-help"
                 placeholder={isMobile ? "Type a message..." : "Type a message... (/ or @ for help)"}
                 rows={1}
                 className={`w-full px-4 py-3 bg-gray-800 rounded-lg text-gray-200 placeholder-gray-400 resize-none focus:outline-none focus:ring-2 focus:border-transparent ${
@@ -1629,6 +1630,12 @@ const ChatArea = () => {
                 }`}
                 style={{ minHeight: '48px', maxHeight: `${COMPOSER_MAX_HEIGHT}px` }}
               />
+              {/* The visible newline hint was removed (issue #1270) so the
+                  composer stays uncluttered; screen readers still hear the
+                  shortcut when the message box takes focus. */}
+              <span id="composer-keyboard-help" className="sr-only">
+                Enter sends the message. Shift+Enter adds a new line.
+              </span>
               
               {/* Tool Autocomplete Dropdown */}
               {showToolAutocomplete && filteredTools.length > 0 && (

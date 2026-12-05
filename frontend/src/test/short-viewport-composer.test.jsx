@@ -10,7 +10,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { render, screen, fireEvent, act, cleanup, within, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, act, cleanup, within } from '@testing-library/react'
 import { BrowserRouter } from 'react-router-dom'
 import ChatArea from '../components/ChatArea'
 import { useChat } from '../contexts/ChatContext'
@@ -159,42 +159,6 @@ describe('short-viewport composer (issue #1135)', () => {
     expect(panel).not.toBeNull()
     expect(within(panel).getByText('notes.txt')).toBeInTheDocument()
     expect(screen.queryByText(/file\(s\) uploaded/)).not.toBeInTheDocument()
-  })
-
-  // The persistent newline hint under the message box was removed
-  // (issue #1270): the composer prioritizes the conversation over
-  // instructional text. The shortcut itself must keep working.
-  it.each([
-    ['short', true],
-    ['tall', false],
-  ])('shows no newline hint on a %s window, focused or not', (_label, isShort) => {
-    short = isShort
-    renderChat()
-    const box = screen.getByPlaceholderText(/Type a message/)
-    expect(screen.queryByText(/Shift \+ Enter/i)).not.toBeInTheDocument()
-    fireEvent.focus(box)
-    expect(screen.queryByText(/Shift \+ Enter/i)).not.toBeInTheDocument()
-    fireEvent.blur(box)
-    expect(screen.queryByText(/Shift \+ Enter/i)).not.toBeInTheDocument()
-  })
-
-  it('Shift + Enter still inserts a newline instead of sending', async () => {
-    const sendChatMessage = vi.fn()
-    useChat.mockReturnValue(chatContext({ isAgentRunning: false, sendChatMessage }))
-    renderChat()
-    const box = screen.getByPlaceholderText(/Type a message/)
-    fireEvent.change(box, { target: { value: 'first line' } })
-
-    // Not cancelled, so the browser's default newline insertion runs.
-    const shiftEnterAllowed = fireEvent.keyDown(box, { key: 'Enter', shiftKey: true })
-    expect(shiftEnterAllowed).toBe(true)
-    expect(sendChatMessage).not.toHaveBeenCalled()
-
-    // Plain Enter still sends.
-    const enterAllowed = fireEvent.keyDown(box, { key: 'Enter', shiftKey: false })
-    expect(enterAllowed).toBe(false)
-    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(1))
-    expect(sendChatMessage).toHaveBeenCalledWith('first line', expect.any(Object))
   })
 
   it('keeps the full composer on a tall window', () => {

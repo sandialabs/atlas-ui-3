@@ -77,7 +77,8 @@ previous layout.
 
 In the message box, **Enter** sends and **Shift+Enter** starts a new line. The
 composer does not show a permanent reminder of this shortcut (issue #1270), so
-the space goes to the conversation.
+the space goes to the conversation; screen readers still announce it when the
+message box takes focus.
 
 On a phone (narrower than 640px) the composer switches to a mobile layout
 rather than the desktop one squeezed down. The message box takes the full
