@@ -105,6 +105,7 @@ cd "$ATLAS_DIR" && python -m pytest \
     tests/test_mcp_elicitation_round_trip.py \
     tests/test_elicitation_routing.py \
     tests/test_elicitation_owner_routing.py \
+    tests/test_mcp_call_deadline.py \
     tests/test_elicitation_manager.py \
     tests/test_mcp_background_tasks.py \
     tests/test_mcp_authorization.py \

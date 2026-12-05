@@ -54,6 +54,7 @@ from atlas.modules.mcp_tools.mcp_errors import (
     _is_session_terminated_error,
     _is_unauthorized_error,
 )
+from atlas.modules.mcp_tools.mcp_routing import call_deadline
 from atlas.modules.mcp_tools.mcp_task_extension import (
     TaskCallTracker,
     join_despite_cancellation,
@@ -307,11 +308,11 @@ class ExecutionMixin:
 
         watcher = asyncio.create_task(_announce_when_slow()) if update_cb else None
         try:
+            # Time the user spends answering the tool's questions does not
+            # count against the call timeout; see CallDeadline.
             with track_task_call(tracker):
-                return await asyncio.wait_for(
-                    client.call_tool(tool_name, arguments, **call_kwargs),
-                    timeout=call_timeout,
-                )
+                async with call_deadline(call_timeout):
+                    return await client.call_tool(tool_name, arguments, **call_kwargs)
         finally:
             caller_cancelled = False
             if watcher is not None:

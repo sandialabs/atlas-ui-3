@@ -135,6 +135,7 @@ Other good practice:
 ## Technical Notes
 
 - An unanswered request times out after the configured approval timeout (5 minutes by default). The tool then receives a cancel.
+- Time spent waiting for your answer does not count against the tool call timeout (`MCP_CALL_TIMEOUT`): the call's deadline is paused while any of its questions is open and resumes with the time that was left.
 - Tools receive `accept`, `decline` or `cancel`, plus the data on accept.
 - The FastMCP client checks an accepted answer against the schema the tool asked for; an answer that does not fit fails the tool call. The dialog enforces required fields, integer values and ranges before it lets you accept. Optional fields left blank are omitted from the answer.
 - A request is bound to the user whose tool call raised it. A response from anyone else is rejected (`ElicitationRequest.user_email`).

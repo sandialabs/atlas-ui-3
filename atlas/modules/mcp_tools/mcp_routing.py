@@ -47,6 +47,69 @@ class _ElicitationRoutingContext:
         self.user_email = user_email
         # Questions of this call shown to the user and not yet settled.
         self.open_questions = 0
+        # The tool call's deadline; paused while a question waits on the user.
+        self.call_deadline: Optional["CallDeadline"] = None
+
+
+class CallDeadline:
+    """A tool call's deadline that stops running while the user is answering.
+
+    ``MCP_CALL_TIMEOUT`` bounds how long a server may take, not how long a
+    person may take to answer it: every question has its own wait (the
+    approval timeout). While at least one question of the call is open the
+    deadline is suspended, and it resumes with whatever time was left when
+    the last one is settled.
+    """
+
+    def __init__(self, timeout: Any) -> None:
+        self._timeout = timeout  # an entered ``asyncio.timeout`` context
+        self._waiting = 0
+        self._remaining: Optional[float] = None
+
+    def pause(self) -> None:
+        self._waiting += 1
+        if self._waiting != 1:
+            return
+        when = self._timeout.when()
+        if when is None:
+            return
+        loop = asyncio.get_running_loop()
+        try:
+            self._timeout.reschedule(None)
+        except RuntimeError:
+            return  # already expired or left
+        self._remaining = max(0.0, when - loop.time())
+
+    def resume(self) -> None:
+        self._waiting = max(0, self._waiting - 1)
+        if self._waiting or self._remaining is None:
+            return
+        remaining, self._remaining = self._remaining, None
+        try:
+            self._timeout.reschedule(asyncio.get_running_loop().time() + remaining)
+        except RuntimeError:
+            pass  # the call already ended
+
+
+@asynccontextmanager
+async def call_deadline(seconds: float) -> AsyncIterator[CallDeadline]:
+    """Bound a tool call by ``seconds``, minus time spent waiting on the user.
+
+    The deadline is attached to the elicitation routing entry of the call
+    running in this task, which is what the elicitation handler sees in
+    either protocol era.
+    """
+    async with asyncio.timeout(seconds) as timeout:
+        deadline = CallDeadline(timeout)
+        routing = _ACTIVE_ELICITATION_ROUTING.get()
+        previous = routing.call_deadline if routing is not None else None
+        if routing is not None:
+            routing.call_deadline = deadline
+        try:
+            yield deadline
+        finally:
+            if routing is not None:
+                routing.call_deadline = previous
 
 # Context-local override used to route MCP logs to the *current* request/session.
 # This prevents cross-user log leakage when MCPToolManager is shared across connections.
@@ -475,7 +538,16 @@ class RoutingMixin:
                 announced = True
                 await routing.update_cb(event)
 
-                response = await request.wait_for_response(timeout=resolve_approval_timeout())
+                deadline = getattr(routing, "call_deadline", None)
+                if not isinstance(deadline, CallDeadline):
+                    deadline = None
+                if deadline is not None:
+                    deadline.pause()
+                try:
+                    response = await request.wait_for_response(timeout=resolve_approval_timeout())
+                finally:
+                    if deadline is not None:
+                        deadline.resume()
                 # Answered: no late or duplicate response may be accepted.
                 elicitation_manager.cleanup_request(elicitation_id)
 
