@@ -560,6 +560,20 @@ describe('serverRecordCoversSnapshot', () => {
     expect(serverRecordCoversSnapshot({ messages: kept }, tabCopy)).toBe(true)
   })
 
+  it('refuses a record with every prompt but an answer missing in the middle', () => {
+    const record = { messages: [prompt('one'), prompt('two'), answer('second')] }
+    expect(serverRecordCoversSnapshot(record, kept)).toBe(false)
+    // Still writing excuses only the record's last turn, never an earlier one.
+    expect(serverRecordCoversSnapshot({ ...record, in_flight: true }, kept)).toBe(false)
+  })
+
+  it('counts multimodal (non-string) turns, and refuses a record missing one', () => {
+    const image = { role: 'user', content: [{ type: 'text', text: 'what is this?' }, { type: 'image_url', image_url: { url: 'data:,' } }], message_type: 'chat' }
+    const tabCopy = [...kept, image, answer('a cat')]
+    expect(serverRecordCoversSnapshot({ messages: kept }, tabCopy)).toBe(false)
+    expect(serverRecordCoversSnapshot({ messages: tabCopy }, tabCopy)).toBe(true)
+  })
+
   it('refuses a record with no message list', () => {
     expect(serverRecordCoversSnapshot({}, kept)).toBe(false)
     expect(serverRecordCoversSnapshot(null, kept)).toBe(false)

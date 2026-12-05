@@ -115,39 +115,52 @@ export function discardReauthSnapshot({ storage = browserSessionStorage() } = {}
   }
 }
 
-const isChatTurn = (m, role) =>
-  m?.role === role &&
-  (m.message_type == null || m.message_type === 'chat') &&
-  typeof m.content === 'string' && m.content.trim() !== ''
+// A chat message that carries something: non-blank text, or non-text
+// content (a multimodal message is an array of parts, not a string).
+const isChatTurn = (m, role) => {
+  if (m?.role !== role || !(m.message_type == null || m.message_type === 'chat')) return false
+  if (typeof m.content === 'string') return m.content.trim() !== ''
+  if (Array.isArray(m.content)) return m.content.length > 0
+  return m.content != null
+}
+
+// The conversation as turns: each prompt with whether an answer followed it
+// before the next prompt. Anything before the first prompt is turn -1, which
+// no comparison needs.
+const turnsOf = (messages) => {
+  const turns = []
+  for (const m of messages) {
+    if (isChatTurn(m, 'user')) turns.push({ answered: false })
+    else if (isChatTurn(m, 'assistant') && turns.length > 0) turns[turns.length - 1].answered = true
+  }
+  return turns
+}
 
 /**
  * Whether a server record fetched on the way back holds everything the kept
  * copy does, so the kept copy can be replaced by it and dropped.
  *
- * The turn that ran into the expired login may never have been saved: the
- * kept copy then ends with a prompt (and perhaps its answer) the server
- * record lacks. Replacing the kept copy with that record would delete the
- * only copy of those turns. Turns are counted rather than compared by text,
- * because the stored copy of a message need not match its on-screen text
- * byte for byte:
+ * The turn that ran into the expired login may never have been saved, and a
+ * save can fail part-way through a conversation too. Replacing the kept copy
+ * with a record that lacks any of its turns would delete the only copy of
+ * them. The two are compared turn by turn, by position: turn N is the Nth
+ * prompt and whatever answered it. Text is not compared, because the stored
+ * copy of a message need not match its on-screen text byte for byte.
  *
- *   - the record must hold at least as many prompts as the kept copy, and
- *   - when the kept copy ends with an answer, the record must have an answer
- *     after its last prompt too, unless the record says its run is still
- *     writing (`in_flight`), in which case the reopen refreshes it when the
- *     run ends.
+ *   - The record must have every prompt the kept copy has.
+ *   - Every kept turn that was answered must be answered in the record too.
+ *     The one exception is the record's last turn while its run is still
+ *     writing (`in_flight`): the reopen refreshes it when the run ends.
  *
- * A record that has more (a run finished while the user was signing in)
- * covers the kept copy.
+ * A record with more (a run finished while the user was signing in) covers
+ * the kept copy.
  */
 export function serverRecordCoversSnapshot(record, snapshotMessages) {
-  const recordMessages = Array.isArray(record?.messages) ? record.messages : []
-  const kept = Array.isArray(snapshotMessages) ? snapshotMessages : []
-  const count = (list, role) => list.filter((m) => isChatTurn(m, role)).length
-  if (count(recordMessages, 'user') < count(kept, 'user')) return false
-
-  const lastTurn = (list) => [...list].reverse().find((m) => isChatTurn(m, 'user') || isChatTurn(m, 'assistant'))
-  if (lastTurn(kept)?.role !== 'assistant' || record?.in_flight === true) return true
-  const lastPrompt = recordMessages.map((m) => isChatTurn(m, 'user')).lastIndexOf(true)
-  return recordMessages.slice(lastPrompt + 1).some((m) => isChatTurn(m, 'assistant'))
+  if (!Array.isArray(record?.messages)) return false
+  const stored = turnsOf(record.messages)
+  const kept = turnsOf(Array.isArray(snapshotMessages) ? snapshotMessages : [])
+  if (stored.length < kept.length) return false
+  const stillWriting = record.in_flight === true
+  return kept.every((turn, i) =>
+    !turn.answered || stored[i].answered || (stillWriting && i === stored.length - 1))
 }

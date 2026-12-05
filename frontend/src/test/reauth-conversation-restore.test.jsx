@@ -395,6 +395,26 @@ describe('keeping the conversation across sign-in (issue #1266)', () => {
     expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
   })
 
+  it('keeps the tab copy when the server record lacks an earlier answer', async () => {
+    h.saveMode = 'server'
+    const tabCopy = [
+      ...SNAPSHOT_MESSAGES,
+      { role: 'user', content: 'Now add the conclusion', message_type: 'chat' },
+      { role: 'assistant', content: 'Conclusion drafted', message_type: 'chat' },
+    ]
+    // Same number of prompts, but the first answer was never saved.
+    const record = [tabCopy[0], tabCopy[2], tabCopy[3]]
+    saveReauthSnapshot({ id: 'conv-srv', messages: tabCopy, metadata: {}, serverStored: true }, USER)
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, status: 200, json: async () => ({ id: 'conv-srv', metadata: {}, messages: record }),
+    })))
+    const { result } = renderChat()
+    await flush()
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toContain('Here is a draft')
+    expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
+  })
+
   it('refuses every send path while sign-in is required', async () => {
     const { result } = renderChat()
     h.authRequired = true
