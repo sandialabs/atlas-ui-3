@@ -31,6 +31,13 @@ def is_document_navigation(request: Request) -> bool:
     Decided from the Fetch Metadata headers every current browser sends. A
     client that sends none (an older browser, curl) keeps the redirect it
     always got.
+
+    A frame load (``Sec-Fetch-Dest: iframe``/``frame``) is not a document
+    navigation either, so an unauthenticated Atlas page embedded in an iframe
+    gets a 401 rather than the sign-in redirect. Deliberate: identity
+    providers generally refuse to be framed, and a login started in a frame
+    would overwrite the state of one running in the top-level window. See
+    "Embedding Atlas in an iframe" in docs/admin/authentication.md.
     """
     mode = request.headers.get("sec-fetch-mode")
     if mode is None:

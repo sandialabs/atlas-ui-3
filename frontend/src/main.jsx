@@ -8,6 +8,10 @@ import { authRecovery, installAuthFailureInterceptor } from './utils/authRecover
 // provider) is checked against the session probe, so an expired login is
 // handled in one place however it is first noticed (issue #1266).
 installAuthFailureInterceptor(authRecovery)
+// Back from an automatic sign-in redirect: confirm it worked, which clears
+// the loop guard's record. Until a probe succeeds, no second automatic
+// redirect is made, however long the sign-in took.
+if (authRecovery.hasPendingReauth()) authRecovery.check('return from sign-in')
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>

@@ -20,10 +20,13 @@
  * top-level navigation to the page it is on: the server (or the reverse
  * proxy in front of it) answers an unauthenticated page load with its own
  * login redirect, so the page does not need to know which mode is deployed,
- * and it returns to the same URL. The navigation is automatic at most once
- * per REAUTH_COOLDOWN_MS (recorded in sessionStorage, which survives the
- * round trip): if the tab comes back and the probe still fails, it stops and
- * asks the user instead of looping through the identity provider.
+ * and it returns to the same URL. The automatic navigation is recorded in
+ * sessionStorage, which survives the round trip, and stays recorded until a
+ * probe succeeds: a tab that comes back from the identity provider and still
+ * fails the probe stops and asks the user instead of looping through the
+ * identity provider, however long the sign-in took. The record is ignored only
+ * once it is older than REAUTH_PENDING_MAX_AGE_MS, and the page probes on load
+ * whenever one is present, so a successful sign-in clears it at once.
  *
  * Nothing here weakens a security control: the probe is an ordinary
  * authenticated request, and sign-in is still entirely the server's (or the
@@ -32,9 +35,11 @@
 
 export const SESSION_PROBE_PATH = '/api/auth/session'
 export const PROBE_TIMEOUT_MS = 5000
-// A second automatic sign-in redirect inside this window means the first one
-// did not fix the problem; the user is asked instead.
-export const REAUTH_COOLDOWN_MS = 2 * 60 * 1000
+// An automatic sign-in redirect that has not been followed by a successful
+// probe blocks the next automatic one for this long: the first one did not
+// fix the problem, so the user is asked instead. Long enough to cover a slow
+// sign-in at the identity provider (typing a password, a second factor).
+export const REAUTH_PENDING_MAX_AGE_MS = 30 * 60 * 1000
 export const REAUTH_ATTEMPT_KEY = 'atlas-reauth-attempt'
 // API failures reported by the fetch interceptor probe at most this often.
 export const API_FAILURE_PROBE_INTERVAL_MS = 10000
@@ -58,6 +63,21 @@ export function classifyProbeResponse(response) {
   if (response.status === 401) return PROBE_AUTH
   if (response.ok) return PROBE_OK
   return PROBE_UNAVAILABLE
+}
+
+/**
+ * Whether `url` is safe to send the whole tab to for sign-in: a same-origin
+ * http(s) URL. Anything else (another origin, `javascript:`, a malformed
+ * value) is refused, so this code can never be used as an open redirect.
+ */
+export function isSameOriginNavigationUrl(url, origin) {
+  if (!url || !origin) return false
+  try {
+    const parsed = new URL(url, origin)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === origin
+  } catch {
+    return false
+  }
 }
 
 /** Whether `input` (a string, URL or Request) is a same-origin /api/ call. */
@@ -85,14 +105,20 @@ export function createAuthRecovery({
   storage = browserSessionStorage(),
   navigate = (url) => window.location.assign(url),
   currentUrl = () => window.location.href,
+  currentOrigin = () => window.location.origin,
   now = () => Date.now(),
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
   logger = console,
 } = {}) {
   let state = AUTH_STATE_OK
   let inFlight = null
   let lastProbeAt = 0
+  // The user the server last confirmed for this tab's login.
+  let confirmedUser = null
   const listeners = new Set()
   const beforeReauth = new Set()
+  const renewalListeners = new Set()
 
   const setState = (next) => {
     if (state === next) return
@@ -126,23 +152,61 @@ export function createAuthRecovery({
   }
 
   // Without storage the loop guard cannot see a previous redirect, so the
-  // redirect is never automatic.
+  // redirect is never automatic. A recorded redirect that no successful probe
+  // has cleared means the last sign-in did not work.
   const canRedirectAutomatically = () => {
     if (!storage) return false
     const attempt = readAttempt()
-    return !attempt || now() - attempt.at >= REAUTH_COOLDOWN_MS
+    return !attempt || now() - attempt.at >= REAUTH_PENDING_MAX_AGE_MS
   }
 
-  const markAuthenticated = () => {
-    clearAttempt()
-    setState(AUTH_STATE_OK)
+  const notifyRenewed = (event) => {
+    renewalListeners.forEach((listener) => {
+      try {
+        listener(event)
+      } catch (error) {
+        logger.error('[auth] renewal listener failed:', error)
+      }
+    })
   }
+
+  // A successful probe. When it ends an authentication failure, or names a
+  // different user than the last one, the login behind anything opened
+  // earlier (the WebSocket in particular, authenticated once at its upgrade)
+  // is no longer the tab's login: listeners re-establish it.
+  const markAuthenticated = (user) => {
+    const previousState = state
+    const previousUser = confirmedUser
+    clearAttempt()
+    if (typeof user === 'string' && user) confirmedUser = user
+    setState(AUTH_STATE_OK)
+    const userChanged = !!previousUser && !!confirmedUser && previousUser !== confirmedUser
+    if (userChanged) {
+      logger.warn('[auth] The signed-in user changed; re-establishing connections under the new login.')
+    }
+    if (previousState !== AUTH_STATE_OK || userChanged) {
+      notifyRenewed({ userChanged, previousState })
+    }
+  }
+
+  // Whether an automatic sign-in redirect is still waiting for a successful
+  // probe (the tab may just be back from the identity provider).
+  const hasPendingReauth = () => !!readAttempt()
 
   // Sends the tab through sign-in. `manual` is the user's own click, which is
   // always honoured; the loop guard only limits automatic redirects. `url`
   // overrides the destination (by default the page itself, which the server
-  // or proxy answers with its sign-in redirect).
+  // or proxy answers with its sign-in redirect); only a same-origin URL is
+  // accepted, anything else falls back to the page itself.
   const reauthenticate = ({ manual = false, source = 'user', url } = {}) => {
+    let destination = currentUrl()
+    if (url) {
+      if (isSameOriginNavigationUrl(url, currentOrigin())) {
+        destination = url
+      } else {
+        logger.warn('[auth] Ignoring a sign-in destination on another origin; reloading this page instead.')
+      }
+    }
     try {
       storage?.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: now(), source }))
     } catch {
@@ -162,7 +226,7 @@ export function createAuthRecovery({
     })
     setState(AUTH_STATE_REDIRECTING)
     logger.warn(`[auth] Signing in again (${manual ? 'requested by the user' : `automatic, after ${source}`}).`)
-    navigate(url || currentUrl())
+    navigate(destination)
     return true
   }
 
@@ -197,21 +261,45 @@ export function createAuthRecovery({
           cache: 'no-store',
           headers: { Accept: 'application/json' },
         }
-        if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-          init.signal = AbortSignal.timeout(PROBE_TIMEOUT_MS)
-        }
-        const response = await fetchImpl(SESSION_PROBE_PATH, init)
-        result = classifyProbeResponse(response)
-        if (result === PROBE_OK) {
-          try {
-            const body = await response.json()
-            if (typeof body?.user === 'string') user = body.user
-          } catch {
-            // The status is what matters; the body only names the user.
-          }
+        // Bounded on every browser: abort the request where AbortController
+        // exists, and give up on the answer after PROBE_TIMEOUT_MS whether or
+        // not the abort is honoured, so a hung request can never stall the
+        // reconnect watchdog that waits on this probe.
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+        if (controller) init.signal = controller.signal
+        let timer = null
+        const timedOut = new Promise((_, reject) => {
+          timer = setTimer(() => {
+            try {
+              controller?.abort()
+            } catch {
+              // Nothing to abort.
+            }
+            reject(new Error('session probe timed out'))
+          }, PROBE_TIMEOUT_MS)
+        })
+        try {
+          await Promise.race([
+            (async () => {
+              const response = await fetchImpl(SESSION_PROBE_PATH, init)
+              result = classifyProbeResponse(response)
+              if (result === PROBE_OK) {
+                try {
+                  const body = await response.json()
+                  if (typeof body?.user === 'string') user = body.user
+                } catch {
+                  // The status is what matters; the body only names the user.
+                }
+              }
+            })(),
+            timedOut,
+          ])
+        } finally {
+          clearTimer(timer)
         }
       } catch {
         result = PROBE_UNAVAILABLE
+        user = undefined
       }
       lastProbeAt = now()
       return { result, user }
@@ -225,7 +313,7 @@ export function createAuthRecovery({
   const check = async (source) => {
     const outcome = await probe()
     if (outcome.result === PROBE_OK) {
-      markAuthenticated()
+      markAuthenticated(outcome.user)
     } else if (outcome.result === PROBE_AUTH) {
       handleAuthFailure(source)
     } else {
@@ -251,6 +339,8 @@ export function createAuthRecovery({
     reauthenticate,
     reportApiFailure,
     markAuthenticated,
+    hasPendingReauth,
+    getConfirmedUser: () => confirmedUser,
     getState: () => state,
     // True once an auth failure is confirmed and until a probe succeeds.
     // Background pollers skip their requests meanwhile.
@@ -263,12 +353,30 @@ export function createAuthRecovery({
       beforeReauth.add(prepare)
       return () => beforeReauth.delete(prepare)
     },
+    // Called after a successful probe that ends an authentication failure or
+    // reports a different user: { userChanged, previousState }.
+    onSessionRenewed(listener) {
+      renewalListeners.add(listener)
+      return () => renewalListeners.delete(listener)
+    },
   }
 }
 
 /**
- * Wraps `target.fetch` so a same-origin /api/ request that gets a 401, or
- * fails outright (an authenticating proxy's redirect to the identity provider
+ * Whether a followed redirect took an /api/ call somewhere that is not the
+ * API: a same-origin sign-in page answers the call with 200 HTML, so the
+ * status alone looks fine.
+ */
+export function wasRedirectedOutOfApi(response, origin) {
+  if (!response?.redirected) return false
+  if (!response.url) return true
+  return !isSameOriginApiRequest(response.url, origin)
+}
+
+/**
+ * Wraps `target.fetch` so a same-origin /api/ request that gets a 401, is
+ * redirected away from the API (a same-origin sign-in page), or fails
+ * outright (an authenticating proxy's redirect to the identity provider
  * surfaces as a network error), is reported to `recovery`. Responses and
  * errors pass through unchanged; the probe itself is not reported. Returns a
  * function that restores the original fetch.
@@ -298,7 +406,9 @@ export function installAuthFailureInterceptor(recovery, target = typeof window !
       if (error?.name !== 'AbortError' && watched(input)) recovery.reportApiFailure(pathOf(input))
       throw error
     }
-    if ((response.status === 401 || response.type === 'opaqueredirect') && watched(input)) {
+    const suspicious = response.status === 401 || response.type === 'opaqueredirect' ||
+      wasRedirectedOutOfApi(response, origin)
+    if (suspicious && watched(input)) {
       recovery.reportApiFailure(pathOf(input))
     }
     return response

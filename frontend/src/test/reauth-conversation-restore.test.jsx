@@ -314,4 +314,45 @@ describe('keeping the conversation across sign-in (issue #1266)', () => {
     // mode mid-chat), so it is never reopened by that id.
     expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
   })
+
+  it('keeps the stored copy until the conversation is back on screen', async () => {
+    h.saveMode = 'server'
+    saveReauthSnapshot({ id: 'conv-srv', messages: SNAPSHOT_MESSAGES, metadata: {}, serverStored: true }, USER)
+    let answer
+    vi.stubGlobal('fetch', vi.fn(() => new Promise((resolve) => { answer = resolve })))
+    const { result } = renderChat()
+    await flush()
+    // Mid-restore: the only copy is still there if the tab dies now.
+    expect(result.current.messages.length).toBe(0)
+    expect(window.sessionStorage.getItem(REAUTH_SNAPSHOT_KEY)).not.toBeNull()
+
+    await act(async () => {
+      answer({ ok: true, status: 200, json: async () => ({ id: 'conv-srv', metadata: {}, messages: SNAPSHOT_MESSAGES }) })
+    })
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toContain('Here is a draft')
+    expect(window.sessionStorage.getItem(REAUTH_SNAPSHOT_KEY)).toBeNull()
+  })
+
+  it('gives up on a stalled server copy, shows the kept one, and frees the restore', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      h.saveMode = 'server'
+      saveReauthSnapshot({ id: 'conv-srv', messages: SNAPSHOT_MESSAGES, metadata: {}, serverStored: true }, USER)
+      // A response that never comes; only the abort ends it.
+      vi.stubGlobal('fetch', vi.fn((_, init) => new Promise((_, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })))
+      })))
+      const { result } = renderChat()
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(result.current.messages.length).toBe(0)
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+      expect(result.current.messages.map(m => m.content)).toContain('Here is a draft')
+      expect(window.sessionStorage.getItem(REAUTH_SNAPSHOT_KEY)).toBeNull()
+      expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

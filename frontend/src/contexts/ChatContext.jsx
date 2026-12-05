@@ -37,7 +37,7 @@ import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
 import { authRecovery, PROBE_OK } from '../utils/authRecovery'
-import { discardReauthSnapshot, hasReauthSnapshot, saveReauthSnapshot, takeReauthSnapshot } from '../utils/reauthConversationSnapshot'
+import { discardReauthSnapshot, hasReauthSnapshot, peekReauthSnapshot, saveReauthSnapshot } from '../utils/reauthConversationSnapshot'
 
 // Safety timeout for stuck thinking state (no backend response)
 // How long to wait for a `conversation_saved` after a joined run ends before
@@ -69,6 +69,9 @@ const MAX_JOINED_RUN_REARMS = 4
 // has appeared, so `atlas_sleep`'s row and its siblings show up while the
 // agent is still working instead of only after the final reload.
 const LIVE_REFRESH_INTERVAL_MS = 3000
+// The server copy of a conversation reopened after sign-in (issue #1266) must
+// answer within this long; otherwise the copy kept in the tab is shown.
+const REAUTH_RESTORE_FETCH_TIMEOUT_MS = 10000
 // A poll request that hangs must not stall the refresh with no feedback: it is
 // aborted after this long, which surfaces as a failure and backs off.
 const LIVE_REFRESH_FETCH_TIMEOUT_MS = 15000
@@ -2661,25 +2664,42 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		try {
 			const { result, user } = await authRecovery.probe()
 			if (result !== PROBE_OK || !user) return
-			const snapshot = takeReauthSnapshot(user)
-			if (!snapshot || latestMessagesRef.current.length > 0) return
+			// Read without removing: the stored copy is dropped only once the
+			// conversation is back on screen, so a restore that fails part-way
+			// is retried on the next (re)connect instead of losing it.
+			const snapshot = peekReauthSnapshot(user)
+			if (!snapshot) return
+			if (latestMessagesRef.current.length > 0) {
+				discardReauthSnapshot()
+				return
+			}
 			if (snapshot.serverStored && snapshot.id) {
 				// A run may have finished while the user was signing in: open
-				// the server's current copy, as the sidebar would.
+				// the server's current copy, as the sidebar would. Bounded, so a
+				// stalled response cannot hold the restore (and its busy flag)
+				// for the life of the tab.
 				const level = snapshot.metadata?.data_classification
 				const query = typeof level === 'string' ? `?${new URLSearchParams({ compliance_level: level })}` : ''
+				const controller = new AbortController()
+				const timer = setTimeout(() => controller.abort(), REAUTH_RESTORE_FETCH_TIMEOUT_MS)
 				try {
-					const res = await fetch(`/api/conversations/${encodeURIComponent(snapshot.id)}${query}`)
+					const res = await fetch(`/api/conversations/${encodeURIComponent(snapshot.id)}${query}`, { signal: controller.signal })
 					if (res.ok) {
 						const fullConv = await res.json()
 						if (latestMessagesRef.current.length === 0) loadSavedConversationRef.current(fullConv)
+						discardReauthSnapshot()
 						return
 					}
 				} catch {
 					// Fall back to the copy kept in the tab.
+				} finally {
+					clearTimeout(timer)
 				}
 			}
-			if (latestMessagesRef.current.length > 0) return
+			if (latestMessagesRef.current.length > 0) {
+				discardReauthSnapshot()
+				return
+			}
 			const restore = restoreUndoSnapshotRef.current
 			if (!restore) return
 			// Everything that was not reopened from the server comes back
@@ -2689,6 +2709,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// leaving navigation out of sync.
 			await Promise.resolve(restore({ ...snapshot, id: null }))
 			if (snapshot.canvasContent) files.setCanvasContent(snapshot.canvasContent)
+			discardReauthSnapshot()
+		} catch (error) {
+			console.error('[auth] Could not restore the conversation after sign-in; will retry on reconnect:', error)
 		} finally {
 			reauthRestoreBusyRef.current = false
 		}

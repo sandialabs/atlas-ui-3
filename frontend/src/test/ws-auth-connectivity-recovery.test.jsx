@@ -244,13 +244,42 @@ describe('WebSocket auth and connectivity recovery (issue #1266)', () => {
       expect(ws.authRequired).toBe(true)
       expect(ws.isConnected).toBe(true)
 
+      // While sign-in is required the open socket is left alone.
+      await advance(20_000)
+      expect(sockets().length).toBe(1)
+      expect(latest()).toBe(socket)
+
       // The user signs in in another tab; no browser event reaches this one.
       fetchImpl.mockImplementation(async () => ok())
       await advance(60_000)
       expect(ws.authRequired).toBe(false)
-      // The healthy socket was never replaced.
+      expect(navigate).not.toHaveBeenCalled()
+      // The socket was authenticated under the expired login: it is replaced
+      // by one opened under the renewed login. The fake never opens it, so the
+      // connect timeout may have retried it since.
+      expect(sockets().length).toBeGreaterThan(1)
+      expect(socket.readyState).toBe(FakeWebSocket.CLOSED)
+    })
+
+    it('replaces an open socket when the server names a different user', async () => {
+      mount()
+      await openStable()
+      const socket = latest()
+      await act(async () => {
+        await recovery.check('first look')
+      })
       expect(sockets().length).toBe(1)
-      expect(latest()).toBe(socket)
+
+      // Someone else signed in from another tab: HTTP now acts as bob, the
+      // socket would still act as alice.
+      fetchImpl.mockImplementation(async () => ({
+        status: 200, ok: true, type: 'basic', json: async () => ({ user: 'bob@example.com' }),
+      }))
+      await act(async () => {
+        await recovery.check('API request /api/config')
+      })
+      expect(socket.readyState).toBe(FakeWebSocket.CLOSED)
+      expect(sockets().length).toBe(2)
       expect(navigate).not.toHaveBeenCalled()
     })
 

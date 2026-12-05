@@ -657,12 +657,24 @@ export const WSProvider = ({ children, recovery = defaultAuthRecovery }) => {
     const unsubscribeAuth = recovery.subscribe((state) => {
       setAuthRequired(state !== AUTH_STATE_OK)
     })
+    // The login was renewed (after an auth failure) or the server now names a
+    // different user. An open socket was authenticated once, at its upgrade,
+    // under the earlier login: left alone it would keep acting as that user
+    // while HTTP requests use the new one. Replace it; resume_session carries
+    // the conversation across. A socket that is down reconnects on its own.
+    const unsubscribeRenewal = recovery.onSessionRenewed?.(({ userChanged }) => {
+      const ws = wsRef.current
+      if (!ws || ws.readyState !== WebSocket.OPEN) return
+      console.info(`[conn] Reconnecting the WebSocket under the ${userChanged ? 'new user\'s' : 'renewed'} login.`)
+      reconnectWebSocket()
+    })
 
     return () => {
       if (healthCheckTimeoutRef.current) clearTimeout(healthCheckTimeoutRef.current)
       clearTimeout(pongTimerRef.current)
       pongTimerRef.current = null
       unsubscribeAuth()
+      unsubscribeRenewal?.()
       scheduleHealthCheckRef.current = null
       window.removeEventListener('online', retryNow)
       window.removeEventListener('focus', retryNow)

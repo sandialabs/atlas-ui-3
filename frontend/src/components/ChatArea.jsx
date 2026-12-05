@@ -468,7 +468,9 @@ const ChatArea = () => {
   const handleSubmit = async (e) => {
     e.preventDefault()
     const message = inputValue.trim()
-    if (!message || !currentModel || !isConnected) return
+    // A confirmed expired login blocks sending too (issue #1266): the banner
+    // asks the user to sign in, and a send now would only be refused.
+    if (!message || !currentModel || !isConnected || authRequired) return
 
     // `/compact [focus]` compacts between turns (issue #877); it is never
     // sent as a chat message.
@@ -1029,7 +1031,7 @@ const ChatArea = () => {
     files.forEach(file => addUploadedFile(file))
   }
 
-  const canSend = inputValue.trim().length > 0 && currentModel && isConnected
+  const canSend = inputValue.trim().length > 0 && currentModel && isConnected && !authRequired
   const [agentAnswer, setAgentAnswer] = useState('')
 
   const showPoweredByAtlas =

@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, act } from '@testing-library/react'
+import { render, screen, waitFor, act, fireEvent } from '@testing-library/react'
 import { BrowserRouter } from 'react-router-dom'
 import ChatArea from '../components/ChatArea'
 import { WSProvider, useWS } from '../contexts/WSContext'
@@ -135,6 +135,35 @@ describe('session_ended sign-in flow', () => {
       expect(screen.queryByText(/Disconnected from server/)).not.toBeInTheDocument()
       screen.getByTestId('auth-signin-button').click()
       expect(reauthenticate).toHaveBeenCalledTimes(1)
+    })
+
+    it('blocks sending while the banner says the session expired, even with the socket up', () => {
+      const sendMessage = vi.fn()
+      const wsState = {
+        isConnected: true,
+        connectionStatus: 'Connected',
+        sessionEnded: false,
+        authRequired: true,
+        reauthenticate: vi.fn(),
+        sendMessage,
+      }
+      useWS.mockReturnValue(wsState)
+      const { rerender } = renderChat()
+      const input = screen.getByRole('textbox')
+      fireEvent.change(input, { target: { value: 'hello' } })
+      expect(screen.getByTestId('send-button')).toBeDisabled()
+      // Enter submits the form directly; the gate must hold there too.
+      fireEvent.submit(input.closest('form'))
+      expect(sendChatMessage).not.toHaveBeenCalled()
+
+      // Signed in again: the same draft can go.
+      useWS.mockReturnValue({ ...wsState, authRequired: false })
+      rerender(
+        <BrowserRouter>
+          <ChatArea />
+        </BrowserRouter>
+      )
+      expect(screen.getByTestId('send-button')).not.toBeDisabled()
     })
 
     it('keeps the ordinary disconnected banner when the session did not end', () => {

@@ -13,18 +13,22 @@ import {
   PROBE_OK,
   PROBE_UNAVAILABLE,
   REAUTH_ATTEMPT_KEY,
-  REAUTH_COOLDOWN_MS,
+  PROBE_TIMEOUT_MS,
+  REAUTH_PENDING_MAX_AGE_MS,
   SESSION_PROBE_PATH,
   classifyProbeResponse,
   createAuthRecovery,
   installAuthFailureInterceptor,
   isSameOriginApiRequest,
+  isSameOriginNavigationUrl,
+  wasRedirectedOutOfApi,
 } from '../utils/authRecovery'
 import {
   REAUTH_SNAPSHOT_KEY,
   REAUTH_SNAPSHOT_MAX_AGE_MS,
   discardReauthSnapshot,
   hasReauthSnapshot,
+  peekReauthSnapshot,
   saveReauthSnapshot,
   takeReauthSnapshot,
 } from '../utils/reauthConversationSnapshot'
@@ -84,6 +88,7 @@ describe('createAuthRecovery', () => {
     storage,
     navigate,
     currentUrl: () => 'https://atlas.example/chat?x=1',
+    currentOrigin: () => 'https://atlas.example',
     now: () => clock,
     logger: silentLogger,
   })
@@ -151,8 +156,34 @@ describe('createAuthRecovery', () => {
     expect(navigate).toHaveBeenCalledTimes(2)
   })
 
-  it('redirects automatically again once the cooldown has passed', async () => {
-    storage.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: clock - REAUTH_COOLDOWN_MS - 1 }))
+  it('does not loop however long the sign-in at the identity provider took', async () => {
+    fetchImpl.mockResolvedValue(response(401))
+    await recovery.check('expiry')
+    expect(navigate).toHaveBeenCalledTimes(1)
+
+    // The user spent ten minutes at the identity provider; the tab reloads
+    // (in-memory state gone) and is still refused.
+    clock += 10 * 60 * 1000
+    const reloaded = build()
+    expect(reloaded.hasPendingReauth()).toBe(true)
+    await reloaded.check('return from sign-in')
+    expect(navigate).toHaveBeenCalledTimes(1)
+    expect(reloaded.getState()).toBe(AUTH_STATE_REQUIRED)
+  })
+
+  it('a successful return from sign-in clears the record, re-arming the next automatic redirect', async () => {
+    storage.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: clock }))
+    expect(recovery.hasPendingReauth()).toBe(true)
+    await recovery.check('return from sign-in')
+    expect(recovery.hasPendingReauth()).toBe(false)
+
+    fetchImpl.mockResolvedValue(response(401))
+    await recovery.check('next expiry')
+    expect(navigate).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a record older than the pending window', async () => {
+    storage.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: clock - REAUTH_PENDING_MAX_AGE_MS - 1 }))
     fetchImpl.mockResolvedValue(response(401))
     await recovery.check('later expiry')
     expect(navigate).toHaveBeenCalledTimes(1)
@@ -164,7 +195,7 @@ describe('createAuthRecovery', () => {
     await recovery.check('first')
     expect(recovery.getState()).toBe(AUTH_STATE_REQUIRED)
 
-    clock += 10 * REAUTH_COOLDOWN_MS
+    clock += 10 * REAUTH_PENDING_MAX_AGE_MS
     await recovery.check('slow re-check')
     expect(navigate).not.toHaveBeenCalled()
     expect(recovery.getState()).toBe(AUTH_STATE_REQUIRED)
@@ -173,6 +204,82 @@ describe('createAuthRecovery', () => {
   it('a manual sign-in can name its destination', () => {
     recovery.reauthenticate({ manual: true, url: '/auth/oidc/login?next=%2Fchat' })
     expect(navigate).toHaveBeenCalledWith('/auth/oidc/login?next=%2Fchat')
+  })
+
+  it('refuses a sign-in destination on another origin and reloads the page instead', () => {
+    recovery.reauthenticate({ manual: true, url: 'https://evil.example/phish' })
+    recovery.reauthenticate({ manual: true, url: 'javascript:alert(1)' })
+    expect(navigate).toHaveBeenNthCalledWith(1, 'https://atlas.example/chat?x=1')
+    expect(navigate).toHaveBeenNthCalledWith(2, 'https://atlas.example/chat?x=1')
+  })
+
+  it('gives up on a hung probe after the timeout, even without AbortSignal.timeout', async () => {
+    vi.useFakeTimers()
+    const savedTimeout = AbortSignal.timeout
+    try {
+      // An older browser: no AbortSignal.timeout, and a fetch that never
+      // settles and ignores the abort.
+      AbortSignal.timeout = undefined
+      fetchImpl.mockImplementation(() => new Promise(() => {}))
+      const outcome = recovery.check('hung')
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
+      await expect(outcome).resolves.toEqual({ result: PROBE_UNAVAILABLE, user: undefined })
+      // The next probe is a new request, not the stuck one.
+      fetchImpl.mockResolvedValue(response(200, { user: 'alice@example.com' }))
+      await expect(recovery.probe()).resolves.toEqual({ result: PROBE_OK, user: 'alice@example.com' })
+    } finally {
+      AbortSignal.timeout = savedTimeout
+      vi.useRealTimers()
+    }
+  })
+
+  it('aborts the probe request when it times out', async () => {
+    vi.useFakeTimers()
+    try {
+      let signal
+      fetchImpl.mockImplementation((_, init) => {
+        signal = init.signal
+        return new Promise(() => {})
+      })
+      const outcome = recovery.probe()
+      await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
+      await outcome
+      expect(signal.aborted).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('reports a renewal when a probe ends an auth failure', async () => {
+    const renewed = vi.fn()
+    recovery.onSessionRenewed(renewed)
+    storage.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: clock }))
+    fetchImpl.mockResolvedValue(response(401))
+    await recovery.check('expired')
+    expect(recovery.getState()).toBe(AUTH_STATE_REQUIRED)
+    expect(renewed).not.toHaveBeenCalled()
+
+    fetchImpl.mockResolvedValue(response(200, { user: 'alice@example.com' }))
+    await recovery.check('signed in elsewhere')
+    expect(renewed).toHaveBeenCalledTimes(1)
+    expect(renewed).toHaveBeenCalledWith({ userChanged: false, previousState: AUTH_STATE_REQUIRED })
+
+    // Healthy probes after that are quiet.
+    await recovery.check('again')
+    expect(renewed).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a renewal when the server names a different user', async () => {
+    const renewed = vi.fn()
+    recovery.onSessionRenewed(renewed)
+    await recovery.check('first')
+    expect(recovery.getConfirmedUser()).toBe('alice@example.com')
+    expect(renewed).not.toHaveBeenCalled()
+
+    fetchImpl.mockResolvedValue(response(200, { user: 'bob@example.com' }))
+    await recovery.check('another tab signed in as someone else')
+    expect(renewed).toHaveBeenCalledWith({ userChanged: true, previousState: AUTH_STATE_OK })
+    expect(recovery.getConfirmedUser()).toBe('bob@example.com')
   })
 
   it('never redirects automatically without storage for the loop guard', async () => {
@@ -234,6 +341,28 @@ describe('createAuthRecovery', () => {
   })
 })
 
+describe('isSameOriginNavigationUrl', () => {
+  const origin = 'https://atlas.example'
+  it('accepts same-origin http(s) URLs only', () => {
+    expect(isSameOriginNavigationUrl('/auth/oidc/login?next=%2F', origin)).toBe(true)
+    expect(isSameOriginNavigationUrl('https://atlas.example/chat', origin)).toBe(true)
+    expect(isSameOriginNavigationUrl('https://idp.example/login', origin)).toBe(false)
+    expect(isSameOriginNavigationUrl('//evil.example/x', origin)).toBe(false)
+    expect(isSameOriginNavigationUrl('javascript:alert(1)', origin)).toBe(false)
+    expect(isSameOriginNavigationUrl('', origin)).toBe(false)
+  })
+})
+
+describe('wasRedirectedOutOfApi', () => {
+  const origin = 'https://atlas.example'
+  it('flags a followed redirect that left the API', () => {
+    expect(wasRedirectedOutOfApi({ redirected: true, url: 'https://atlas.example/login?next=%2F' }, origin)).toBe(true)
+    expect(wasRedirectedOutOfApi({ redirected: true, url: 'https://idp.example/authorize' }, origin)).toBe(true)
+    expect(wasRedirectedOutOfApi({ redirected: true, url: 'https://atlas.example/api/v2/config' }, origin)).toBe(false)
+    expect(wasRedirectedOutOfApi({ redirected: false, url: 'https://atlas.example/login' }, origin)).toBe(false)
+  })
+})
+
 describe('installAuthFailureInterceptor', () => {
   const makeTarget = (impl) => ({ fetch: vi.fn(impl), location: { origin: 'https://atlas.example' } })
 
@@ -260,6 +389,20 @@ describe('installAuthFailureInterceptor', () => {
     installAuthFailureInterceptor(recovery, target)
     await expect(target.fetch('/api/config')).rejects.toThrow('Failed to fetch')
     await expect(target.fetch('/api/abort')).rejects.toBe(abort)
+    expect(recovery.reportApiFailure).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports an API call that a followed redirect turned into a same-origin sign-in page', async () => {
+    const recovery = { reportApiFailure: vi.fn() }
+    const target = makeTarget(async (url) => (url === '/api/config'
+      ? { status: 200, ok: true, type: 'basic', redirected: true, url: 'https://atlas.example/login?next=%2Fapi%2Fconfig' }
+      : { status: 200, ok: true, type: 'basic', redirected: true, url: 'https://atlas.example/api/moved' }))
+    installAuthFailureInterceptor(recovery, target)
+    const res = await target.fetch('/api/config')
+    expect(res.status).toBe(200)
+    expect(recovery.reportApiFailure).toHaveBeenCalledWith('/api/config')
+    // A redirect that stays inside the API is not a sign-in.
+    await target.fetch('/api/old')
     expect(recovery.reportApiFailure).toHaveBeenCalledTimes(1)
   })
 
@@ -294,6 +437,24 @@ describe('reauth conversation snapshot', () => {
     saveReauthSnapshot(snapshot, 'alice@example.com', { storage, now: () => 0 })
     expect(takeReauthSnapshot('mallory@example.com', { storage, now: () => 0 })).toBeNull()
     expect(storage.getItem(REAUTH_SNAPSHOT_KEY)).toBeNull()
+  })
+
+  it('peeks without removing, so a failed restore keeps the only copy', () => {
+    const storage = memoryStorage()
+    saveReauthSnapshot(snapshot, 'alice@example.com', { storage, now: () => 0 })
+    expect(peekReauthSnapshot('alice@example.com', { storage, now: () => 1000 })).toEqual(snapshot)
+    expect(peekReauthSnapshot('alice@example.com', { storage, now: () => 1000 })).toEqual(snapshot)
+    expect(hasReauthSnapshot({ storage })).toBe(true)
+  })
+
+  it('peeking drops a copy that can never be used', () => {
+    const storage = memoryStorage()
+    saveReauthSnapshot(snapshot, 'alice@example.com', { storage, now: () => 0 })
+    expect(peekReauthSnapshot('mallory@example.com', { storage, now: () => 0 })).toBeNull()
+    expect(hasReauthSnapshot({ storage })).toBe(false)
+    saveReauthSnapshot(snapshot, 'alice@example.com', { storage, now: () => 0 })
+    expect(peekReauthSnapshot('alice@example.com', { storage, now: () => REAUTH_SNAPSHOT_MAX_AGE_MS + 1 })).toBeNull()
+    expect(hasReauthSnapshot({ storage })).toBe(false)
   })
 
   it('can be dropped unread', () => {
