@@ -325,4 +325,35 @@ describe('dictation with automatic submission on', () => {
     expect(sendChatMessage).toHaveBeenLastCalledWith('a second question', {})
     await waitFor(() => expect(textarea.value).toBe(''))
   })
+
+  it('keeps a second dictation that finishes while the first dictated send is going out', async () => {
+    let releaseFile
+    const texts = ['summarize @file notes.txt', 'and list the owners']
+    vi.stubGlobal('fetch', vi.fn((url) => {
+      if (url === '/api/audio/transcriptions') {
+        const text = texts.shift()
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ text }) })
+      }
+      if (String(url).startsWith('/api/files/')) {
+        return new Promise((resolve) => { releaseFile = () => resolve({ ok: true, json: async () => ({ content_base64: 'Zm9v' }) }) })
+      }
+      return Promise.resolve({ ok: false, status: 404, json: async () => ({}) })
+    }))
+    const textarea = renderChat({ sessionFiles: { files: [{ filename: 'notes.txt', s3_key: 'k/notes.txt' }], total_files: 1, categories: {} } })
+    await dictate()
+    await waitFor(() => expect(releaseFile).toBeTypeOf('function'))
+
+    // A second dictation lands while the first is still waiting on the file.
+    // It joins the draft, and its own automatic send is refused by the
+    // in-flight guard.
+    await dictationFinished()
+    await dictate()
+    await waitFor(() => expect(textarea.value).toBe('summarize @file notes.txt and list the owners'))
+    await act(async () => { releaseFile() })
+
+    await waitFor(() => expect(sendChatMessage).toHaveBeenCalledTimes(1))
+    expect(sendChatMessage).toHaveBeenCalledWith('summarize @file notes.txt', { 'notes.txt': 'Zm9v' })
+    // The newer draft is not cleared by the first send's completion.
+    expect(textarea.value).toBe('summarize @file notes.txt and list the owners')
+  })
 })
