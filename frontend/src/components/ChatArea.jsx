@@ -62,7 +62,6 @@ const ChatArea = () => {
   const [isDragOver, setIsDragOver] = useState(false)
   // Short windows collapse the attached-file list until the user asks for it.
   const [attachedFilesOpen, setAttachedFilesOpen] = useState(false)
-  const [composerFocused, setComposerFocused] = useState(false)
   const textareaRef = useRef(null)
   const messagesRef = useRef(null)
   const followBottomRef = useRef(true)
@@ -1674,8 +1673,7 @@ const ChatArea = () => {
                 onChange={handleInputChange}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
-                onFocus={() => setComposerFocused(true)}
-                onBlur={() => setComposerFocused(false)}
+                aria-describedby="composer-keyboard-help"
                 placeholder={isMobile ? "Type a message..." : "Type a message... (/ or @ for help)"}
                 rows={1}
                 className={`w-full px-4 py-3 bg-gray-800 rounded-lg text-gray-200 placeholder-gray-400 resize-none focus:outline-none focus:ring-2 focus:border-transparent ${
@@ -1687,6 +1685,13 @@ const ChatArea = () => {
                 }`}
                 style={{ minHeight: '48px', maxHeight: `${COMPOSER_MAX_HEIGHT}px` }}
               />
+              {/* The visible newline hint was removed (issue #1270) so the
+                  composer stays uncluttered; screen readers still hear the
+                  shortcut when the message box takes focus. */}
+              <span id="composer-keyboard-help" className="sr-only">
+                Enter sends the message, or picks the highlighted suggestion
+                when a suggestion list is open. Shift+Enter adds a new line.
+              </span>
               
               {/* Tool Autocomplete Dropdown */}
               {showToolAutocomplete && filteredTools.length > 0 && (
@@ -1824,9 +1829,6 @@ const ChatArea = () => {
                 contextCompaction={contextCompaction}
                 disabled={!isConnected || isThinking || isStreaming || isAgentRunning}
               />
-              {(!shortViewport || composerFocused) && (
-                <span className="hidden sm:inline">Press Shift + Enter for new line</span>
-              )}
             </div>
           </div>
           </div>
