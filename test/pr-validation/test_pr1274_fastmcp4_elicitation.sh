@@ -1,5 +1,5 @@
 #!/bin/bash
-# Test script for PR #1254: FastMCP 4 / MCP 2026-07-28 elicitation upgrade (issue #905)
+# Test script for PR #1274: FastMCP 4 / MCP 2026-07-28 elicitation upgrade (issue #905)
 #
 # Test plan:
 # - fastmcp 4.x is installed, the <4 cap and the Dependabot major-version ignore are gone
@@ -15,7 +15,7 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ATLAS_DIR="$PROJECT_ROOT/atlas"
-FIXTURES="$SCRIPT_DIR/fixtures/pr1254"
+FIXTURES="$SCRIPT_DIR/fixtures/pr1274"
 
 PASSED=0
 FAILED=0
@@ -43,7 +43,7 @@ if [ -f "$PROJECT_ROOT/.venv/bin/activate" ]; then
 fi
 export PYTHONPATH="$PROJECT_ROOT"
 
-print_header "PR #1254: FastMCP 4 / MCP 2026-07-28 elicitation"
+print_header "PR #1274: FastMCP 4 / MCP 2026-07-28 elicitation"
 
 print_header "1. Dependency state"
 FASTMCP_VERSION=$(python -c "import fastmcp; print(fastmcp.__version__)" 2>&1)

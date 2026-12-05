@@ -45,7 +45,7 @@ else
     ((FAIL++))
 fi
 
-# 2. Verify pyproject.toml constraint (raised to FastMCP 4 by PR #1254)
+# 2. Verify pyproject.toml constraint (raised to FastMCP 4 by PR #1274)
 echo ""
 echo "-- Checking pyproject.toml constraint --"
 check "pyproject.toml requires fastmcp[tasks]>=4.2.6,<5.0.0" \
