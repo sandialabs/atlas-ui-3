@@ -14,6 +14,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { render, screen, cleanup, within } from '@testing-library/react'
 import Message from '../components/Message'
+import { copyMessageContent } from '../utils/clipboard'
 import { useChat } from '../contexts/ChatContext'
 
 vi.mock('../contexts/ChatContext')
@@ -95,6 +96,24 @@ describe('message action row (#1268)', () => {
     const rule = touchBlock.slice(0, touchBlock.indexOf('}'))
     for (const cls of ['.edit-message-button', '.copy-message-button', '.read-aloud-button', '.copy-button']) {
       expect(rule).toContain(cls)
+    }
+  })
+
+  it('flashes the ghost Copy button with a white icon, then restores it', async () => {
+    Object.assign(navigator, { clipboard: { writeText: vi.fn(() => Promise.resolve()) } })
+    render(<Message message={{ role: 'assistant', content: 'A finished reply.' }} />)
+    const copy = within(screen.getByRole('group', { name: 'Response actions' })).getByTitle('Copy message to clipboard')
+    const resting = copy.className
+    vi.useFakeTimers()
+    try {
+      copyMessageContent('A finished reply.', copy)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(copy).toHaveClass('bg-green-600', 'text-white')
+      expect(copy).not.toHaveClass('text-gray-400', 'border-transparent')
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(copy.className).toBe(resting)
+    } finally {
+      vi.useRealTimers()
     }
   })
 })
