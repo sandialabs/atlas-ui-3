@@ -37,7 +37,7 @@ import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
 import { authRecovery, PROBE_OK } from '../utils/authRecovery'
-import { discardReauthSnapshot, hasReauthSnapshot, peekReauthSnapshot, saveReauthSnapshot } from '../utils/reauthConversationSnapshot'
+import { discardReauthSnapshot, hasReauthSnapshot, peekReauthSnapshot, saveReauthSnapshot, serverRecordCoversSnapshot } from '../utils/reauthConversationSnapshot'
 
 // Safety timeout for stuck thinking state (no backend response)
 // How long to wait for a `conversation_saved` after a joined run ends before
@@ -72,6 +72,9 @@ const LIVE_REFRESH_INTERVAL_MS = 3000
 // The server copy of a conversation reopened after sign-in (issue #1266) must
 // answer within this long; otherwise the copy kept in the tab is shown.
 const REAUTH_RESTORE_FETCH_TIMEOUT_MS = 10000
+// Shown when a server-saved conversation comes back from the tab's own copy
+// because the server's copy could not be reopened or lacks the latest turns.
+const REAUTH_DISPLAY_ONLY_NOTE = 'Restored the messages shown before you signed in again. The saved copy of this conversation could not be reopened or is missing some of them, so the assistant may not have them in context -- re-state anything it needs.'
 // A poll request that hangs must not stall the refresh with no feedback: it is
 // aborted after this long, which surfaces as a failure and backs off.
 const LIVE_REFRESH_FETCH_TIMEOUT_MS = 15000
@@ -2620,7 +2623,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// `text` -- set both so the row is actually visible. A note nobody can
 		// read is worse than no note: it would leave Undo looking like a full
 		// recovery, which is the thing this row exists to prevent.
-		const undoNote = 'Restored the previous messages. This conversation is not saved anywhere, so the assistant does not have them in context -- re-state anything it needs.'
+		const undoNote = typeof snapshot.note === 'string' && snapshot.note
+			? snapshot.note
+			: 'Restored the previous messages. This conversation is not saved anywhere, so the assistant does not have them in context -- re-state anything it needs.'
 		addMessage({
 			role: 'system',
 			type: 'system',
@@ -2708,6 +2713,12 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 							(m) => typeof m?.content === 'string' ? m.content.trim() !== '' : m?.content != null
 						)
 						if (!usable) throw new Error('the saved record holds no messages')
+						// ...and only one that holds every turn the kept copy has. The
+						// turn that met the expired login may never have been saved;
+						// reopening the record would then drop the only copy of it.
+						if (!serverRecordCoversSnapshot(fullConv, snapshot.messages)) {
+							throw new Error('the saved record is missing turns the tab still has')
+						}
 						// Awaited: the stored copy goes only once the reopen has
 						// actually succeeded. A reopen that fails falls back to it.
 						if (latestMessagesRef.current.length === 0) await loadSavedConversationRef.current(fullConv)
@@ -2732,7 +2743,13 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// exists (the save mode may have been switched to server after the
 			// conversation started), and a restore by an unknown id is refused,
 			// leaving navigation out of sync.
-			await Promise.resolve(restore({ ...snapshot, id: null }))
+			await Promise.resolve(restore({
+				...snapshot,
+				id: null,
+				// The default note says the conversation is not saved anywhere,
+				// which is wrong for one the server holds (a shorter copy of).
+				...(snapshot.serverStored ? { note: REAUTH_DISPLAY_ONLY_NOTE } : {}),
+			}))
 			if (snapshot.canvasContent) files.setCanvasContent(snapshot.canvasContent)
 			discardReauthSnapshot()
 		} catch (error) {

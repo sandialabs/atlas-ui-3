@@ -31,6 +31,7 @@ import {
   peekReauthSnapshot,
   saveReauthSnapshot,
   takeReauthSnapshot,
+  serverRecordCoversSnapshot,
 } from '../utils/reauthConversationSnapshot'
 
 const memoryStorage = () => {
@@ -519,5 +520,48 @@ describe('reauth conversation snapshot', () => {
     expect(saveReauthSnapshot({ ...snapshot, messages: [] }, 'alice@example.com', { storage })).toBe(false)
     expect(saveReauthSnapshot(snapshot, '', { storage })).toBe(false)
     expect(storage.map.size).toBe(0)
+  })
+})
+
+describe('serverRecordCoversSnapshot', () => {
+  const prompt = (content) => ({ role: 'user', content, message_type: 'chat' })
+  const answer = (content) => ({ role: 'assistant', content, message_type: 'chat' })
+  const kept = [prompt('one'), answer('first'), prompt('two'), answer('second')]
+
+  it('accepts a record holding every turn, or more', () => {
+    expect(serverRecordCoversSnapshot({ messages: kept }, kept)).toBe(true)
+    expect(serverRecordCoversSnapshot({ messages: [...kept, prompt('three'), answer('third')] }, kept)).toBe(true)
+  })
+
+  it('refuses a nonempty record missing the latest prompt', () => {
+    expect(serverRecordCoversSnapshot({ messages: kept.slice(0, 2) }, kept)).toBe(false)
+  })
+
+  it('refuses a record that stops at the prompt the tab has an answer to', () => {
+    expect(serverRecordCoversSnapshot({ messages: kept.slice(0, 3) }, kept)).toBe(false)
+  })
+
+  it('accepts a record whose run is still writing the answer', () => {
+    expect(serverRecordCoversSnapshot({ messages: kept.slice(0, 3), in_flight: true }, kept)).toBe(true)
+  })
+
+  it('accepts a record when the tab copy ends with an unanswered prompt', () => {
+    const unanswered = kept.slice(0, 3)
+    expect(serverRecordCoversSnapshot({ messages: unanswered }, unanswered)).toBe(true)
+  })
+
+  it('counts turns, not tool rows, system notes or blank bubbles', () => {
+    const tabCopy = [
+      ...kept,
+      { role: 'system', content: 'note', message_type: 'system' },
+      { role: 'assistant', content: '', message_type: 'chat' },
+      { role: 'assistant', content: 'tool', message_type: 'tool_call' },
+    ]
+    expect(serverRecordCoversSnapshot({ messages: kept }, tabCopy)).toBe(true)
+  })
+
+  it('refuses a record with no message list', () => {
+    expect(serverRecordCoversSnapshot({}, kept)).toBe(false)
+    expect(serverRecordCoversSnapshot(null, kept)).toBe(false)
   })
 })

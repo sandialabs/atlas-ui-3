@@ -350,6 +350,51 @@ describe('keeping the conversation across sign-in (issue #1266)', () => {
     expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
   })
 
+  it('keeps the newer turns the tab has when the server record is missing them', async () => {
+    h.saveMode = 'server'
+    // The last prompt (and its answer) met the expired login and was never
+    // saved: the server record is nonempty but one turn short.
+    const tabCopy = [
+      ...SNAPSHOT_MESSAGES,
+      { role: 'user', content: 'Now add the conclusion', message_type: 'chat' },
+      { role: 'assistant', content: 'Conclusion drafted', message_type: 'chat' },
+    ]
+    saveReauthSnapshot({ id: 'conv-srv', messages: tabCopy, metadata: {}, serverStored: true }, USER)
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, status: 200, json: async () => ({ id: 'conv-srv', metadata: {}, messages: SNAPSHOT_MESSAGES }),
+    })))
+    const { result } = renderChat()
+    await flush()
+    await flush()
+    const shown = result.current.messages.map(m => m.content)
+    expect(shown).toContain('Now add the conclusion')
+    expect(shown).toContain('Conclusion drafted')
+    // Not reopened by id: that would put the shorter record back on screen.
+    expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
+    // The note says what happened, not that nothing is saved anywhere.
+    expect(shown.some(c => typeof c === 'string' && c.includes('is missing some of them'))).toBe(true)
+    // Dropped only now that the tab's copy is on screen.
+    expect(window.sessionStorage.getItem(REAUTH_SNAPSHOT_KEY)).toBeNull()
+  })
+
+  it('keeps an answer the tab has when the server record stops at its prompt', async () => {
+    h.saveMode = 'server'
+    const tabCopy = [
+      ...SNAPSHOT_MESSAGES,
+      { role: 'user', content: 'Now add the conclusion', message_type: 'chat' },
+      { role: 'assistant', content: 'Conclusion drafted', message_type: 'chat' },
+    ]
+    saveReauthSnapshot({ id: 'conv-srv', messages: tabCopy, metadata: {}, serverStored: true }, USER)
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, status: 200, json: async () => ({ id: 'conv-srv', metadata: {}, messages: tabCopy.slice(0, 3) }),
+    })))
+    const { result } = renderChat()
+    await flush()
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toContain('Conclusion drafted')
+    expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
+  })
+
   it('refuses every send path while sign-in is required', async () => {
     const { result } = renderChat()
     h.authRequired = true

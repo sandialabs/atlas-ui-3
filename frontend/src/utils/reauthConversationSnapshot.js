@@ -114,3 +114,40 @@ export function discardReauthSnapshot({ storage = browserSessionStorage() } = {}
     // Nothing stored, or storage unavailable.
   }
 }
+
+const isChatTurn = (m, role) =>
+  m?.role === role &&
+  (m.message_type == null || m.message_type === 'chat') &&
+  typeof m.content === 'string' && m.content.trim() !== ''
+
+/**
+ * Whether a server record fetched on the way back holds everything the kept
+ * copy does, so the kept copy can be replaced by it and dropped.
+ *
+ * The turn that ran into the expired login may never have been saved: the
+ * kept copy then ends with a prompt (and perhaps its answer) the server
+ * record lacks. Replacing the kept copy with that record would delete the
+ * only copy of those turns. Turns are counted rather than compared by text,
+ * because the stored copy of a message need not match its on-screen text
+ * byte for byte:
+ *
+ *   - the record must hold at least as many prompts as the kept copy, and
+ *   - when the kept copy ends with an answer, the record must have an answer
+ *     after its last prompt too, unless the record says its run is still
+ *     writing (`in_flight`), in which case the reopen refreshes it when the
+ *     run ends.
+ *
+ * A record that has more (a run finished while the user was signing in)
+ * covers the kept copy.
+ */
+export function serverRecordCoversSnapshot(record, snapshotMessages) {
+  const recordMessages = Array.isArray(record?.messages) ? record.messages : []
+  const kept = Array.isArray(snapshotMessages) ? snapshotMessages : []
+  const count = (list, role) => list.filter((m) => isChatTurn(m, role)).length
+  if (count(recordMessages, 'user') < count(kept, 'user')) return false
+
+  const lastTurn = (list) => [...list].reverse().find((m) => isChatTurn(m, 'user') || isChatTurn(m, 'assistant'))
+  if (lastTurn(kept)?.role !== 'assistant' || record?.in_flight === true) return true
+  const lastPrompt = recordMessages.map((m) => isChatTurn(m, 'user')).lastIndexOf(true)
+  return recordMessages.slice(lastPrompt + 1).some((m) => isChatTurn(m, 'assistant'))
+}
