@@ -79,6 +79,10 @@ describe('message action row (#1268)', () => {
     const copy = screen.getByTitle('Copy message to clipboard')
     for (const button of [edit, copy]) {
       expect(button).toHaveClass('opacity-0', 'group-hover:opacity-100', 'focus-visible:opacity-100')
+      // A contrasting chip on the blue bubble, not the muted ghost style
+      // used on the gray assistant bubble.
+      expect(button).toHaveClass('bg-gray-700', 'text-gray-200')
+      expect(button).not.toHaveClass('text-gray-400')
     }
     // Header row: the buttons come before the prompt text.
     const text = screen.getByText('my prompt')

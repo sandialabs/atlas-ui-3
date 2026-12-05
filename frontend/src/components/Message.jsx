@@ -27,7 +27,7 @@ import ToolNameLabel from './ToolNameLabel'
 import ContextCheckpointRow from './ContextCheckpointRow'
 import TeamPromptRecovery from './TeamPromptRecovery'
 import ReadAloudButton from './ReadAloudButton'
-import { MESSAGE_ACTION_BUTTON, HOVER_REVEAL } from '../utils/messageActionStyles'
+import { MESSAGE_ACTION_BUTTON, USER_MESSAGE_ACTION_BUTTON, HOVER_REVEAL } from '../utils/messageActionStyles'
 
 // Feature flag: Perplexity-style inline citations & references for RAG.
 // Off by default; enable at Vite build time with VITE_FEATURE_RAG_CITATIONS=true.
@@ -824,11 +824,11 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
   // (issue #957): copying it pastes the fragment as if it were the finished
   // reply. Copy returns when the reply completes (the flag clears on
   // STREAM_END).
-  const copyButton = (extraClass) => (
+  const copyButton = (extraClass, style = MESSAGE_ACTION_BUTTON) => (
     <button
       key="copy"
       onClick={handleCopyMessage}
-      className={`copy-message-button ${extraClass} ${MESSAGE_ACTION_BUTTON}`}
+      className={`copy-message-button ${extraClass} ${style}`}
       title="Copy message to clipboard"
       type="button"
     >
@@ -848,7 +848,7 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
           key="edit"
           ref={editButtonRef}
           onClick={startEdit}
-          className={`edit-message-button ${HOVER_REVEAL} ${MESSAGE_ACTION_BUTTON}`}
+          className={`edit-message-button ${HOVER_REVEAL} ${USER_MESSAGE_ACTION_BUTTON}`}
           title="Edit and resubmit (replaces the rest of the conversation)"
           aria-label="Edit and resubmit message"
           type="button"
@@ -857,7 +857,7 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
         </button>
       )
     }
-    if (!message._replayed) headerButtons.push(copyButton(HOVER_REVEAL))
+    if (!message._replayed) headerButtons.push(copyButton(HOVER_REVEAL, USER_MESSAGE_ACTION_BUTTON))
   }
 
   // Assistant actions sit in a row under the reply (issue #1268), where the

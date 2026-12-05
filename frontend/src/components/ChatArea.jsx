@@ -47,6 +47,10 @@ const formatFileSize = (bytes) => {
   return `${bytes} bytes`
 }
 
+// The chat form wraps only the message box; Send, on the toolbar outside it,
+// submits through the form attribute. There is one composer per page.
+const COMPOSER_FORM_ID = 'chat-composer-form'
+
 const ChatArea = () => {
   const [inputValue, setInputValue] = useState('')
   const [isMobile, setIsMobile] = useState(false)
@@ -1571,8 +1575,11 @@ const ChatArea = () => {
               and a dictation in progress survive the change.
               The box answers its own width with a container query, not the
               viewport, so a narrow desktop window, a split screen or an open
-              canvas get the same narrow layout as a phone. */}
-          <form onSubmit={handleSubmit} className="composer-form">
+              canvas get the same narrow layout as a phone.
+              The <form> wraps only the message box. The toolbar is outside
+              it and Send submits through its form attribute: the selectors'
+              own buttons (several without type="button") and the context
+              meter's compaction form must never submit the chat draft. */}
             <div
               data-testid="composer-shell"
               data-has-text={inputValue.length > 0 ? 'true' : 'false'}
@@ -1589,7 +1596,11 @@ const ChatArea = () => {
                   : 'border-gray-600 bg-gray-800 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-transparent'
               }`}
             >
-              <div className="composer-input relative min-w-0">
+              <form
+                id={COMPOSER_FORM_ID}
+                onSubmit={handleSubmit}
+                className="composer-input composer-form relative min-w-0"
+              >
               <textarea
                 ref={textareaRef}
                 value={inputValue}
@@ -1597,7 +1608,13 @@ const ChatArea = () => {
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
                 onFocus={() => setComposerFocused(true)}
-                onBlur={() => setComposerFocused(false)}
+                onBlur={() => {
+                  setComposerFocused(false)
+                  // Focused, a narrow composer has a two-line minimum and the
+                  // auto-resize stores that height inline. An empty box drops
+                  // it on blur so it returns to one line.
+                  if (!textareaRef.current?.value) resetComposerHeight(textareaRef.current, messagesRef.current)
+                }}
                 placeholder={isMobile ? "Type a message..." : "Type a message... (/ or @ for help)"}
                 aria-label="Message"
                 rows={1}
@@ -1660,7 +1677,7 @@ const ChatArea = () => {
                   ))}
                 </div>
               )}
-              </div>
+              </form>
               {/* The toolbar under the message box. Left: attach and the chat
                   settings (model, tools, prompt, context); the settings group
                   is the flexible item and its model pill truncates, so long
@@ -1774,6 +1791,7 @@ const ChatArea = () => {
                   ) : (
                     <button
                       type="submit"
+                      form={COMPOSER_FORM_ID}
                       disabled={!canSend}
                       title="Send message"
                       aria-label="Send message"
@@ -1790,7 +1808,6 @@ const ChatArea = () => {
                 </div>
               </div>
             </div>
-          </form>
 
           {/* Hidden file input */}
           <input
