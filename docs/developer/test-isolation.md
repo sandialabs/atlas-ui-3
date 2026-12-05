@@ -1,6 +1,6 @@
 # Test Isolation
 
-Last updated: 2026-11-13
+Last updated: 2026-11-30
 
 The Python suite runs in a single process, in one pass, with no per-test
 forking, and is also supported under `pytest-xdist` for parallel execution
@@ -165,7 +165,9 @@ and `atlas/tests/conftest.py` gives each test `BACKEND_TEST_TIMEOUT_SECONDS`
 (90) for setup, call and teardown together. A test that exceeds it fails with
 `Failed: Timeout`, the stack of every thread is printed, and the run carries
 on with the next test. The limit is a backstop, not a budget: it must stay well
-under the 300-second limit `test/atlas_tests.sh` puts on the whole suite.
+under the 600-second limit `test/atlas_tests.sh` puts on the whole suite
+(`ATLAS_TEST_TIMEOUT_SECONDS`; raised from 300 in #1190, when the serial suite
+outgrew it).
 `--timeout=0` on the command line (or `PYTEST_TIMEOUT=0` in the environment)
 turns it off for a debugging session, and `@pytest.mark.timeout(N)` overrides
 it for one test. It lives in `conftest.py` rather than in `pyproject.toml`, and

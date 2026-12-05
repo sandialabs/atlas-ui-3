@@ -98,7 +98,11 @@ fi
 echo "Running pytest on atlas/tests directory"
 # PYTEST_ARGS lets a caller add plugins/options (e.g. "-n 2" for pytest-xdist,
 # issue #1057) without a second, divergent pytest invocation.
+# ATLAS_TEST_TIMEOUT_SECONDS caps the whole serial run so a hung test fails
+# fast instead of eating the CI step budget. 300s was outgrown: the serial
+# suite alone took ~257s on a CI runner before the team prompt library
+# (#1169) added ~700 tests, so 300s turned every serial pass into exit 124.
 # shellcheck disable=SC2086
-timeout --foreground 300 python -u -m pytest tests -v --tb=short ${PYTEST_ARGS:-}
+timeout --foreground "${ATLAS_TEST_TIMEOUT_SECONDS:-600}" python -u -m pytest tests -v --tb=short ${PYTEST_ARGS:-}
 
 echo "Atlas tests completed"

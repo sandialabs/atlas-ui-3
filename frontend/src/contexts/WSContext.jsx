@@ -1,5 +1,12 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
 import { calculateBackoffDelay } from '../hooks/usePollingWithBackoff'
+import {
+  authRecovery as defaultAuthRecovery,
+  AUTH_STATE_OK,
+  AUTH_STATE_REQUIRED,
+  PROBE_AUTH,
+  PROBE_OK,
+} from '../utils/authRecovery'
 
 const WSContext = createContext()
 
@@ -11,6 +18,16 @@ const CONNECT_TIMEOUT_MS = 10000 // a socket still CONNECTING after this is aban
 // A socket must stay open this long before it counts as a good connection. One
 // that closes sooner (a flapping upgrade) keeps growing the backoff.
 const STABLE_CONNECTION_MS = 10000
+// A confirmed authentication failure is not an outage: re-check slowly (the
+// user may sign in from another tab) instead of polling a 401 (issue #1266).
+const AUTH_RECHECK_BASE_MS = 30000
+const AUTH_RECHECK_MAX_MS = 300000
+// A tab hidden this long, or a timer that fired this late (the machine
+// slept), has its login and its socket checked when it comes back.
+export const DORMANT_THRESHOLD_MS = 60000
+// How long a socket that reports OPEN has to answer a liveness ping before it
+// is treated as dead and replaced.
+export const PONG_TIMEOUT_MS = 10000
 
 // Frames that change which conversation the server session is in, mapped to the
 // frame the server answers them with. A refusal is an `error` frame.
@@ -40,10 +57,23 @@ export const useWS = () => {
   return context
 }
 
-export const WSProvider = ({ children }) => {
+export const WSProvider = ({ children, recovery = defaultAuthRecovery }) => {
   const [isConnected, setIsConnected] = useState(false)
   const [connectionStatus, setConnectionStatus] = useState('Disconnected')
   const [sessionEnded, setSessionEnded] = useState(false)
+  // A confirmed authentication failure (issue #1266): the automatic sign-in
+  // redirect has started, or was suppressed by its loop guard and the user
+  // has to choose to sign in.
+  const [authRequired, setAuthRequired] = useState(() => recovery.getState() !== AUTH_STATE_OK)
+  const authFailuresRef = useRef(0)
+  // Liveness ping awaiting any reply from the socket it was sent on.
+  const pongTimerRef = useRef(null)
+  // When the tab was hidden, and when the health timer was due to fire: both
+  // reveal a tab that sat dormant (hidden, or the machine asleep).
+  const hiddenAtRef = useRef(null)
+  const healthCheckDueAtRef = useRef(0)
+  // When an open socket next re-checks a required sign-in.
+  const authRecheckAtRef = useRef(0)
   const wsRef = useRef(null)
   const messageHandlersRef = useRef([])
   // Consecutive failed connection attempts (a socket that closed before it
@@ -264,6 +294,11 @@ export const WSProvider = ({ children }) => {
         closed = true
         clearTimeout(connectTimerRef.current)
         clearTimeout(stableTimer)
+        // A liveness ping still waiting on this socket is moot: the close path
+        // below decides how to reconnect, and the ping's timeout must not
+        // start a second, unbacked-off reconnect of its own.
+        clearTimeout(pongTimerRef.current)
+        pongTimerRef.current = null
         releaseHeldNavigationFrom(ws)
         setIsConnected(false)
         // 4401 (application range) means the OIDC login behind the socket was
@@ -279,7 +314,12 @@ export const WSProvider = ({ children }) => {
         } else {
           setConnectionStatus('Disconnected')
         }
-        if (sessionEndedRef.current) return
+        if (sessionEndedRef.current) {
+          // Settle it now: sign in again, or reconnect if the user already
+          // did in another tab.
+          scheduleHealthCheckRef.current?.(0)
+          return
+        }
         if (!stable) {
           // Refused, never completed, or dropped right after opening: back off,
           // whatever /api/config says.
@@ -334,8 +374,12 @@ export const WSProvider = ({ children }) => {
 
       ws.onmessage = (event) => {
         if (wsRef.current !== ws) return
+        // Any frame proves the socket is alive.
+        clearTimeout(pongTimerRef.current)
+        pongTimerRef.current = null
         try {
           const data = JSON.parse(event.data)
+          if (data && data.type === 'connection_pong') return
           settleHeldNavigation(ws, data)
           if (data && data.type === 'session_ended') {
             markSessionEnded(data.reason)
@@ -462,67 +506,156 @@ export const WSProvider = ({ children }) => {
   useEffect(() => {
     const scheduleHealthCheck = (delay) => {
       if (healthCheckTimeoutRef.current) clearTimeout(healthCheckTimeoutRef.current)
+      healthCheckDueAtRef.current = Date.now() + delay
       healthCheckTimeoutRef.current = setTimeout(checkBackendAndReconnect, delay)
     }
     scheduleHealthCheckRef.current = scheduleHealthCheck
 
-    const checkBackendAndReconnect = async () => {
-      // The OIDC session was ended: poll steadily for a fresh sign-in instead
-      // of growing the backoff as if the backend were unavailable.
+    // A socket the browser reports OPEN can be dead after a sleep: nothing
+    // tells the browser the TCP connection is gone until it times out. Ask the
+    // server for a reply and replace the socket if none comes.
+    const sendLivenessPing = (ws) => {
+      if (pongTimerRef.current) return
+      try {
+        ws.send(JSON.stringify({ type: 'connection_ping' }))
+      } catch {
+        console.warn('[conn] Liveness ping could not be sent; replacing the WebSocket.')
+        reconnectWebSocket()
+        return
+      }
+      pongTimerRef.current = setTimeout(() => {
+        pongTimerRef.current = null
+        if (wsRef.current !== ws) return
+        console.warn('[conn] No reply to the liveness ping; replacing the WebSocket.')
+        reconnectWebSocket()
+      }, PONG_TIMEOUT_MS)
+    }
+
+    // The tab is back after sitting dormant (hidden, asleep, restored from the
+    // back-forward cache). Its login may have expired and its socket may be
+    // dead even though both look fine: check both now (issue #1266).
+    const validateAfterDormancy = (why) => {
       if (sessionEndedRef.current) {
-        try {
-          const response = await fetch('/api/config', { signal: AbortSignal.timeout(5000) })
-          if (response.ok) {
-            sessionEndedRef.current = false
-            setSessionEnded(false)
-            reconnectWebSocket()
-          }
-        } catch {
-          // Backend unreachable; keep waiting and polling.
+        scheduleHealthCheck(0)
+        return
+      }
+      console.info(`[conn] Checking the session and connection after ${why}.`)
+      // Catches an expired login even while the socket is up: an
+      // authenticating proxy does not end a socket it already let through.
+      recovery.check('dormant tab')
+      const ws = wsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        sendLivenessPing(ws)
+      } else if (!ws || ws.readyState !== WebSocket.CONNECTING) {
+        scheduleHealthCheck(0)
+      }
+    }
+
+    const checkBackendAndReconnect = async () => {
+      // A timer that fires far later than it was due means the machine slept.
+      const lateBy = Date.now() - healthCheckDueAtRef.current
+      const ws = wsRef.current
+      const socketUp = !!ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)
+      if (socketUp && !sessionEndedRef.current) {
+        // Connected (or connecting): nothing to fetch. Check again at the
+        // normal interval, after a dormancy check if the timer overslept.
+        scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
+        if (lateBy >= DORMANT_THRESHOLD_MS) {
+          validateAfterDormancy('the computer slept')
+        } else if (recovery.getState() === AUTH_STATE_REQUIRED && Date.now() >= authRecheckAtRef.current) {
+          // Sign-in is required but an authenticating proxy left the socket
+          // open: keep re-checking slowly, so a sign-in made in another tab
+          // clears the prompt. The healthy socket is left alone.
+          authFailuresRef.current += 1
+          authRecheckAtRef.current = Date.now() +
+            calculateBackoffDelay(authFailuresRef.current, AUTH_RECHECK_BASE_MS, AUTH_RECHECK_MAX_MS)
+          recovery.check('sign-in re-check').then(({ result }) => {
+            if (result === PROBE_OK) authFailuresRef.current = 0
+          })
         }
+        return
+      }
+      // The socket is down, or its login was ended. Ask the server which of
+      // the two it is before deciding how to wait.
+      const { result } = await recovery.check('websocket reconnect')
+      if (result === PROBE_OK) {
+        authFailuresRef.current = 0
+        if (sessionEndedRef.current) {
+          sessionEndedRef.current = false
+          setSessionEnded(false)
+        }
+        // A healthy probe does not clear the failure count: the upgrade may
+        // still be refused. Only a socket that opens does. A socket that came
+        // up while the probe was in the air (the renewal listener, a retry)
+        // is left to finish its handshake.
+        const current = wsRef.current
+        if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
+          scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
+          return
+        }
+        reconnectWebSocket()
+        // The new socket's own close schedules the backoff; this is the
+        // watchdog if it neither opens nor closes.
         scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
         return
       }
-      // Only check if WebSocket is disconnected and not already attempting to connect
-      if (wsRef.current && wsRef.current.readyState !== WebSocket.OPEN && wsRef.current.readyState !== WebSocket.CONNECTING) {
-        try {
-          const response = await fetch('/api/config', { signal: AbortSignal.timeout(5000) })
-          if (response.ok) {
-            // A healthy /api/config does not clear the failure count: the
-            // upgrade may still be refused. Only a socket that opens does.
-            reconnectWebSocket()
-            // The new socket's own close schedules the backoff; this is the
-            // watchdog if it neither opens nor closes.
-            scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
-            return
-          }
-        } catch {
-          // Backend is down, don't attempt reconnection
+      if (result === PROBE_AUTH) {
+        // Not an outage: the login is gone. The recovery controller has sent
+        // the tab to sign in, or asked the user to; re-check slowly in case
+        // they sign in from another tab, rather than polling a 401.
+        if (!sessionEndedRef.current) {
+          setConnectionStatus('Unauthenticated: Your session expired. Sign in again to continue.')
         }
-        // Failure path: increase backoff
-        healthCheckFailuresRef.current += 1
-        const delay = calculateBackoffDelay(
+        authFailuresRef.current += 1
+        scheduleHealthCheck(
+          calculateBackoffDelay(authFailuresRef.current, AUTH_RECHECK_BASE_MS, AUTH_RECHECK_MAX_MS)
+        )
+        return
+      }
+      // Unreachable: back off as for any outage.
+      healthCheckFailuresRef.current += 1
+      scheduleHealthCheck(
+        calculateBackoffDelay(
           healthCheckFailuresRef.current,
           INITIAL_HEALTH_CHECK_INTERVAL,
           MAX_HEALTH_CHECK_INTERVAL
         )
-        scheduleHealthCheck(delay)
-      } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        // WebSocket is connected: check again at the normal interval
-        scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
-      } else {
-        // Still connecting, check again soon
-        scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
-      }
+      )
     }
 
     // The network or the tab came back: try now instead of waiting out a long
     // backoff. `online` also forgets the failures, they were the outage.
     const retryNow = (event) => {
-      if (event?.type === 'visibilitychange' && document.visibilityState !== 'visible') return
+      if (event?.type === 'visibilitychange') {
+        if (document.visibilityState !== 'visible') {
+          hiddenAtRef.current = Date.now()
+          return
+        }
+        const hiddenAt = hiddenAtRef.current
+        hiddenAtRef.current = null
+        if (hiddenAt !== null && Date.now() - hiddenAt >= DORMANT_THRESHOLD_MS) {
+          validateAfterDormancy('the tab was in the background')
+          return
+        }
+      }
+      if (event?.type === 'pageshow' && event.persisted) {
+        validateAfterDormancy('the page was restored from the back-forward cache')
+        return
+      }
+      // Waiting for the user to sign in: they may have done so in another
+      // tab. A probe settles it either way.
+      if (recovery.getState() === AUTH_STATE_REQUIRED) recovery.check('returning to the tab')
       const ws = wsRef.current
+      if (event?.type === 'online') {
+        healthCheckFailuresRef.current = 0
+        // The old socket may have died with the network without saying so.
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          sendLivenessPing(ws)
+          return
+        }
+      }
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return
-      if (event?.type === 'online') healthCheckFailuresRef.current = 0
+      // Also the way back from another tab where the user signed in again.
       scheduleHealthCheck(0)
     }
     window.addEventListener('online', retryNow)
@@ -533,8 +666,30 @@ export const WSProvider = ({ children }) => {
     // Start health check cycle
     scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
 
+    const unsubscribeAuth = recovery.subscribe((state) => {
+      setAuthRequired(state !== AUTH_STATE_OK)
+    })
+    // A probe may have changed the state between the first render and this
+    // subscription; pick that up now.
+    setAuthRequired(recovery.getState() !== AUTH_STATE_OK)
+    // The login was renewed after an auth failure (a different user reloads
+    // the whole page instead; see authRecovery). An open socket was
+    // authenticated once, at its upgrade, under the earlier login: left alone
+    // it would keep acting as that login. Replace it; resume_session carries
+    // the conversation across. A socket that is down reconnects on its own.
+    const unsubscribeRenewal = recovery.onSessionRenewed?.(() => {
+      const ws = wsRef.current
+      if (!ws || ws.readyState !== WebSocket.OPEN) return
+      console.info('[conn] Reconnecting the WebSocket under the renewed login.')
+      reconnectWebSocket()
+    })
+
     return () => {
       if (healthCheckTimeoutRef.current) clearTimeout(healthCheckTimeoutRef.current)
+      clearTimeout(pongTimerRef.current)
+      pongTimerRef.current = null
+      unsubscribeAuth()
+      unsubscribeRenewal?.()
       scheduleHealthCheckRef.current = null
       window.removeEventListener('online', retryNow)
       window.removeEventListener('focus', retryNow)
@@ -545,6 +700,8 @@ export const WSProvider = ({ children }) => {
   }, [])
 
   const reconnectWebSocket = () => {
+    clearTimeout(pongTimerRef.current)
+    pongTimerRef.current = null
     const old = wsRef.current
     if (old) {
       // Its late events must not touch the socket that replaces it.
@@ -563,6 +720,10 @@ export const WSProvider = ({ children }) => {
     isConnected,
     connectionStatus,
     sessionEnded,
+    authRequired,
+    // The user's own request to sign in again; always honoured.
+    // `url` overrides the destination (the OIDC login link after a 4401).
+    reauthenticate: (url) => recovery.reauthenticate({ manual: true, url }),
     sendMessage,
     navigationState,
     addMessageHandler,

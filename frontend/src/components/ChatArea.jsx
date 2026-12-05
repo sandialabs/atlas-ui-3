@@ -112,7 +112,7 @@ const ChatArea = () => {
     settings,
     contextCompaction,
   } = useChat()
-  const { isConnected, connectionStatus, sessionEnded } = useWS()
+  const { isConnected, connectionStatus, sessionEnded, authRequired, reauthenticate } = useWS()
   const audioControls = useAudioControls()
   const toast = useToast()
   // Optional onboarding copy can be switched off in Tools and Settings.
@@ -468,7 +468,9 @@ const ChatArea = () => {
   const handleSubmit = async (e) => {
     e.preventDefault()
     const message = inputValue.trim()
-    if (!message || !currentModel || !isConnected) return
+    // A confirmed expired login blocks sending too (issue #1266): the banner
+    // asks the user to sign in, and a send now would only be refused.
+    if (!message || !currentModel || !isConnected || authRequired) return
 
     // `/compact [focus]` compacts between turns (issue #877); it is never
     // sent as a chat message.
@@ -1029,7 +1031,7 @@ const ChatArea = () => {
     files.forEach(file => addUploadedFile(file))
   }
 
-  const canSend = inputValue.trim().length > 0 && currentModel && isConnected
+  const canSend = inputValue.trim().length > 0 && currentModel && isConnected && !authRequired
   const [agentAnswer, setAgentAnswer] = useState('')
 
   const showPoweredByAtlas =
@@ -1239,7 +1241,7 @@ const ChatArea = () => {
               </span>
             </div>
           )}
-          {!isConnected && (
+          {(!isConnected || authRequired) && (
             <div
               className="mb-2 px-3 py-2 bg-red-900/40 border border-red-600/50 rounded-lg flex items-center gap-2 text-red-300 text-sm"
               role="status"
@@ -1253,10 +1255,33 @@ const ChatArea = () => {
                     href={`/auth/oidc/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`}
                     className="underline font-medium hover:text-red-200"
                     data-testid="session-signin-link"
+                    onClick={(event) => {
+                      // Through the recovery action, so the open conversation
+                      // is kept across the sign-in (issue #1266).
+                      if (!reauthenticate) return
+                      event.preventDefault()
+                      reauthenticate(event.currentTarget.getAttribute('href'))
+                    }}
                   >
                     Sign in again
                   </a>{' '}
                   to continue chatting.
+                </span>
+              ) : authRequired ? (
+                // Issue #1266: the login expired and the automatic sign-in
+                // redirect was held back (it already ran moments ago). The
+                // conversation on screen is kept across the sign-in.
+                <span data-testid="auth-required-banner">
+                  Your session expired.{' '}
+                  <button
+                    type="button"
+                    onClick={() => reauthenticate?.()}
+                    className="underline font-medium hover:text-red-200"
+                    data-testid="auth-signin-button"
+                  >
+                    Sign in again
+                  </button>{' '}
+                  to continue. This conversation will be kept.
                 </span>
               ) : (
                 <span>
