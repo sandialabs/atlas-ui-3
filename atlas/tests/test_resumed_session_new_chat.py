@@ -143,17 +143,23 @@ def _wait(predicate, seconds=10.0):
     return False
 
 
-def _send(ws, w, content, expected_turns, **frame):
-    """Send a chat and read until its run has ended (bounded), so the next frame
-    does not race the turn's commit."""
-    ws.send_json({"type": "chat", "content": content, "model": "m", "save_mode": "server", **frame})
+def _read_until_run_ends(ws):
+    """Read frames until a run reports a terminal status (bounded)."""
     for _ in range(200):
         reply = ws.receive_json()
         if reply.get("type") == "error":
-            break
+            return
         run = reply.get("run") if reply.get("type") == "run_status" else None
         if run and run.get("status") in ("completed", "failed", "cancelled"):
-            break
+            return
+
+
+def _send(ws, w, content, expected_turns, **frame):
+    """Send a chat and read until its run has ended (bounded), so the next frame
+    does not race the turn's commit. Frames of an earlier turn must already
+    have been read, or its end is mistaken for this one's."""
+    ws.send_json({"type": "chat", "content": content, "model": "m", "save_mode": "server", **frame})
+    _read_until_run_ends(ws)
     assert len(w.seen) >= expected_turns, "the turn never started"
 
 
@@ -253,7 +259,9 @@ def test_off_record_then_saved_starts_empty(wired):
         ws.send_json({"type": "chat", "content": "secret", "model": "m",
                       "save_mode": "none", "incognito": True})
         assert _wait(lambda: len(wired.seen) >= 1)
-        time.sleep(0.5)
+        # Read the off-record turn to its end: its terminal frame left unread
+        # would end the next _send before that turn starts.
+        _read_until_run_ends(ws)
         _send(ws, wired, "kept", 2)
     assert wired.seen[1]["conversation"] not in (None, OLD)
     assert wired.store.saved, "the new conversation was not saved"
