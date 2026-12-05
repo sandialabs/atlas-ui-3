@@ -62,7 +62,6 @@ const ChatArea = () => {
   const [isDragOver, setIsDragOver] = useState(false)
   // Short windows collapse the attached-file list until the user asks for it.
   const [attachedFilesOpen, setAttachedFilesOpen] = useState(false)
-  const [composerFocused, setComposerFocused] = useState(false)
   const textareaRef = useRef(null)
   const messagesRef = useRef(null)
   const followBottomRef = useRef(true)
@@ -118,6 +117,9 @@ const ChatArea = () => {
   // Optional onboarding copy can be switched off in Tools and Settings.
   // Warnings, state, and actions never depend on it.
   const reduceHelpText = settings?.reduceHelpText === true
+  // Send a dictated draft as soon as it is transcribed (issue #1269). Off
+  // unless the user turned it on.
+  const autoSubmitDictation = settings?.autoSubmitDictation === true
   // The question card and the footer's "waiting for your answer" row share
   // one condition, so the row never points at a card that is not shown. It
   // does not depend on the Agent Mode toggle: that governs future sends, and
@@ -465,12 +467,31 @@ const ChatArea = () => {
     }
   }, [scrollToBottom])
 
-  const handleSubmit = async (e) => {
+  const handleSubmit = (e) => {
     e.preventDefault()
-    const message = inputValue.trim()
+    return submitDraft(inputValue)
+  }
+
+  // Set while a send is awaiting @file processing, so a second Enter, a
+  // click on Send or an automatic dictation send (issue #1269) in that window
+  // cannot send the same draft twice.
+  const submitInFlightRef = useRef(false)
+
+  // The one send path for the composer: typed (Enter / Send) and dictated
+  // drafts both go through it, with the same guards. Resolves to true only
+  // when the message was handed to the connection; on any refusal the draft
+  // is left in the box. It never rejects: callers do not await it.
+  const submitDraft = (draft) => trySubmitDraft(draft).catch((error) => {
+    console.error('Error in handleSubmit:', error)
+    return false
+  })
+
+  const trySubmitDraft = async (draft) => {
+    const message = draft.trim()
     // A confirmed expired login blocks sending too (issue #1266): the banner
     // asks the user to sign in, and a send now would only be refused.
-    if (!message || !currentModel || !isConnected || authRequired) return
+    if (!message || !currentModel || !isConnected || authRequired) return false
+    if (submitInFlightRef.current) return false
 
     // `/compact [focus]` compacts between turns (issue #877); it is never
     // sent as a chat message.
@@ -478,13 +499,14 @@ const ChatArea = () => {
     if (compactCommand) {
       if (isThinking || isStreaming || isAgentRunning || contextCompaction.isCompacting) {
         toast.error('Wait for the current response to finish before compacting.')
-        return
+        return false
       }
       if (contextCompaction.compactNow(compactCommand.focus)) {
         setInputValue('')
         resetComposerHeight(textareaRef.current, messagesRef.current)
+        return true
       }
-      return
+      return false
     }
 
     // A turn that entered as a plain chat is still generating: refuse a
@@ -494,33 +516,53 @@ const ChatArea = () => {
     // steering message (issue #824), not a new turn.
     if ((isThinking || isStreaming) && !isAgentRunning) {
       toast.error('Wait for the current response to finish before sending.')
-      return
+      return false
     }
 
+    submitInFlightRef.current = true
     try {
-      // Process @file references in the message
-      const processedFiles = await processFileReferences(message)
-      const allFiles = { ...uploadedFiles, ...processedFiles }
+      let allFiles
+      try {
+        // Process @file references in the message
+        const processedFiles = await processFileReferences(message)
+        allFiles = { ...uploadedFiles, ...processedFiles }
+      } catch (error) {
+        console.error('Error in handleSubmit:', error)
+        // Still try to send the message without file processing
+        allFiles = uploadedFiles
+      }
 
       // Keep the user's text if the send was rejected (e.g. disconnected) so
-      // they don't lose their message.
-      if (!sendChatMessage(message, allFiles)) return
+      // they don't lose their message. A throw counts as a refusal: retrying
+      // could send the same message twice.
+      let sent
+      try {
+        sent = sendChatMessage(message, allFiles)
+      } catch (error) {
+        console.error('Error in handleSubmit:', error)
+        sent = false
+      }
+      if (!sent) return false
       resumeFollowing()
-      setInputValue('')
+      // Clear only what was sent. Text added while this send waited on @file
+      // processing (refused by the in-flight guard) stays in the box; when it
+      // was appended to the sent draft, as a second dictation is, only the
+      // new part stays, so the next send does not repeat the first.
+      setInputValue(current => {
+        if (current === draft) return ''
+        if (current.startsWith(draft)) return current.slice(draft.length).replace(/^\s+/, '')
+        return current
+      })
 
       // Reset textarea height through the shared helper so the send path
       // cannot displace the transcript either (#866).
       resetComposerHeight(textareaRef.current, messagesRef.current)
-    } catch (error) {
-      console.error('Error in handleSubmit:', error)
-      // Still try to send the message without file processing
-      if (!sendChatMessage(message, uploadedFiles)) return
-      resumeFollowing()
-      setInputValue('')
-
-      // Reset textarea height through the shared helper so the send path
-      // cannot displace the transcript either (#866).
-      resetComposerHeight(textareaRef.current, messagesRef.current)
+      requestAnimationFrame(() => {
+        if (textareaRef.current?.value) autoResizeTextarea()
+      })
+      return true
+    } finally {
+      submitInFlightRef.current = false
     }
   }
   
@@ -627,7 +669,11 @@ const ChatArea = () => {
 
   // Dictation (issue #1251): the transcript goes into the draft at the caret
   // (replacing a selection), spaced from the text around it, and the composer
-  // is focused so it can be edited. It is never sent from here.
+  // is focused so it can be edited. With "Automatically submit voice queries"
+  // on (issue #1269) the finished draft is then sent through the same path as
+  // Enter, so every send guard applies; a refused send leaves it in the box.
+  // Only a successful, non-empty transcription reaches here: useDictation
+  // drops empty, failed and cancelled ones.
   const insertDictation = (text) => {
     const el = textareaRef.current
     // The textarea is the current draft; state may be a render behind it.
@@ -639,16 +685,24 @@ const ChatArea = () => {
     const lead = before && !/\s$/.test(before) ? ' ' : ''
     const trail = after && !/^\s/.test(after) ? ' ' : ''
     const caret = before.length + lead.length + text.length
-    setInputValue(`${before}${lead}${text}${trail}${after}`)
+    const draft = `${before}${lead}${text}${trail}${after}`
+    setInputValue(draft)
     if (followUpSuggestions.length > 0) setFollowUpSuggestions([])
     // After React has written the new value: place the caret after the
     // inserted text and size the box to fit. Not token streaming.
-    requestAnimationFrame(() => {
+    const focusDraft = () => requestAnimationFrame(() => {
       if (!textareaRef.current) return
       textareaRef.current.focus()
       textareaRef.current.setSelectionRange(caret, caret)
       autoResizeTextarea()
     })
+    if (!autoSubmitDictation) {
+      focusDraft()
+      return
+    }
+    // Sent: no focus, so a phone does not raise its keyboard for a message
+    // that is already on its way. Refused: the user edits or resends it.
+    submitDraft(draft).then(sent => { if (!sent) focusDraft() })
   }
 
   const handleInputChange = (e) => {
@@ -1619,8 +1673,7 @@ const ChatArea = () => {
                 onChange={handleInputChange}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
-                onFocus={() => setComposerFocused(true)}
-                onBlur={() => setComposerFocused(false)}
+                aria-describedby="composer-keyboard-help"
                 placeholder={isMobile ? "Type a message..." : "Type a message... (/ or @ for help)"}
                 rows={1}
                 className={`w-full px-4 py-3 bg-gray-800 rounded-lg text-gray-200 placeholder-gray-400 resize-none focus:outline-none focus:ring-2 focus:border-transparent ${
@@ -1632,6 +1685,13 @@ const ChatArea = () => {
                 }`}
                 style={{ minHeight: '48px', maxHeight: `${COMPOSER_MAX_HEIGHT}px` }}
               />
+              {/* The visible newline hint was removed (issue #1270) so the
+                  composer stays uncluttered; screen readers still hear the
+                  shortcut when the message box takes focus. */}
+              <span id="composer-keyboard-help" className="sr-only">
+                Enter sends the message, or picks the highlighted suggestion
+                when a suggestion list is open. Shift+Enter adds a new line.
+              </span>
               
               {/* Tool Autocomplete Dropdown */}
               {showToolAutocomplete && filteredTools.length > 0 && (
@@ -1769,9 +1829,6 @@ const ChatArea = () => {
                 contextCompaction={contextCompaction}
                 disabled={!isConnected || isThinking || isStreaming || isAgentRunning}
               />
-              {(!shortViewport || composerFocused) && (
-                <span className="hidden sm:inline">Press Shift + Enter for new line</span>
-              )}
             </div>
           </div>
           </div>
