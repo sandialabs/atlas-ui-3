@@ -110,7 +110,7 @@ const ModelSelector = () => {
     : 'Select a model'
 
   return (
-    <div className="composer-toolbar-anchor relative min-w-0">
+    <div className="composer-toolbar-anchor composer-model-anchor relative min-w-0">
       <button
         type="button"
         ref={triggerRef}

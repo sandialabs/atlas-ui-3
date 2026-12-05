@@ -27,6 +27,7 @@ import ToolNameLabel from './ToolNameLabel'
 import ContextCheckpointRow from './ContextCheckpointRow'
 import TeamPromptRecovery from './TeamPromptRecovery'
 import ReadAloudButton from './ReadAloudButton'
+import { MESSAGE_ACTION_BUTTON, USER_MESSAGE_ACTION_BUTTON, HOVER_REVEAL } from '../utils/messageActionStyles'
 
 // Feature flag: Perplexity-style inline citations & references for RAG.
 // Off by default; enable at Vite build time with VITE_FEATURE_RAG_CITATIONS=true.
@@ -819,6 +820,74 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
     )
   }
 
+  // Copy for this message. A replayed bubble holds a mid-answer fragment
+  // (issue #957): copying it pastes the fragment as if it were the finished
+  // reply. Copy returns when the reply completes (the flag clears on
+  // STREAM_END).
+  const copyButton = (extraClass, style = MESSAGE_ACTION_BUTTON) => (
+    <button
+      key="copy"
+      onClick={handleCopyMessage}
+      className={`copy-message-button ${extraClass} ${style}`}
+      title="Copy message to clipboard"
+      type="button"
+    >
+      <Copy className="w-4 h-4" aria-hidden="true" />
+    </button>
+  )
+
+  // User-message actions (Edit, Copy) stay in the bubble's header row and
+  // reveal on hover or focus (always on touch screens, index.css): the
+  // header row is there anyway, so they cost no height, and a user prompt is
+  // short enough that the top is never far away.
+  const headerButtons = []
+  if (isUser && !isEditing) {
+    if (canRewind) {
+      headerButtons.push(
+        <button
+          key="edit"
+          ref={editButtonRef}
+          onClick={startEdit}
+          className={`edit-message-button ${HOVER_REVEAL} ${USER_MESSAGE_ACTION_BUTTON}`}
+          title="Edit and resubmit (replaces the rest of the conversation)"
+          aria-label="Edit and resubmit message"
+          type="button"
+        >
+          <Pencil className="w-4 h-4" aria-hidden="true" />
+        </button>
+      )
+    }
+    if (!message._replayed) headerButtons.push(copyButton(HOVER_REVEAL, USER_MESSAGE_ACTION_BUTTON))
+  }
+
+  // Assistant actions sit in a row under the reply (issue #1268), where the
+  // reader finishes a long answer, and are always visible -- a touch screen
+  // cannot hover. Order follows the reader's likely next step: copy, listen,
+  // then the rarer correction. Nothing on a reply that is still streaming:
+  // its text is not final, and a row that slides down with every token is
+  // noise.
+  const actionButtons = []
+  if (!isUser && !isSystem && !message._streaming) {
+    if (!message._replayed) actionButtons.push(copyButton(''))
+    if (canReadAloud) {
+      actionButtons.push(<ReadAloudButton key="read-aloud" content={message.content} />)
+    }
+    if (canCorrect) {
+      actionButtons.push(
+        <button
+          key="correct"
+          onClick={() => onCorrect(message)}
+          className={`correct-turn-button ${MESSAGE_ACTION_BUTTON}`}
+          title="Correct this turn (pick the tool the assistant should have used)"
+          aria-label="Correct this turn"
+          type="button"
+        >
+          <RotateCcw className="w-4 h-4" aria-hidden="true" />
+        </button>
+      )
+    }
+  }
+
   return (
     <div className={`flex items-start gap-0 sm:gap-3 ${isUser ? 'flex-row-reverse' : 'w-full'} group`}>
       <div className={`w-8 h-8 rounded-full ${avatarBg} items-center justify-center text-white text-sm font-medium flex-shrink-0 hidden sm:flex`}>
@@ -841,47 +910,8 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
               </span>
             )}
           </div>
-          {!isSystem && (
-            <div className="flex items-center gap-1">
-              {canRewind && !isEditing && (
-                <button
-                  ref={editButtonRef}
-                  onClick={startEdit}
-                  className="edit-message-button opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-gray-200 p-1.5 rounded text-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 ml-1 sm:ml-2"
-                  title="Edit and resubmit (replaces the rest of the conversation)"
-                  aria-label="Edit and resubmit message"
-                  type="button"
-                >
-                  <Pencil className="w-3 h-3" />
-                </button>
-              )}
-              {canCorrect && (
-                <button
-                  onClick={() => onCorrect(message)}
-                  className="correct-turn-button opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-gray-200 p-1.5 rounded text-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 ml-1 sm:ml-2"
-                  title="Correct this turn (pick the tool the assistant should have used)"
-                  aria-label="Correct this turn"
-                  type="button"
-                >
-                  <RotateCcw className="w-3 h-3" />
-                </button>
-              )}
-              {canReadAloud && <ReadAloudButton content={message.content} />}
-              {!message._replayed && (
-                // A replayed bubble holds a mid-answer fragment (issue #957):
-                // copying it pastes the fragment as if it were the finished
-                // reply. Copy returns when the reply completes (the flag
-                // clears on STREAM_END).
-                <button
-                  onClick={handleCopyMessage}
-                  className="copy-message-button opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100 bg-gray-700 hover:bg-gray-600 border border-gray-600 text-gray-200 p-1.5 rounded text-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 ml-1 sm:ml-2"
-                  title="Copy message to clipboard"
-                  type="button"
-                >
-                  <Copy className="w-3 h-3" />
-                </button>
-              )}
-            </div>
+          {headerButtons.length > 0 && (
+            <div className="flex items-center gap-1 -my-1">{headerButtons}</div>
           )}
         </div>
         {isEditing ? (
@@ -925,6 +955,17 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
           <span className="inline-block w-2 h-4 bg-blue-400 animate-pulse ml-0.5 align-text-bottom" aria-label="Generating response..." />
         )}
         {replayMarker}
+        {actionButtons.length > 0 && (
+          // Code-block copy buttons stay in their own block headers.
+          <div
+            role="group"
+            aria-label="Response actions"
+            data-testid="message-actions"
+            className="message-actions flex flex-wrap items-center gap-1 mt-2 -mb-1 -ml-1.5"
+          >
+            {actionButtons}
+          </div>
+        )}
       </div>
     </div>
   )

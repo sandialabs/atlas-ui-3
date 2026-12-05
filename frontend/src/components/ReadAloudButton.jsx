@@ -5,14 +5,15 @@ import { useAudioControls } from '../hooks/useAudioControls'
 import { synthesizeSpeech } from '../utils/audioApi'
 import { fitSpeechText, toSpeechText } from '../utils/speechText'
 import { useToast } from './ui/toastContext'
+import { MESSAGE_ACTION_BUTTON } from '../utils/messageActionStyles'
 
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2]
 
-// Matches the message header's Copy button. The idle button appears on hover
-// or focus like its neighbours; the controls of a message that is being read
-// stay visible so playback can always be stopped.
-const BUTTON = 'bg-gray-700 hover:bg-gray-600 border border-gray-600 text-gray-200 p-1.5 rounded text-xs transition-all duration-200 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 ml-1 sm:ml-2'
-const HOVER_ONLY = 'opacity-0 group-hover:opacity-100 focus:opacity-100 focus-visible:opacity-100'
+// Matches the other buttons in the action row under the message (issue
+// #1268). Assistant actions are always visible, so the idle button no longer
+// waits for hover; the read-aloud-button class keeps the touch reveal rule in
+// index.css matching should the row ever hide again.
+const BUTTON = MESSAGE_ACTION_BUTTON
 
 // One message is read at a time: starting another stops the one in progress.
 let stopActivePlayer = null
@@ -148,12 +149,12 @@ const ReadAloudButton = ({ content }) => {
     return (
       <button
         onClick={start}
-        className={`read-aloud-button ${HOVER_ONLY} ${BUTTON}`}
+        className={`read-aloud-button ${BUTTON}`}
         title="Read aloud"
         aria-label="Read message aloud"
         type="button"
       >
-        <Volume2 className="w-3 h-3" aria-hidden="true" />
+        <Volume2 className="w-4 h-4" aria-hidden="true" />
       </button>
     )
   }
@@ -167,7 +168,7 @@ const ReadAloudButton = ({ content }) => {
         aria-label="Cancel read aloud"
         type="button"
       >
-        <Loader className="w-3 h-3 animate-spin" aria-hidden="true" />
+        <Loader className="w-4 h-4 animate-spin" aria-hidden="true" />
         <span className="sr-only" role="status">Generating audio</span>
       </button>
     )
@@ -175,7 +176,7 @@ const ReadAloudButton = ({ content }) => {
 
   const paused = status === 'paused'
   return (
-    <span className="read-aloud-controls inline-flex items-center" role="group" aria-label="Read aloud controls">
+    <span className="read-aloud-controls inline-flex items-center gap-1" role="group" aria-label="Read aloud controls">
       <button
         onClick={togglePause}
         className={BUTTON}
@@ -183,15 +184,15 @@ const ReadAloudButton = ({ content }) => {
         aria-label={paused ? 'Resume reading' : 'Pause reading'}
         type="button"
       >
-        {paused ? <Play className="w-3 h-3" aria-hidden="true" /> : <Pause className="w-3 h-3" aria-hidden="true" />}
+        {paused ? <Play className="w-4 h-4" aria-hidden="true" /> : <Pause className="w-4 h-4" aria-hidden="true" />}
       </button>
       <button onClick={stop} className={BUTTON} title="Stop" aria-label="Stop reading" type="button">
-        <Square className="w-3 h-3" aria-hidden="true" />
+        <Square className="w-4 h-4" aria-hidden="true" />
       </button>
       <select
         value={String(rate)}
         onChange={changeRate}
-        className="bg-gray-700 border border-gray-600 text-gray-200 rounded text-xs py-1 px-1 ml-1 sm:ml-2 cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500"
+        className="min-h-[2rem] bg-gray-700 border border-gray-600 text-gray-200 rounded-md text-xs py-1 px-1 ml-1 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
         title="Playback speed"
         aria-label="Playback speed"
       >

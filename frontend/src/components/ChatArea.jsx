@@ -7,7 +7,7 @@ import { Send, Paperclip, X, Square, FileText, FileSearch, FileX, Image, Wrench,
 import Message from './Message'
 import WelcomeScreen from './WelcomeScreen'
 import encodeFileKeyPath from '../utils/encodeFileKeyPath'
-import { autoResizeComposer, resetComposerHeight, COMPOSER_MAX_HEIGHT } from '../utils/composerAutoResize'
+import { autoResizeComposer, resetComposerHeight, COMPOSER_MAX_HEIGHT, COMPOSER_MAX_HEIGHT_CSS } from '../utils/composerAutoResize'
 import { useComposerHeightVar } from '../hooks/useComposerHeightVar'
 import { useChatTopVar } from '../hooks/useChatTopVar'
 import { useShortViewport } from '../hooks/useShortViewport'
@@ -46,6 +46,10 @@ const formatFileSize = (bytes) => {
   }
   return `${bytes} bytes`
 }
+
+// The chat form wraps only the message box; Send, on the toolbar outside it,
+// submits through the form attribute. There is one composer per page.
+const COMPOSER_FORM_ID = 'chat-composer-form'
 
 const ChatArea = () => {
   const [inputValue, setInputValue] = useState('')
@@ -1616,74 +1620,59 @@ const ChatArea = () => {
           </div>
 
           <div className="composer-pinned">
-          <form onSubmit={handleSubmit} className="flex flex-col gap-2">
-            {/* Phone widths (under sm) get a deliberate mobile row instead of
-                the desktop row squeezed down: square 48px buttons and a tighter
-                gap so the textarea, the only flexible item, keeps most of the
-                width; buttons stay at the bottom as the draft grows. */}
-            <div className="flex items-end sm:items-stretch gap-2 sm:gap-3 w-full min-w-0">
-              <button
-                type="button"
-                onClick={triggerFileUpload}
-                className="w-12 h-12 sm:w-auto sm:h-auto sm:px-4 sm:py-3 min-w-[48px] min-h-[48px] bg-gray-700 hover:bg-gray-600 text-gray-300 rounded-lg flex items-center justify-center transition-colors flex-shrink-0"
-                title="Upload files"
-                aria-label="Upload files"
+          {/* One composer box (issue #1268), the way Claude and ChatGPT lay it
+              out: the message box spans the full width on top and every
+              control sits on one compact toolbar beneath it. The textarea is
+              rendered once and never moves between parents -- the compact
+              and the expanded look differ only in CSS (index.css,
+              .composer-shell) -- so focus, the caret, the on-screen keyboard
+              and a dictation in progress survive the change.
+              The box answers its own width with a container query, not the
+              viewport, so a narrow desktop window, a split screen or an open
+              canvas get the same narrow layout as a phone.
+              The <form> wraps only the message box. The toolbar is outside
+              it and Send submits through its form attribute: the selectors'
+              own buttons (several without type="button") and the context
+              meter's compaction form must never submit the chat draft. */}
+            <div
+              data-testid="composer-shell"
+              data-has-text={inputValue.length > 0 ? 'true' : 'false'}
+              onClick={(event) => {
+                // A tap on the box's own padding (not on a control) goes to
+                // the message box, like a single large input.
+                if (event.target === event.currentTarget) textareaRef.current?.focus()
+              }}
+              className={`composer-shell rounded-xl border transition-colors ${
+                hasSlashCommand
+                  ? 'border-yellow-500 bg-yellow-900/10 focus-within:ring-2 focus-within:ring-yellow-500'
+                  : hasFileReference
+                  ? 'border-green-500 bg-green-900/10 focus-within:ring-2 focus-within:ring-green-500'
+                  : 'border-gray-600 bg-gray-800 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-transparent'
+              }`}
+            >
+              <form
+                id={COMPOSER_FORM_ID}
+                onSubmit={handleSubmit}
+                className="composer-input composer-form relative min-w-0"
               >
-                <Paperclip className="w-5 h-5" />
-              </button>
-              {/* Gate on the run-in-flight signals, NOT the live agentModeEnabled
-                  toggle: agent mode can be flipped off mid-run (Ctrl+Alt+A / the
-                  toggle button), and the user must still be able to stop a
-                  running agent. isAgentRunning is only ever set on an agent-mode
-                  send and agentPendingQuestion is agent-specific, so neither
-                  fires during a normal chat turn.
-                  On phones (under sm) this is the single stop control: it is
-                  in the pinned row, so it cannot scroll out of view the way
-                  the capped aux stack above can, and the status row hides its
-                  own Stop there. It is drawn as an outline on phones. */}
-              {agentRunActive && (
-                <button
-                  type="button"
-                  onClick={stopAgent}
-                  className="composer-stop-button w-12 h-12 sm:w-auto sm:h-auto sm:px-4 sm:py-3 min-w-[48px] min-h-[48px] bg-red-700 hover:bg-red-600 text-white max-sm:bg-transparent max-sm:border max-sm:border-red-500/70 max-sm:text-red-300 max-sm:hover:bg-red-900/40 rounded-lg flex items-center justify-center transition-colors flex-shrink-0"
-                  title="Stop agent"
-                  aria-label="Stop agent"
-                >
-                  <Square className="w-5 h-5" />
-                </button>
-              )}
-              {/* Keyed on navigation: New Chat or opening another conversation
-                  remounts the button, which cancels a recording or a pending
-                  transcription and releases the microphone. Speech meant for
-                  one conversation must not land in the next one's draft. */}
-              {audioControls.stt.visible && (
-                <DictationButton
-                  key={conversationNavigationVersion}
-                  onTranscript={insertDictation}
-                  maxDurationSeconds={audioControls.stt.max_duration_seconds}
-                  maxAudioBytes={audioControls.stt.max_audio_bytes}
-                  acceptedMediaTypes={audioControls.stt.accepted_media_types}
-                  complianceLevel={audioControls.complianceLevel}
-                />
-              )}
-              <div className="flex-1 min-w-0 relative">
               <textarea
                 ref={textareaRef}
                 value={inputValue}
                 onChange={handleInputChange}
                 onKeyDown={handleKeyDown}
                 onPaste={handlePaste}
+                onBlur={() => {
+                  // Focused, a narrow composer has a two-line minimum and the
+                  // auto-resize stores that height inline. An empty box drops
+                  // it on blur so it returns to one line.
+                  if (!textareaRef.current?.value) resetComposerHeight(textareaRef.current, messagesRef.current)
+                }}
                 aria-describedby="composer-keyboard-help"
                 placeholder={isMobile ? "Type a message..." : "Type a message... (/ or @ for help)"}
+                aria-label="Message"
                 rows={1}
-                className={`w-full px-4 py-3 bg-gray-800 rounded-lg text-gray-200 placeholder-gray-400 resize-none focus:outline-none focus:ring-2 focus:border-transparent ${
-                  hasSlashCommand
-                    ? 'border-2 border-yellow-500 focus:ring-yellow-500 bg-yellow-900/10'
-                    : hasFileReference
-                    ? 'border-2 border-green-500 focus:ring-green-500 bg-green-900/10'
-                    : 'border border-gray-600 focus:ring-blue-500'
-                }`}
-                style={{ minHeight: '48px', maxHeight: `${COMPOSER_MAX_HEIGHT}px` }}
+                className="composer-textarea block w-full bg-transparent text-gray-200 placeholder-gray-400 resize-none focus:outline-none"
+                style={{ maxHeight: COMPOSER_MAX_HEIGHT_CSS }}
               />
               {/* The visible newline hint was removed (issue #1270) so the
                   composer stays uncluttered; screen readers still hear the
@@ -1748,45 +1737,135 @@ const ChatArea = () => {
                   ))}
                 </div>
               )}
+              </form>
+              {/* The toolbar under the message box. Left: attach and the chat
+                  settings (model, tools, prompt, context); the settings group
+                  is the flexible item and its model pill truncates, so long
+                  model names and many tools never take width from the message
+                  box above. Right: dictation, stop and send, where the thumb
+                  is. On phones a settings panel opens from this whole row
+                  (composer-toolbar-row in index.css) so it uses the full
+                  width. */}
+              <div className="composer-toolbar-row">
+                <button
+                  type="button"
+                  onClick={triggerFileUpload}
+                  className={`composer-icon-button bg-transparent hover:bg-gray-700 text-gray-300 ${FOCUS_RING}`}
+                  title="Upload files"
+                  aria-label="Upload files"
+                >
+                  <Paperclip className="w-5 h-5" aria-hidden="true" />
+                </button>
+                {/* Chat-bar controls (issue #839 review): the model, tools, and
+                    prompts are all changed from where the work happens instead
+                    of from the top bar. Panels open upward because the
+                    composer is pinned to the bottom of the viewport and a
+                    downward panel is clipped by the chat area's
+                    overflow-hidden root. A wide composer lets the settings
+                    wrap onto a second line rather than run into dictation and
+                    Send (a long model or prompt name); a narrow one keeps
+                    them on one row of compact pills that scrolls sideways as
+                    a last resort (index.css). */}
+                <div role="group" aria-label="Chat controls" className="composer-toolbar flex items-center gap-2 flex-wrap min-w-0 flex-1">
+                  <ModelSelector />
+                  <ToolSelector />
+                  {/* The header already has a workspace switcher. On a short
+                      window the second one is the duplicate that crowded the
+                      transcript (issue #1135); tall windows keep it here
+                      (issue #839). Narrow composers skip it too (CSS): the
+                      one-row toolbar has no room for it. */}
+                  {features?.workspaces && !shortViewport && (
+                    <div className="composer-workspace hidden sm:block">
+                      <WorkspaceSelector placement="up" />
+                    </div>
+                  )}
+                  <PromptSelector />
+                  {/* Context meter (issue #877) sits on this row with the
+                      model and prompt. */}
+                  <ContextUsageMeter
+                    contextCompaction={contextCompaction}
+                    disabled={!isConnected || isThinking || isStreaming || isAgentRunning}
+                  />
+                </div>
+                <div className="composer-actions flex items-center gap-1.5 flex-shrink-0">
+                  {/* Keyed on navigation: New Chat or opening another
+                      conversation remounts the button, which cancels a
+                      recording or a pending transcription and releases the
+                      microphone. Speech meant for one conversation must not
+                      land in the next one's draft. */}
+                  {audioControls.stt.visible && (
+                    <DictationButton
+                      key={conversationNavigationVersion}
+                      onTranscript={insertDictation}
+                      maxDurationSeconds={audioControls.stt.max_duration_seconds}
+                      maxAudioBytes={audioControls.stt.max_audio_bytes}
+                      acceptedMediaTypes={audioControls.stt.accepted_media_types}
+                      complianceLevel={audioControls.complianceLevel}
+                    />
+                  )}
+                  {/* Gate on the run-in-flight signals, NOT the live
+                      agentModeEnabled toggle: agent mode can be flipped off
+                      mid-run (Ctrl+Alt+A / the toggle button), and the user
+                      must still be able to stop a running agent.
+                      isAgentRunning is only ever set on an agent-mode send and
+                      agentPendingQuestion is agent-specific, so neither fires
+                      during a normal chat turn.
+                      On phones this is the single stop control: it is in the
+                      pinned composer, so it cannot scroll out of view the way
+                      the capped aux stack above can, and the status row hides
+                      its own Stop there. */}
+                  {agentRunActive && (
+                    <button
+                      type="button"
+                      onClick={stopAgent}
+                      className={`composer-stop-button composer-icon-button border border-red-500/70 bg-transparent hover:bg-red-900/40 text-red-300 ${FOCUS_RING}`}
+                      title="Stop agent"
+                      aria-label="Stop agent"
+                    >
+                      <Square className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  )}
+                  {/* Same turn-shape gate as the agent Stop button above: a
+                      turn that entered as an agent run (isAgentRunning) keeps
+                      Send up so the next message steers the loop (#824), and
+                      one that entered as a plain turn gets Stop-streaming.
+                      Keyed on the mode the turn actually entered -- NOT the
+                      live agentModeEnabled toggle: with agent mode defaulting
+                      on, a no-tools turn runs as a plain chat, and gating on
+                      the toggle here used to leave Send enabled during
+                      generation, so a second submission could start another
+                      untracked task against the same session (#849 review). */}
+                  {(isThinking || isStreaming) && !isAgentRunning ? (
+                    <button
+                      type="button"
+                      onClick={stopStreaming}
+                      className={`composer-icon-button bg-red-700 hover:bg-red-600 text-white ${FOCUS_RING}`}
+                      title="Stop streaming"
+                      aria-label="Stop streaming"
+                    >
+                      <Square className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      form={COMPOSER_FORM_ID}
+                      disabled={!canSend}
+                      title="Send message"
+                      aria-label="Send message"
+                      data-testid="send-button"
+                      className={`composer-icon-button ${FOCUS_RING} ${
+                        canSend
+                          ? 'bg-blue-600 hover:bg-blue-700 text-white'
+                          : 'bg-gray-700 text-gray-400 cursor-not-allowed'
+                      }`}
+                    >
+                      <Send className="w-5 h-5" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
-            {/* Same turn-shape gate as the agent Stop button above: a turn
-                that entered as an agent run (isAgentRunning) keeps Send up so
-                the next message steers the loop (#824), and one that entered
-                as a plain turn gets Stop-streaming. Keyed on the mode the
-                turn actually entered -- NOT the live agentModeEnabled toggle:
-                with agent mode defaulting on, a no-tools turn runs as a plain
-                chat, and gating on the toggle here used to leave Send enabled
-                during generation, so a second submission could start another
-                untracked task against the same session (#849 review). */}
-            {(isThinking || isStreaming) && !isAgentRunning ? (
-              <button
-                type="button"
-                onClick={stopStreaming}
-                className="w-12 h-12 sm:w-auto sm:h-auto sm:px-5 sm:py-3 min-w-[48px] sm:min-w-[56px] min-h-[48px] bg-red-700 hover:bg-red-600 text-white rounded-lg flex items-center justify-center transition-colors flex-shrink-0"
-                title="Stop streaming"
-                aria-label="Stop streaming"
-              >
-                <Square className="w-5 h-5" />
-              </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={!canSend}
-                title="Send message"
-                aria-label="Send message"
-                data-testid="send-button"
-                className={`w-12 h-12 sm:w-auto sm:h-auto sm:px-5 sm:py-3 min-w-[48px] sm:min-w-[56px] min-h-[48px] rounded-lg flex items-center justify-center transition-colors flex-shrink-0 ${
-                  canSend
-                    ? 'bg-blue-600 hover:bg-blue-700 text-white'
-                    : 'bg-gray-700 text-gray-400 cursor-not-allowed'
-                }`}
-              >
-                <Send className="w-6 h-6" />
-              </button>
-            )}
-          </div>
-          </form>
-          
+
           {/* Hidden file input */}
           <input
             ref={fileInputRef}
@@ -1796,41 +1875,6 @@ const ChatArea = () => {
             className="hidden"
             accept=".pdf,.txt,.doc,.docx,.jpg,.jpeg,.png,.gif,.tif,.tiff,.csv,.xlsx,.xls,.json,.md,.log"
           />
-          
-          <div className="flex items-center justify-between mt-1.5 sm:mt-2 text-xs text-gray-400 min-w-0">
-            {/* Chat-bar controls (issue #839 review): the model, tools, and
-                prompts are all changed from where the work happens instead of
-                from the top bar. The workspace panel opens upward because this
-                row is pinned to the bottom of the viewport and a downward
-                panel is clipped by the chat area's overflow-hidden root. */}
-            {/* Under sm the row is one line of equal-height pills: the model
-                pill is the flexible item (min-w-0, truncates) and the rest are
-                compact, so the row fits instead of wrapping one control onto
-                a line of its own. Panels open upward from the row itself
-                (composer-toolbar in index.css) so they use the full width. */}
-            <div role="group" aria-label="Chat controls" className="composer-toolbar flex items-center gap-2 sm:gap-3 flex-nowrap sm:flex-wrap min-w-0 w-full sm:w-auto">
-              <ModelSelector />
-              <ToolSelector />
-              {/* The header already has a workspace switcher. On a short window
-                  the second one is the duplicate that crowded the transcript
-                  (issue #1135); tall windows keep it here (issue #839). */}
-              {/* Phones also skip it (hidden under sm): the one-row phone
-                  toolbar has no room for it, and a tall narrow window would
-                  otherwise overflow the row. */}
-              {features?.workspaces && !shortViewport && (
-                <div className="hidden sm:block">
-                  <WorkspaceSelector placement="up" />
-                </div>
-              )}
-              <PromptSelector />
-              {/* Context meter (issue #877) sits on this row with the model
-                  and prompt. */}
-              <ContextUsageMeter
-                contextCompaction={contextCompaction}
-                disabled={!isConnected || isThinking || isStreaming || isAgentRunning}
-              />
-            </div>
-          </div>
           </div>
         </div>
       </footer>

@@ -158,12 +158,13 @@ const PromptSelector = () => {
         title={`Select custom prompts (active: ${getButtonText()})`}
       >
         <Sparkles className="w-3 h-3" />
-        {/* Phones show the icon only; the prompt name stays in the title and
-            the accessible name. */}
-        <span className="sr-only sm:not-sr-only sm:underline sm:decoration-dotted">
+        {/* Phones and narrow composers (a canvas or split screen, #1268)
+            show the icon only; the prompt name stays in the title and the
+            accessible name. */}
+        <span className="composer-narrow-sr sr-only sm:not-sr-only sm:underline sm:decoration-dotted">
           {getButtonText()}
         </span>
-        <ChevronDown className={`w-3 h-3 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+        <ChevronDown aria-hidden="true" className={`composer-xnarrow-hide w-3 h-3 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
       {isOpen && (
