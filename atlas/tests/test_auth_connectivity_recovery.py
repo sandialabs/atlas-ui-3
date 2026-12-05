@@ -129,6 +129,13 @@ class TestSessionProbe:
         tagged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[AUTH]")]
         assert len(tagged) == 2
 
+    def test_redirect_log_omits_the_query_string(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="atlas.core.middleware"):
+            _app().get("/chat?token=s3cret&email=a@b.c", headers=NAVIGATION)
+        messages = [r.getMessage() for r in caplog.records if "redirecting to" in r.getMessage()]
+        assert messages
+        assert all("s3cret" not in m and "a@b.c" not in m for m in messages)
+
     def test_request_path_cannot_forge_log_lines(self, caplog):
         # A percent-encoded newline in the path must not start a new, forged
         # [AUTH]/[CONN] line in the operator's log.

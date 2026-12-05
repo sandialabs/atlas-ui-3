@@ -48,6 +48,15 @@ def is_document_navigation(request: Request) -> bool:
     return request.headers.get("sec-fetch-dest") in (None, "document")
 
 
+def _without_query(url: str) -> str:
+    """The URL for a log line, without its query string or fragment.
+
+    A redirect target carries the original page URL (``next=...``), whose
+    query may hold tokens or personal data that do not belong in a log.
+    """
+    return url.split("?", 1)[0].split("#", 1)[0]
+
+
 def unauthorized_json(detail: str) -> JSONResponse:
     """A 401 that no cache may keep: a stale one would outlive a fresh login."""
     return JSONResponse(
@@ -313,10 +322,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
             logger.warning(
                 "[AUTH] Missing %s, redirecting to %s",
                 sanitize_for_logging(self.auth_header_name),
-                sanitize_for_logging(redirect_target),
+                sanitize_for_logging(_without_query(redirect_target)),
             )
         else:
-            logger.warning("[AUTH] No OIDC login session, redirecting to %s", sanitize_for_logging(redirect_target))
+            logger.warning("[AUTH] No OIDC login session, redirecting to %s", sanitize_for_logging(_without_query(redirect_target)))
         return RedirectResponse(url=redirect_target, status_code=302)
 
     async def _finish(self, request: Request, call_next, user_email: str) -> Response:

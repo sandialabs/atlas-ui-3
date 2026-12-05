@@ -288,6 +288,20 @@ describe('createAuthRecovery', () => {
     expect(renewed).not.toHaveBeenCalled()
   })
 
+  it('takes the page\'s own user as the baseline, so a change before the first probe is noticed', async () => {
+    recovery.setBaselineUser('alice@example.com')
+    fetchImpl.mockResolvedValue(response(200, { user: 'bob@example.com' }))
+    await recovery.check('first probe after another tab switched accounts')
+    expect(navigate).toHaveBeenCalledTimes(1)
+
+    // A baseline never overrides a user a probe already confirmed.
+    const fresh = build()
+    fetchImpl.mockResolvedValue(response(200, { user: 'carol@example.com' }))
+    await fresh.check('first')
+    fresh.setBaselineUser('stale@example.com')
+    expect(fresh.getConfirmedUser()).toBe('carol@example.com')
+  })
+
   it('treats a 403 probe as a server problem and says why', async () => {
     fetchImpl.mockResolvedValue(response(403))
     const outcome = await recovery.check('proxy answering 403')

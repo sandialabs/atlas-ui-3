@@ -359,6 +359,12 @@ export function createAuthRecovery({
     markAuthenticated,
     hasPendingReauth,
     getConfirmedUser: () => confirmedUser,
+    // The user the page was loaded for (from its config). Sets the identity
+    // baseline when no probe has named one yet, so a different user signing
+    // in from another tab before the first probe is still noticed.
+    setBaselineUser(user) {
+      if (!confirmedUser && typeof user === 'string' && user) confirmedUser = user
+    },
     getState: () => state,
     // True once an auth failure is confirmed and until a probe succeeds.
     // Background pollers skip their requests meanwhile.

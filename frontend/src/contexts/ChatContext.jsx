@@ -1243,6 +1243,13 @@ export const ChatProvider = ({ children }) => {
 
 	const sendChatMessage = useCallback((content, extraFiles = {}, { rewindToUserIndex = null, selectedToolsOverride = null, captureCorrection = null } = {}) => {
 		if (!content.trim() || !currentModel) return false
+		// Every send path (composer, suggestion chips, retries) stops here while
+		// the login is known to have expired (issue #1266): the banner asks the
+		// user to sign in, and the turn would only be refused.
+		if (authRecovery.isAuthRequired?.()) {
+			toast.error('Your session expired. Sign in again to continue.')
+			return false
+		}
 		if (contextCompaction.isManualCompacting) {
 			toast.error('The conversation is being compacted. Send your message once it has finished.')
 			return false
@@ -2634,6 +2641,15 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	// only (see reauthConversationSnapshot.js).
 	const reauthUserRef = useRef(config.user)
 	reauthUserRef.current = config.user
+	// The user this page was loaded for is the identity baseline: a later
+	// probe naming someone else reloads the page (see authRecovery).
+	useEffect(() => {
+		// Only a server-reported user: 'Unknown' and 'Unauthenticated' are the
+		// hook's placeholders before (or instead of) a config response.
+		if (config.user && config.user !== 'Unknown' && config.user !== 'Unauthenticated') {
+			authRecovery.setBaselineUser?.(config.user)
+		}
+	}, [config.user])
 	const reauthSaveModeRef = useRef(saveMode)
 	reauthSaveModeRef.current = saveMode
 	useEffect(() => authRecovery.onBeforeReauth(() => {
@@ -2686,6 +2702,12 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 					const res = await fetch(`/api/conversations/${encodeURIComponent(snapshot.id)}${query}`, { signal: controller.signal })
 					if (res.ok) {
 						const fullConv = await res.json()
+						// Only a record that actually holds the conversation replaces
+						// the kept copy; an empty or blank one falls back to it.
+						const usable = Array.isArray(fullConv?.messages) && fullConv.messages.some(
+							(m) => typeof m?.content === 'string' ? m.content.trim() !== '' : m?.content != null
+						)
+						if (!usable) throw new Error('the saved record holds no messages')
 						// Awaited: the stored copy goes only once the reopen has
 						// actually succeeded. A reopen that fails falls back to it.
 						if (latestMessagesRef.current.length === 0) await loadSavedConversationRef.current(fullConv)

@@ -38,6 +38,8 @@ const h = vi.hoisted(() => ({
   isConnected: true,
   probe: vi.fn(),
   beforeReauth: [],
+  authRequired: false,
+  setBaselineUser: vi.fn(),
 }))
 
 vi.mock('../contexts/WSContext', () => ({
@@ -172,6 +174,8 @@ vi.mock('../utils/authRecovery', () => ({
   PROBE_OK: 'ok',
   authRecovery: {
     probe: (...args) => h.probe(...args),
+    isAuthRequired: () => h.authRequired,
+    setBaselineUser: (...args) => h.setBaselineUser(...args),
     onBeforeReauth: (fn) => {
       h.beforeReauth.push(fn)
       return () => { h.beforeReauth = h.beforeReauth.filter(f => f !== fn) }
@@ -213,6 +217,7 @@ beforeEach(() => {
   h.saveMode = 'none'
   h.isConnected = true
   h.beforeReauth = []
+  h.authRequired = false
   h.probe.mockResolvedValue({ result: 'ok', user: USER })
 })
 
@@ -332,6 +337,32 @@ describe('keeping the conversation across sign-in (issue #1266)', () => {
     } finally {
       process.off('unhandledRejection', unhandled)
     }
+  })
+
+  it('keeps the kept copy when the server record holds no messages', async () => {
+    h.saveMode = 'server'
+    saveReauthSnapshot({ id: 'conv-srv', messages: SNAPSHOT_MESSAGES, metadata: {}, serverStored: true }, USER)
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ id: 'conv-srv', metadata: {}, messages: [] }) })))
+    const { result } = renderChat()
+    await flush()
+    await flush()
+    expect(result.current.messages.map(m => m.content)).toContain('Here is a draft')
+    expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
+  })
+
+  it('refuses every send path while sign-in is required', async () => {
+    const { result } = renderChat()
+    h.authRequired = true
+    let sent
+    act(() => { sent = result.current.sendChatMessage('from a suggestion chip') })
+    expect(sent).toBe(false)
+    expect(h.sendMessage.mock.calls.some(([m]) => m.type === 'chat')).toBe(false)
+    expect(h.toastError).toHaveBeenCalledWith(expect.stringContaining('session expired'))
+  })
+
+  it('gives the page\'s own user to the controller as the identity baseline', () => {
+    renderChat()
+    expect(h.setBaselineUser).toHaveBeenCalledWith(USER)
   })
 
   it('keeps the stored copy until the conversation is back on screen', async () => {
