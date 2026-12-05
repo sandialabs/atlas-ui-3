@@ -20,7 +20,7 @@ import asyncio
 import contextvars
 import logging
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional
+from typing import Any, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set
 
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.user_identity import normalize_user_email
@@ -65,13 +65,79 @@ _ACTIVE_ELICITATION_ROUTING: contextvars.ContextVar[
 _URL_ELICITATION_SCHEMES = frozenset({"http", "https"})
 
 
-def _is_modern_session(context: Any) -> bool:
-    """True when the handler was invoked on a 2026-07-28 (back-channel-free) session."""
-    from mcp_types.version import MODERN_PROTOCOL_VERSIONS
+def _session_protocol_era(context: Any) -> str:
+    """Which routing rules apply to the session an elicitation arrived on.
+
+    Returns ``"modern"`` for a 2026-07-28 (back-channel-free) session,
+    ``"handshake"`` for a version the SDK lists as handshake-era, and
+    ``"unknown"`` for anything else. Both lists come from the installed SDK,
+    so a version it adds is classified as soon as it can be negotiated; a
+    version outside them (missing, renamed, or a test double) is refused
+    rather than given the weaker handshake-era selector.
+    """
+    from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 
     session = getattr(context, "session", None)
     version = getattr(session, "protocol_version", None)
-    return isinstance(version, str) and version in MODERN_PROTOCOL_VERSIONS
+    if not isinstance(version, str):
+        return "unknown"
+    if version in MODERN_PROTOCOL_VERSIONS:
+        return "modern"
+    if version in HANDSHAKE_PROTOCOL_VERSIONS:
+        return "handshake"
+    return "unknown"
+
+
+def _is_modern_session(context: Any) -> bool:
+    """True when the handler was invoked on a 2026-07-28 (back-channel-free) session."""
+    return _session_protocol_era(context) == "modern"
+
+
+def _owner_of(routing: Any) -> str:
+    return normalize_user_email(getattr(routing, "user_email", None) or "")
+
+
+class _RoutingSlot:
+    """Every live tool call registered under one (server_name, tool_call_id) key.
+
+    Tool call ids come from the model provider and are not unique across
+    users. A key two live calls share is poisoned until every holder has left:
+    a handshake-era request naming it cannot say which call it belongs to, and
+    one arriving late for a call that already ended must not reach the other.
+    ``poisoned_owners`` records the users that held it twice themselves, so a
+    connection bound to one user is only refused for its own collisions.
+    """
+
+    def __init__(self) -> None:
+        self.entries: List[_ElicitationRoutingContext] = []
+        self.poisoned = False
+        self.poisoned_owners: Set[str] = set()
+
+    def add(self, routing: _ElicitationRoutingContext) -> None:
+        owner = _owner_of(routing)
+        if self.entries:
+            self.poisoned = True
+            if any(_owner_of(existing) == owner for existing in self.entries):
+                self.poisoned_owners.add(owner)
+        self.entries.append(routing)
+
+    def remove(self, routing: _ElicitationRoutingContext) -> None:
+        self.entries = [entry for entry in self.entries if entry is not routing]
+
+    def published(self) -> Any:
+        """The value the flat routing table shows for this key."""
+        if self.poisoned or len(self.entries) != 1:
+            return AMBIGUOUS_ROUTING
+        return self.entries[0]
+
+    def for_owner(self, owner: str) -> Any:
+        """This key as seen from a connection bound to ``owner``."""
+        mine = [entry for entry in self.entries if _owner_of(entry) == owner]
+        if not mine:
+            return None
+        if owner in self.poisoned_owners or len(mine) != 1:
+            return AMBIGUOUS_ROUTING
+        return mine[0]
 
 
 def _safe_elicitation_url(url: Any) -> Optional[str]:
@@ -241,30 +307,32 @@ class RoutingMixin:
         """
         routing = _ElicitationRoutingContext(server_name, tool_call, update_cb, user_email)
         routing_key = (server_name, tool_call.id)
-        # Tool call ids come from the model provider and are not guaranteed
-        # unique across users. Two live calls sharing a key cannot be told
-        # apart, so the key is poisoned until every holder has left and
-        # neither call can be prompted through it.
-        holders = self.__dict__.setdefault("_elicitation_routing_holders", {})
-        holders[routing_key] = holders.get(routing_key, 0) + 1
-        if holders[routing_key] == 1:
-            self._elicitation_routing[routing_key] = routing
-        else:
+        slots = self._elicitation_routing_slots()
+        slot = slots.setdefault(routing_key, _RoutingSlot())
+        slot.add(routing)
+        if slot.poisoned and len(slot.entries) == 2:
             logger.warning(
-                "Two live tool calls share id '%s' on server '%s'; elicitation is disabled for both",
+                "Two live tool calls share id '%s' on server '%s'; a request naming it "
+                "is only delivered on a connection bound to one of their users",
                 sanitize_for_logging(tool_call.id),
                 sanitize_for_logging(server_name),
             )
-            self._elicitation_routing[routing_key] = AMBIGUOUS_ROUTING
+        self._elicitation_routing[routing_key] = slot.published()
         token = _ACTIVE_ELICITATION_ROUTING.set(routing)
         try:
             yield
         finally:
             _ACTIVE_ELICITATION_ROUTING.reset(token)
-            holders[routing_key] -= 1
-            if holders[routing_key] <= 0:
-                holders.pop(routing_key, None)
+            slot.remove(routing)
+            if not slot.entries:
+                slots.pop(routing_key, None)
                 self._elicitation_routing.pop(routing_key, None)
+            else:
+                self._elicitation_routing[routing_key] = slot.published()
+
+    def _elicitation_routing_slots(self) -> Dict[tuple, _RoutingSlot]:
+        """Live routing slots by (server_name, tool_call_id); see ``_RoutingSlot``."""
+        return self.__dict__.setdefault("_elicitation_routing_slot_map", {})
 
     def _client_input_kwargs(
         self, server_name: str, owner_email: Optional[str] = None,
@@ -299,7 +367,9 @@ class RoutingMixin:
             from fastmcp.client.elicitation import ElicitResult
             from mcp_types import ElicitRequestFormParams, ElicitRequestURLParams
 
-            routing = self._resolve_routing(self._elicitation_routing, server_name, _context)
+            routing = self._resolve_routing(
+                self._elicitation_routing, server_name, _context, owner_email=owner_email,
+            )
             if (
                 owner_email
                 and routing is not None
@@ -476,14 +546,20 @@ class RoutingMixin:
         routing_dict: Dict,
         server_name: str,
         context: Any,
+        owner_email: Optional[str] = None,
     ) -> Any:
         """Resolve the routing entry for an elicitation request.
 
+        ``owner_email`` is the user a per-user connection was opened for;
+        such a connection only ever sees that user's live calls, so another
+        user's call can neither receive its prompts nor make them ambiguous.
+
         On a 2026-07-28 session the handler runs inside the tool call that
         asked, so the entry is the one bound to the current task. It is used
-        only while it is still the registered entry for that call, and nothing
-        the server sent can redirect the prompt to another call; a request
-        that has no live entry is refused.
+        only while that call is still live, and nothing the server sent can
+        redirect the prompt to another call; a request that has no live entry
+        is refused. Another call sharing the provider's id does not matter
+        here: the task, not the id, identifies the caller.
 
         On a handshake-era session the request arrives over the back-channel,
         in the receive loop's task, where the contextvar says nothing about
@@ -494,22 +570,42 @@ class RoutingMixin:
         - exactly one call is live on this server: that call raised it;
         - several are live and the request meta names one of them by
           ``tool_call_id``: that one (the id is the one Atlas sent with the
-          call, echoed back by the server).
+          call, echoed back by the server). On a connection shared by all
+          users the id is honoured only while every live call on the server
+          belongs to the same user: the connection has no identity of its
+          own, and a server-supplied id must never carry one user's prompt
+          into another user's dialog.
 
         Everything else is refused: a meta id that matches no live call is
         never redirected to whichever call happens to be alone, several live
         calls with no usable id are ambiguous, and so is any key two live
-        calls share. Returns None or AMBIGUOUS_ROUTING when refused.
+        calls share. A session whose protocol version is not one the SDK
+        knows is refused outright. Returns None or AMBIGUOUS_ROUTING when
+        refused.
         """
-        if _is_modern_session(context):
-            active = _ACTIVE_ELICITATION_ROUTING.get()
-            if (
-                active is not None
-                and active.server_name == server_name
-                and routing_dict.get((server_name, active.tool_call.id)) is active
-            ):
-                return active
+        owner = normalize_user_email(owner_email) if owner_email else None
+        slots = self._elicitation_routing_slots()
+        era = _session_protocol_era(context)
+
+        if era == "unknown":
+            logger.warning(
+                "Elicitation for server '%s' refused: unrecognised protocol version",
+                sanitize_for_logging(server_name),
+            )
             return None
+
+        if era == "modern":
+            active = _ACTIVE_ELICITATION_ROUTING.get()
+            if active is None or active.server_name != server_name:
+                return None
+            key = (server_name, active.tool_call.id)
+            slot = slots.get(key)
+            live = (
+                any(entry is active for entry in slot.entries)
+                if slot is not None
+                else routing_dict.get(key) is active
+            )
+            return active if live else None
 
         tcid = None
         meta = getattr(context, "meta", None) if context else None
@@ -518,8 +614,22 @@ class RoutingMixin:
         elif meta is not None:
             tcid = (getattr(meta, "model_extra", None) or {}).get("tool_call_id")
 
-        matches = [v for (srv, _), v in routing_dict.items() if srv == server_name]
-        if any(v is AMBIGUOUS_ROUTING for v in matches):
+        # The live calls this connection may address, by tool call id.
+        visible: Dict[Any, Any] = {}
+        for (srv, call_id), value in routing_dict.items():
+            if srv != server_name:
+                continue
+            slot = slots.get((srv, call_id))
+            if owner is not None:
+                if slot is not None:
+                    value = slot.for_owner(owner)
+                elif value is not AMBIGUOUS_ROUTING and _owner_of(value) != owner:
+                    value = None
+                if value is None:
+                    continue
+            visible[call_id] = value
+
+        if any(v is AMBIGUOUS_ROUTING for v in visible.values()):
             logger.warning(
                 "Elicitation for server '%s' refused: live tool calls share an id",
                 sanitize_for_logging(server_name),
@@ -527,20 +637,28 @@ class RoutingMixin:
             return AMBIGUOUS_ROUTING
 
         if tcid is not None:
-            routing = routing_dict.get((server_name, tcid))
+            routing = visible.get(tcid)
             if routing is None:
                 logger.warning(
                     "Elicitation for server '%s' names a tool call that is not live; refused",
                     sanitize_for_logging(server_name),
                 )
+                return None
+            if owner is None and len({_owner_of(v) for v in visible.values()}) > 1:
+                logger.warning(
+                    "Elicitation for server '%s' refused: several users have live calls "
+                    "on a shared handshake-era connection",
+                    sanitize_for_logging(server_name),
+                )
+                return AMBIGUOUS_ROUTING
             return routing
 
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
+        if len(visible) == 1:
+            return next(iter(visible.values()))
+        if len(visible) > 1:
             logger.warning(
                 "Ambiguous routing for server '%s' with %d entries",
-                sanitize_for_logging(server_name), len(matches),
+                sanitize_for_logging(server_name), len(visible),
             )
             return AMBIGUOUS_ROUTING
         return None

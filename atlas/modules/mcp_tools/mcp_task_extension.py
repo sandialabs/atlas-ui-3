@@ -66,6 +66,24 @@ def track_task_call(tracker: TaskCallTracker) -> Iterator[TaskCallTracker]:
         _ACTIVE_TASK_TRACKER.reset(token)
 
 
+async def join_despite_cancellation(task: "asyncio.Future[Any]") -> bool:
+    """Wait until ``task`` has finished, even if the caller is cancelled meanwhile.
+
+    Used for short, bounded clean-up work that must not be abandoned halfway:
+    a cancellation of the caller that arrives during the wait is held back
+    until ``task`` is done. Returns True when such a cancellation arrived; the
+    caller re-raises it once its own clean-up is complete. Never raises the
+    task's own exception.
+    """
+    caller_cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            caller_cancelled = True
+    return caller_cancelled
+
+
 async def cancel_remote_task(session: Any, task_id: str) -> None:
     """Ask the server to cancel ``task_id``. Best effort: never raises."""
     try:
@@ -119,14 +137,17 @@ class AtlasTasksClientExtension(ClientExtension):
             try:
                 return await resolve(create_result, ctx)
             except (asyncio.CancelledError, TimeoutError):
-                # Shielded so the request still goes out while this task is
-                # being torn down; the original cancellation is re-raised.
-                try:
-                    await asyncio.shield(cancel_remote_task(ctx.session, task_id))
-                except asyncio.CancelledError:
-                    # A second cancellation while the cancel request is in
-                    # flight; the original exception is re-raised below.
-                    pass
+                # Sent from its own task so it still goes out while this one is
+                # being torn down, and joined before the original exception
+                # propagates: the session this call ran on is closed by the
+                # code that unwinds next, and a cancel request still in flight
+                # then would be lost, leaving the task running on the server.
+                # A further cancellation during the join is held back until
+                # the request is done; it is bounded by
+                # TASK_CANCEL_TIMEOUT_SECONDS.
+                cancel = asyncio.ensure_future(cancel_remote_task(ctx.session, task_id))
+                if await join_despite_cancellation(cancel):
+                    raise asyncio.CancelledError()
                 raise
 
         return resolve_tracked

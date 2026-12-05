@@ -54,7 +54,11 @@ from atlas.modules.mcp_tools.mcp_errors import (
     _is_session_terminated_error,
     _is_unauthorized_error,
 )
-from atlas.modules.mcp_tools.mcp_task_extension import TaskCallTracker, track_task_call
+from atlas.modules.mcp_tools.mcp_task_extension import (
+    TaskCallTracker,
+    join_despite_cancellation,
+    track_task_call,
+)
 from atlas.modules.mcp_tools.sleep_tool import (
     execute_sleep_tool,
     get_max_sleep_seconds,
@@ -309,13 +313,15 @@ class ExecutionMixin:
                     timeout=call_timeout,
                 )
         finally:
+            caller_cancelled = False
             if watcher is not None:
                 watcher.cancel()
                 # Wait for it to stop: a tool_task_started still being sent
                 # must not arrive after the tool_task_completed below, or the
-                # finished row stays marked as a running background task.
-                # asyncio.wait does not swallow a cancellation of this call.
-                await asyncio.wait({watcher})
+                # finished row stays marked as a running background task. A
+                # cancellation of this call during the wait is held back until
+                # the completion has been sent, then re-raised.
+                caller_cancelled = await join_despite_cancellation(watcher)
             if announced and update_cb:
                 try:
                     await update_cb({
@@ -324,6 +330,8 @@ class ExecutionMixin:
                     })
                 except Exception as e:
                     logger.debug("tool_task_completed update callback failed: %s", e)
+            if caller_cancelled:
+                raise asyncio.CancelledError()
 
     def _is_user_present(self, context: Optional[Dict[str, Any]]) -> Optional[str]:
         """Return the trusted user email from execution context, if any."""

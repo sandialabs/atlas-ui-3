@@ -215,6 +215,38 @@ class TestSlowTaskAnnouncement:
         assert types == ["tool_task_started", "tool_task_completed"]
 
 
+    @pytest.mark.asyncio
+    async def test_a_second_cancellation_still_closes_the_announcement_in_order(self, manager):
+        """Cancelled again while the watcher is stopping: completed still follows started."""
+        client = _client(tasked=True, duration=5)
+        _use(manager, client)
+        seen = []
+        started_sending = asyncio.Event()
+
+        async def update_cb(event):
+            if event["type"] == "tool_task_started":
+                started_sending.set()
+                try:
+                    await asyncio.sleep(5)
+                finally:
+                    # Simulates a send that needs a moment to unwind.
+                    await asyncio.shield(asyncio.sleep(0.1))
+                    seen.append(event["type"])
+            else:
+                seen.append(event["type"])
+
+        call = asyncio.create_task(
+            manager.call_tool("srv", "tool", {}, conversation_id="conv-1", update_cb=update_cb)
+        )
+        await asyncio.wait_for(started_sending.wait(), 5)
+        call.cancel()
+        await asyncio.sleep(0.02)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+        assert seen == ["tool_task_started", "tool_task_completed"]
+
 class TestTasksExtension:
     """AtlasTasksClientExtension wraps FastMCP's resolver; it never replaces it."""
 
@@ -300,3 +332,76 @@ class TestTasksExtension:
 
         with pytest.raises(asyncio.CancelledError):
             await self._resolver(inner)(SimpleNamespace(task_id="t-9"), ctx)
+
+    @pytest.mark.asyncio
+    async def test_second_cancellation_waits_for_the_cancel_request(self):
+        """The tasks/cancel request is not abandoned when the caller is cancelled again."""
+        inner_started = asyncio.Event()
+        cancel_sent = asyncio.Event()
+        session_closed_while_cancelling = []
+
+        async def inner(create_result, ctx):
+            inner_started.set()
+            await asyncio.sleep(60)
+
+        async def send_request(request, result_type):
+            await asyncio.sleep(0.2)
+            cancel_sent.set()
+
+        ctx = SimpleNamespace(session=SimpleNamespace(send_request=send_request))
+
+        async def call_then_close_session():
+            try:
+                await self._resolver(inner)(SimpleNamespace(task_id="t-7"), ctx)
+            finally:
+                # What the owning session's teardown sees when it runs.
+                session_closed_while_cancelling.append(not cancel_sent.is_set())
+
+        call = asyncio.create_task(call_then_close_session())
+        await inner_started.wait()
+        call.cancel()
+        await asyncio.sleep(0.05)  # the cancel request is now in flight
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+        assert cancel_sent.is_set()
+        assert session_closed_while_cancelling == [False]
+
+
+class TestJoinDespiteCancellation:
+    @pytest.mark.asyncio
+    async def test_returns_false_when_the_caller_was_not_cancelled(self):
+        from atlas.modules.mcp_tools.mcp_task_extension import join_despite_cancellation
+
+        task = asyncio.create_task(asyncio.sleep(0.01))
+        assert await join_despite_cancellation(task) is False
+        assert task.done()
+
+    @pytest.mark.asyncio
+    async def test_never_raises_the_tasks_own_error(self):
+        from atlas.modules.mcp_tools.mcp_task_extension import join_despite_cancellation
+
+        async def boom():
+            raise RuntimeError("x")
+
+        task = asyncio.create_task(boom())
+        assert await join_despite_cancellation(task) is False
+        assert isinstance(task.exception(), RuntimeError)
+
+    @pytest.mark.asyncio
+    async def test_holds_back_a_cancellation_until_the_task_is_done(self):
+        from atlas.modules.mcp_tools.mcp_task_extension import join_despite_cancellation
+
+        work = asyncio.create_task(asyncio.sleep(0.2))
+        joined = []
+
+        async def joiner():
+            joined.append(await join_despite_cancellation(work))
+
+        outer = asyncio.create_task(joiner())
+        await asyncio.sleep(0.02)
+        outer.cancel()
+        await outer
+        assert work.done() and not work.cancelled()
+        assert joined == [True]

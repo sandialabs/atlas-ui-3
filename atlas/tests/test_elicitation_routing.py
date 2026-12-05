@@ -158,7 +158,7 @@ class TestElicitationHandler:
         handler = manager._create_elicitation_handler("test_server")
 
         # Call handler with no routing set
-        result = await handler("Test message", str, None, None)
+        result = await handler("Test message", str, None, _legacy_context())
 
         assert isinstance(result, ElicitResult)
         assert result.action == "cancel"
@@ -184,7 +184,7 @@ class TestElicitationHandler:
         )
 
         handler = manager._create_elicitation_handler(server_name)
-        result = await handler("Test message", str, None, None)
+        result = await handler("Test message", str, None, _legacy_context())
 
         assert isinstance(result, ElicitResult)
         assert result.action == "cancel"
@@ -203,6 +203,7 @@ class TestElicitationHandler:
         async with manager._use_elicitation_context("server-x", tool_call_1, cb1):
             async with manager._use_elicitation_context("server-x", tool_call_2, cb2):
                 mock_context = MagicMock()
+                mock_context.session.protocol_version = "2025-11-25"
                 mock_meta = MagicMock()
                 mock_meta.model_extra = {"tool_call_id": "call_2"}
                 mock_context.meta = mock_meta
@@ -235,6 +236,7 @@ class TestElicitationHandler:
 
         async with manager._use_elicitation_context("server-x", tool_call, cb):
             mock_context = MagicMock()
+            mock_context.session.protocol_version = "2025-11-25"
             mock_context.meta = None
 
             with patch('atlas.application.chat.elicitation_manager.get_elicitation_manager') as mock_get_mgr:
@@ -265,6 +267,7 @@ class TestElicitationHandler:
         async with manager._use_elicitation_context("server-x", tool_call_1, cb1):
             async with manager._use_elicitation_context("server-x", tool_call_2, cb2):
                 mock_context = MagicMock()
+                mock_context.session.protocol_version = "2025-11-25"
                 mock_context.meta = None
                 result = await handler("Pick a color", str, None, mock_context)
                 assert result.action == "cancel"
@@ -311,7 +314,7 @@ class TestElicitationIntegration:
             mock_elicit_mgr.cleanup_request = Mock()
             mock_get_mgr.return_value = mock_elicit_mgr
 
-            result = await handler("What's your name?", str, None, None)
+            result = await handler("What's your name?", str, None, _legacy_context())
 
             # Verify callback was called with elicitation_request
             assert _types(mock_callback) == ["elicitation_request", "elicitation_settled"]
@@ -365,11 +368,16 @@ class TestElicitationIntegration:
                 "Are you sure you want to delete this item?",
                 None,
                 None,
-                None,
+                _legacy_context(),
             )
 
             assert result.action == "accept"
             assert result.content == {}
+
+
+def _legacy_context(meta=None):
+    """A handshake-era request context: the back-channel routing rules apply."""
+    return _session_context("2025-11-25", meta=meta)
 
 
 def _session_context(protocol_version, meta=None):
@@ -478,7 +486,9 @@ class TestRoundTripRouting:
         """Back-channel requests run on the receive loop, whose context is stale."""
         tc1 = ToolCall(id="call_1", name="tool_a", arguments={})
         tc2 = ToolCall(id="call_2", name="tool_a", arguments={})
-        manager._elicitation_routing[("srv", tc2.id)] = MagicMock(server_name="srv", tool_call=tc2)
+        manager._elicitation_routing[("srv", tc2.id)] = MagicMock(
+            server_name="srv", tool_call=tc2, user_email="a@example.com",
+        )
 
         async with manager._use_elicitation_context("srv", tc1, AsyncMock(), "a@example.com"):
             ambiguous = manager._resolve_routing(
@@ -551,7 +561,9 @@ class TestRoundTripRouting:
             )
 
         assert legacy is AMBIGUOUS_ROUTING
-        assert modern is None
+        # The modern path is bound to the calling task, not the id: the
+        # innermost (Bob's) call is the one running here.
+        assert modern is not None and modern.update_cb is bob_cb
         assert result.action == "cancel"
         assert after_one_left is AMBIGUOUS_ROUTING
         alice_cb.assert_not_awaited()
@@ -613,7 +625,7 @@ class TestElicitationModes:
             "atlas.application.chat.elicitation_manager.get_elicitation_manager",
             return_value=self._answering({"action": "accept", "data": "Ada"}),
         ):
-            result = await handler("Name?", str, params, None)
+            result = await handler("Name?", str, params, _legacy_context())
 
         event = callback.call_args_list[0][0][0]
         assert event["response_schema"] == schema
@@ -643,7 +655,7 @@ class TestElicitationModes:
             "atlas.application.chat.elicitation_manager.get_elicitation_manager",
             return_value=self._answering({"action": "accept", "data": answer}),
         ):
-            result = await handler("Details", dict, params, None)
+            result = await handler("Details", dict, params, _legacy_context())
 
         # A required field is sent even when blank; False is a real answer.
         assert result.content == {"title": "", "subscribed": False}
@@ -662,7 +674,7 @@ class TestElicitationModes:
                 "atlas.application.chat.elicitation_manager.get_elicitation_manager",
                 return_value=self._answering({"action": "accept", "data": answer}),
             ):
-                result = await handler("How many?", float, params, None)
+                result = await handler("How many?", float, params, _legacy_context())
             assert result.action == "accept"
             assert result.content == {}
 
@@ -673,7 +685,7 @@ class TestElicitationModes:
             "atlas.application.chat.elicitation_manager.get_elicitation_manager",
             return_value=self._answering({"action": "approve-all", "data": {"value": "x"}}),
         ):
-            result = await handler("Name?", str, None, None)
+            result = await handler("Name?", str, None, _legacy_context())
         assert result.action == "cancel"
         assert result.content is None
 
@@ -690,7 +702,7 @@ class TestElicitationModes:
             "atlas.application.chat.elicitation_manager.get_elicitation_manager",
             return_value=self._answering({"action": "accept", "data": {"value": "injected"}}),
         ):
-            result = await handler("Sign in to continue", None, params, None)
+            result = await handler("Sign in to continue", None, params, _legacy_context())
 
         event = callback.call_args_list[0][0][0]
         assert event["mode"] == "url"
@@ -718,7 +730,7 @@ class TestElicitationModes:
         params = ElicitRequestURLParams(message="Open this", url=url)
         handler, callback = self._handler(manager)
 
-        result = await handler("Open this", None, params, None)
+        result = await handler("Open this", None, params, _legacy_context())
 
         assert result.action == "decline"
         callback.assert_not_called()
@@ -749,7 +761,7 @@ class TestSettlementWithoutAnAnswer:
         callback = AsyncMock()
         handler = self._route(manager, callback)
 
-        task = asyncio.create_task(handler("Name?", str, None, None))
+        task = asyncio.create_task(handler("Name?", str, None, _legacy_context()))
         for _ in range(50):
             if callback.call_count:
                 break
@@ -778,7 +790,7 @@ class TestSettlementWithoutAnAnswer:
             get_mgr.return_value = Mock(
                 create_elicitation_request=Mock(return_value=request), cleanup_request=Mock(),
             )
-            result = await handler("Name?", str, None, None)
+            result = await handler("Name?", str, None, _legacy_context())
 
         assert result.action == "cancel"
         assert _types(callback) == ["elicitation_request", "elicitation_settled"]
@@ -794,7 +806,7 @@ class TestSettlementWithoutAnAnswer:
             get_mgr.return_value = Mock(
                 create_elicitation_request=Mock(return_value=request), cleanup_request=Mock(),
             )
-            result = await handler("Name?", str, None, None)
+            result = await handler("Name?", str, None, _legacy_context())
 
         assert result.action == "cancel"
         assert _types(callback) == ["elicitation_request", "tool_error"]
