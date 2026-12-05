@@ -481,8 +481,13 @@ const ChatArea = () => {
   // The one send path for the composer: typed (Enter / Send) and dictated
   // drafts both go through it, with the same guards. Resolves to true only
   // when the message was handed to the connection; on any refusal the draft
-  // is left in the box.
-  const submitDraft = async (draft) => {
+  // is left in the box. It never rejects: callers do not await it.
+  const submitDraft = (draft) => trySubmitDraft(draft).catch((error) => {
+    console.error('Error in handleSubmit:', error)
+    return false
+  })
+
+  const trySubmitDraft = async (draft) => {
     const message = draft.trim()
     // A confirmed expired login blocks sending too (issue #1266): the banner
     // asks the user to sign in, and a send now would only be refused.

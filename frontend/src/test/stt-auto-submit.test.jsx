@@ -276,6 +276,23 @@ describe('dictation with automatic submission on', () => {
     consoleError.mockRestore()
   })
 
+  it('never leaves a rejected promise when something after the send throws', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    const textarea = renderChat({
+      contextCompaction: { enabled: true, isCompacting: false, compactNow: () => { throw new Error('compaction broke') } },
+    })
+    fireEvent.change(textarea, { target: { value: '/compact' } })
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    await waitFor(() => expect(consoleError).toHaveBeenCalledWith('Error in handleSubmit:', expect.any(Error)))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    process.off('unhandledRejection', unhandled)
+    expect(unhandled).not.toHaveBeenCalled()
+    expect(textarea.value).toBe('/compact')
+    consoleError.mockRestore()
+  })
+
   it('does not send while signed out', async () => {
     useWS.mockReturnValue({ isConnected: true, connectionStatus: 'Connected', sendMessage: vi.fn(), authRequired: true })
     stubFetch(transcript('needs a login'))
