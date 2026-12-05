@@ -42,28 +42,43 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 
 
 class Recorder:
-    def __init__(self) -> None:
+    def __init__(self, user: str = USER, intruder: str = "") -> None:
         self.events: List[Dict[str, Any]] = []
+        self.user = user
+        # When set, this other user tries to answer first.
+        self.intruder = intruder
+        self.intruder_accepted: List[bool] = []
 
     async def __call__(self, event: Dict[str, Any]) -> None:
         self.events.append(event)
         if event.get("type") == "elicitation_request":
-            get_elicitation_manager().handle_elicitation_response(
+            manager = get_elicitation_manager()
+            if self.intruder:
+                self.intruder_accepted.append(manager.handle_elicitation_response(
+                    elicitation_id=event["elicitation_id"],
+                    action="accept",
+                    data="Mallory",
+                    user_email=self.intruder,
+                ))
+            manager.handle_elicitation_response(
                 elicitation_id=event["elicitation_id"],
                 action="accept",
                 data=ANSWERS[event["message"]],
-                user_email=USER,
+                user_email=self.user,
             )
 
     def of(self, kind: str) -> List[Dict[str, Any]]:
         return [e for e in self.events if e.get("type") == kind]
 
 
-async def run_tool(manager: MCPToolManager, name: str, arguments: Dict[str, Any], call_id: str):
-    recorder = Recorder()
+async def run_tool(
+    manager: MCPToolManager, name: str, arguments: Dict[str, Any], call_id: str,
+    user: str = USER, intruder: str = "",
+):
+    recorder = Recorder(user, intruder)
     result = await manager.execute_tool(
         ToolCall(id=call_id, name=name, arguments=arguments),
-        context={"update_callback": recorder, "user_email": USER, "conversation_id": "conv-e2e"},
+        context={"update_callback": recorder, "user_email": user, "conversation_id": f"conv-e2e-{user}"},
     )
     return result, recorder
 
@@ -115,6 +130,30 @@ async def main(config_path: str) -> int:
         routed = sorted(e["tool_call_id"] for _, rec in results for e in rec.of("elicitation_request"))
         own = all([e["tool_call_id"] for e in rec.of("elicitation_request")] == [cid] for (_, rec), cid in zip(results, ("p1", "p2")))
         check("parallel calls each get their own prompt", routed == ["p1", "p2"] and own, str(routed))
+
+        # Provider tool call ids are not unique across users. On a 2026-07-28
+        # connection the prompt is bound to the calling task, so two users
+        # whose calls share an id still each get their own prompt.
+        results = await asyncio.gather(
+            run_tool(manager, "elicitation_demo_get_user_name", {}, "dup", user="alice@example.com"),
+            run_tool(manager, "elicitation_demo_get_user_name", {}, "dup", user="bob@example.com"),
+        )
+        check(
+            "two users sharing a tool call id each get their own prompt",
+            all(r.success and "Hello, Ada!" in r.content and len(rec.of("elicitation_request")) == 1
+                for r, rec in results),
+            str([(r.success, r.content[:60]) for r, _ in results]),
+        )
+
+        result, rec = await run_tool(
+            manager, "elicitation_demo_get_user_name", {}, "x1",
+            user="alice@example.com", intruder="bob@example.com",
+        )
+        check(
+            "another user's answer is rejected",
+            result.success and "Hello, Ada!" in result.content and rec.intruder_accepted == [False],
+            f"{rec.intruder_accepted} {result.content[:80]}",
+        )
 
         result, rec = await run_tool(manager, "task_demo_data_pipeline", {"records": 50, "batch_size": 25}, "c7")
         check("background task result", result.success and "50" in result.content, result.content[:200])
