@@ -189,3 +189,70 @@ class TestProtocolEraProbe:
         call = ToolCall(id="call_1", name="tool", arguments={})
         async with manager._use_elicitation_context("srv", call, AsyncMock(), "alice@example.com"):
             assert _resolve(manager, None) is None
+
+
+class TestOpenQuestionLimits:
+    """A server cannot queue an unbounded number of questions for one user."""
+
+    @pytest.mark.asyncio
+    async def test_questions_past_the_per_call_limit_are_cancelled_and_reported(
+        self, manager, monkeypatch,
+    ):
+        import asyncio
+
+        from atlas.application.chat.elicitation_manager import get_elicitation_manager
+        from atlas.modules.mcp_tools import mcp_routing
+
+        monkeypatch.setattr(mcp_routing, "MAX_OPEN_ELICITATIONS_PER_CALL", 2)
+        frames = []
+
+        async def update_cb(event):
+            frames.append(event)
+
+        call = ToolCall(id="call_1", name="tool", arguments={})
+        handler = manager._create_elicitation_handler("srv")
+        async with manager._use_elicitation_context("srv", call, update_cb, "alice@example.com"):
+            waiting = [
+                asyncio.create_task(handler("Q?", str, None, _context(LEGACY))) for _ in range(2)
+            ]
+            while sum(f["type"] == "elicitation_request" for f in frames) < 2:
+                await asyncio.sleep(0.01)
+            refused = await handler("One too many?", str, None, _context(LEGACY))
+            for frame in [f for f in frames if f["type"] == "elicitation_request"]:
+                get_elicitation_manager().handle_elicitation_response(
+                    frame["elicitation_id"], "decline", None, user_email="alice@example.com",
+                )
+            answered = await asyncio.gather(*waiting)
+            # Settled questions free their places again.
+            assert call.id and manager._elicitation_routing[("srv", call.id)].open_questions == 0
+
+        assert refused.action == "cancel"
+        assert [r.action for r in answered] == ["decline", "decline"]
+        assert sum(f["type"] == "elicitation_request" for f in frames) == 2
+        logs = [f["data"] for f in frames if f.get("update_type") == "tool_log"]
+        assert len(logs) == 1 and logs[0]["level"] == "warning"
+        assert logs[0]["tool_call_id"] == "call_1"
+
+    @pytest.mark.asyncio
+    async def test_questions_past_the_per_user_limit_are_cancelled(self, manager, monkeypatch):
+        from atlas.application.chat.elicitation_manager import get_elicitation_manager
+        from atlas.modules.mcp_tools import mcp_routing
+
+        monkeypatch.setattr(mcp_routing, "MAX_OPEN_ELICITATIONS_PER_USER", 1)
+        elicitation_manager = get_elicitation_manager()
+        elicitation_manager.create_elicitation_request(
+            elicitation_id="other-call-question", tool_call_id="call_0", tool_name="tool",
+            message="Earlier?", response_schema={}, user_email="Alice@example.com",
+        )
+        callback = AsyncMock()
+        call = ToolCall(id="call_1", name="tool", arguments={})
+        handler = manager._create_elicitation_handler("srv")
+        try:
+            async with manager._use_elicitation_context("srv", call, callback, "alice@example.com"):
+                result = await handler("Q?", str, None, _context(LEGACY))
+        finally:
+            elicitation_manager.cleanup_request("other-call-question")
+
+        assert result.action == "cancel"
+        types = [c.args[0].get("type") for c in callback.await_args_list]
+        assert "elicitation_request" not in types

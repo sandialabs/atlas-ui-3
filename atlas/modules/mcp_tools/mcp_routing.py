@@ -45,6 +45,8 @@ class _ElicitationRoutingContext:
         # Carried so the elicitation request can be bound to its owner, which
         # is what lets the response handler reject another user's answer.
         self.user_email = user_email
+        # Questions of this call shown to the user and not yet settled.
+        self.open_questions = 0
 
 # Context-local override used to route MCP logs to the *current* request/session.
 # This prevents cross-user log leakage when MCPToolManager is shared across connections.
@@ -63,6 +65,12 @@ _ACTIVE_ELICITATION_ROUTING: contextvars.ContextVar[
 # ever shown; anything else (javascript:, data:, file:, custom schemes) is
 # declined before it reaches the browser.
 _URL_ELICITATION_SCHEMES = frozenset({"http", "https"})
+
+# The server decides how many questions one round trip carries, and the
+# client asks them all at once. Past these limits a question is cancelled
+# instead of queued, so a misbehaving server cannot bury the user's dialog.
+MAX_OPEN_ELICITATIONS_PER_CALL = 10
+MAX_OPEN_ELICITATIONS_PER_USER = 25
 
 
 def _session_protocol_era(context: Any) -> str:
@@ -414,10 +422,14 @@ class RoutingMixin:
             elif isinstance(params, ElicitRequestFormParams):
                 response_schema = params.requested_schema or {}
 
+            if await self._elicitation_limit_reached(server_name, routing):
+                return ElicitResult(action="cancel", content=None)
+
             elicitation_id = None
             elicitation_manager = None
             # True while the client holds a question nothing has settled yet.
             announced = False
+            routing.open_questions += 1
 
             async def _publish_settled() -> None:
                 try:
@@ -527,6 +539,7 @@ class RoutingMixin:
                 logger.error(f"Error handling elicitation for server '{server_name}': {e}", exc_info=True)
                 return ElicitResult(action="cancel", content=None)
             finally:
+                routing.open_questions -= 1
                 # Whatever happened (including a failed send of the request
                 # itself), the manager must not keep the request.
                 if elicitation_manager is not None and elicitation_id is not None:
@@ -540,6 +553,54 @@ class RoutingMixin:
                     await _publish_settled()
 
         return handler
+
+    async def _elicitation_limit_reached(self, server_name: str, routing: Any) -> bool:
+        """True when one more question would exceed the open-question limits.
+
+        The refused question is reported on the tool's log, so the user sees
+        why the tool did not get an answer.
+        """
+        from atlas.application.chat.elicitation_manager import get_elicitation_manager
+
+        owner = _owner_of(routing)
+        pending = get_elicitation_manager().get_all_pending_requests()
+        open_for_user = sum(
+            1
+            for request in (pending.values() if isinstance(pending, dict) else ())
+            if normalize_user_email(getattr(request, "user_email", "") or "") == owner
+        )
+        open_for_call = getattr(routing, "open_questions", 0)
+        if not isinstance(open_for_call, int):
+            open_for_call = 0
+        if (
+            open_for_call < MAX_OPEN_ELICITATIONS_PER_CALL
+            and open_for_user < MAX_OPEN_ELICITATIONS_PER_USER
+        ):
+            return False
+
+        logger.warning(
+            "Elicitation from server '%s' cancelled: too many open questions "
+            "(%d for the tool call, %d for the user)",
+            sanitize_for_logging(server_name), open_for_call, open_for_user,
+        )
+        try:
+            from atlas.application.chat.utilities.event_notifier import notify_tool_log
+
+            await notify_tool_log(
+                server_name=server_name,
+                tool_name=routing.tool_call.name,
+                tool_call_id=routing.tool_call.id,
+                level="warning",
+                message=(
+                    "The server asked more questions than can be shown at once; "
+                    "the extra questions were cancelled."
+                ),
+                extra={},
+                update_callback=routing.update_cb,
+            )
+        except Exception:
+            logger.debug("Could not report the elicitation limit", exc_info=True)
+        return True
 
     def _resolve_routing(
         self,
