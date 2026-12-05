@@ -315,6 +315,25 @@ describe('keeping the conversation across sign-in (issue #1266)', () => {
     expect(restoreFrames().some(f => f.conversation_id === 'conv-srv')).toBe(false)
   })
 
+  it('falls back to the kept copy when reopening the server copy fails', async () => {
+    h.saveMode = 'server'
+    saveReauthSnapshot({ id: 'conv-srv', messages: SNAPSHOT_MESSAGES, metadata: {}, serverStored: true }, USER)
+    // A record the reopen cannot load (it rejects after the fetch settled).
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ id: 'conv-srv', metadata: {}, messages: 42 }) })))
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      const { result } = renderChat()
+      await flush()
+      await flush()
+      expect(result.current.messages.map(m => m.content)).toContain('Here is a draft')
+      expect(window.sessionStorage.getItem(REAUTH_SNAPSHOT_KEY)).toBeNull()
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
   it('keeps the stored copy until the conversation is back on screen', async () => {
     h.saveMode = 'server'
     saveReauthSnapshot({ id: 'conv-srv', messages: SNAPSHOT_MESSAGES, metadata: {}, serverStored: true }, USER)

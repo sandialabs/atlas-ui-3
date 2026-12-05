@@ -5,6 +5,7 @@
  * forever or looping through the identity provider.
  */
 
+import React from 'react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, act } from '@testing-library/react'
 import { WSProvider, useWS, DORMANT_THRESHOLD_MS, PONG_TIMEOUT_MS } from '../contexts/WSContext'
@@ -261,26 +262,46 @@ describe('WebSocket auth and connectivity recovery (issue #1266)', () => {
       expect(socket.readyState).toBe(FakeWebSocket.CLOSED)
     })
 
-    it('replaces an open socket when the server names a different user', async () => {
+    it('reloads the page when the server names a different user', async () => {
       mount()
       await openStable()
-      const socket = latest()
       await act(async () => {
         await recovery.check('first look')
       })
       expect(sockets().length).toBe(1)
 
-      // Someone else signed in from another tab: HTTP now acts as bob, the
-      // socket would still act as alice.
+      // Someone else signed in from another tab: the socket, config and
+      // transcript on this page all belong to alice.
       fetchImpl.mockImplementation(async () => ({
         status: 200, ok: true, type: 'basic', json: async () => ({ user: 'bob@example.com' }),
       }))
       await act(async () => {
         await recovery.check('API request /api/config')
       })
-      expect(socket.readyState).toBe(FakeWebSocket.CLOSED)
-      expect(sockets().length).toBe(2)
-      expect(navigate).not.toHaveBeenCalled()
+      expect(navigate).toHaveBeenCalledTimes(1)
+      expect(navigate).toHaveBeenCalledWith('http://localhost/chat')
+    })
+
+    it('shows the banner for a failure confirmed before the provider subscribed', async () => {
+      storage.setItem(REAUTH_ATTEMPT_KEY, JSON.stringify({ at: Date.now() }))
+      // A child's effect runs before the provider's own effect subscribes:
+      // the failure lands after the provider read the initial state and
+      // before it listens for changes.
+      const Early = () => {
+        React.useEffect(() => {
+          recovery.handleAuthFailure('early')
+        }, [])
+        return null
+      }
+      render(
+        <WSProvider recovery={recovery}>
+          <Early />
+          <Probe />
+        </WSProvider>
+      )
+      await advance(0)
+      expect(recovery.getState()).toBe(AUTH_STATE_REQUIRED)
+      expect(ws.authRequired).toBe(true)
     })
 
     it('the sign-in button is always honoured', async () => {
@@ -341,6 +362,25 @@ describe('WebSocket auth and connectivity recovery (issue #1266)', () => {
       expect(sockets().length).toBe(2)
       expect(new URL(latest().url).searchParams.get('resume_session')).toBe('sess-9')
       expect(navigate).not.toHaveBeenCalled()
+    })
+
+    it('a socket that closes with a ping outstanding is not reconnected twice', async () => {
+      mount()
+      await openStable()
+      const stale = latest()
+      await goDormant()
+      await act(async () => {
+        setVisibility('visible')
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(stale.sent).toContainEqual({ type: 'connection_ping' })
+
+      // The socket closes before any pong, and the backend is down: only the
+      // close path's backoff may reconnect, never the ping's timeout.
+      fetchImpl.mockImplementation(down)
+      act(() => stale.drop(1006))
+      await advance(PONG_TIMEOUT_MS + 100)
+      expect(sockets().length).toBe(1)
     })
 
     it('keeps a socket that answers, and does not pass the pong to handlers', async () => {

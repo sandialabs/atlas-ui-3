@@ -2686,12 +2686,15 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 					const res = await fetch(`/api/conversations/${encodeURIComponent(snapshot.id)}${query}`, { signal: controller.signal })
 					if (res.ok) {
 						const fullConv = await res.json()
-						if (latestMessagesRef.current.length === 0) loadSavedConversationRef.current(fullConv)
+						// Awaited: the stored copy goes only once the reopen has
+						// actually succeeded. A reopen that fails falls back to it.
+						if (latestMessagesRef.current.length === 0) await loadSavedConversationRef.current(fullConv)
 						discardReauthSnapshot()
 						return
 					}
-				} catch {
+				} catch (error) {
 					// Fall back to the copy kept in the tab.
+					console.warn('[auth] Could not reopen the saved conversation after sign-in; showing the copy kept in the tab:', error)
 				} finally {
 					clearTimeout(timer)
 				}

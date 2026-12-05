@@ -170,10 +170,11 @@ export function createAuthRecovery({
     })
   }
 
-  // A successful probe. When it ends an authentication failure, or names a
-  // different user than the last one, the login behind anything opened
-  // earlier (the WebSocket in particular, authenticated once at its upgrade)
-  // is no longer the tab's login: listeners re-establish it.
+  // A successful probe. When it ends an authentication failure, the login
+  // behind anything opened earlier (the WebSocket in particular,
+  // authenticated once at its upgrade) is no longer the tab's login:
+  // listeners re-establish it. When it names a different user than the last
+  // one, the whole page is reloaded instead.
   const markAuthenticated = (user) => {
     const previousState = state
     const previousUser = confirmedUser
@@ -182,10 +183,18 @@ export function createAuthRecovery({
     setState(AUTH_STATE_OK)
     const userChanged = !!previousUser && !!confirmedUser && previousUser !== confirmedUser
     if (userChanged) {
-      logger.warn('[auth] The signed-in user changed; re-establishing connections under the new login.')
+      // Someone else signed in (another tab). Everything on this page -- the
+      // socket, the config, the conversation on screen -- belongs to the
+      // previous user, so reconnecting the socket alone is not enough: load
+      // the page again as the new user. Nothing is kept for the previous
+      // user (a stored conversation is only ever handed to its own user).
+      logger.warn('[auth] The signed-in user changed; reloading the page for the new user.')
+      setState(AUTH_STATE_REDIRECTING)
+      navigate(currentUrl())
+      return
     }
-    if (previousState !== AUTH_STATE_OK || userChanged) {
-      notifyRenewed({ userChanged, previousState })
+    if (previousState !== AUTH_STATE_OK) {
+      notifyRenewed({ userChanged: false, previousState })
     }
   }
 
@@ -253,6 +262,7 @@ export function createAuthRecovery({
     inFlight = (async () => {
       let result
       let user
+      let status
       try {
         const init = {
           method: 'GET',
@@ -282,6 +292,7 @@ export function createAuthRecovery({
           await Promise.race([
             (async () => {
               const response = await fetchImpl(SESSION_PROBE_PATH, init)
+              status = response?.status
               result = classifyProbeResponse(response)
               if (result === PROBE_OK) {
                 try {
@@ -302,6 +313,13 @@ export function createAuthRecovery({
         user = undefined
       }
       lastProbeAt = now()
+      if (result === PROBE_UNAVAILABLE && status === 403) {
+        // Not treated as an expired login: Atlas answers an unauthenticated
+        // probe with 401, and a 403 means signed in but refused, which
+        // signing in again would not fix. A proxy that answers unauthenticated
+        // requests with 403 is unsupported; say so plainly in the console.
+        logger.warn('[auth] The session probe was refused with 403. Atlas expects 401 for an expired login; a proxy that answers 403 instead is not supported, so this is handled as a server problem.')
+      }
       return { result, user }
     })().finally(() => {
       inFlight = null
@@ -353,8 +371,8 @@ export function createAuthRecovery({
       beforeReauth.add(prepare)
       return () => beforeReauth.delete(prepare)
     },
-    // Called after a successful probe that ends an authentication failure or
-    // reports a different user: { userChanged, previousState }.
+    // Called after a successful probe that ends an authentication failure:
+    // { userChanged: false, previousState }.
     onSessionRenewed(listener) {
       renewalListeners.add(listener)
       return () => renewalListeners.delete(listener)
@@ -402,8 +420,11 @@ export function installAuthFailureInterceptor(recovery, target = typeof window !
     try {
       response = await original.call(this, input, init)
     } catch (error) {
-      // An abort is the caller's own doing, not a failure of the server.
-      if (error?.name !== 'AbortError' && watched(input)) recovery.reportApiFailure(pathOf(input))
+      // An abort -- the caller's own, or its AbortSignal.timeout() firing
+      // (TimeoutError) -- is the caller's doing, not a failure of the server.
+      const aborted = error?.name === 'AbortError' || error?.name === 'TimeoutError' ||
+        !!init?.signal?.aborted || !!(input && typeof input === 'object' && input.signal?.aborted)
+      if (!aborted && watched(input)) recovery.reportApiFailure(pathOf(input))
       throw error
     }
     const suspicious = response.status === 401 || response.type === 'opaqueredirect' ||

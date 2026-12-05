@@ -129,6 +129,19 @@ class TestSessionProbe:
         tagged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[AUTH]")]
         assert len(tagged) == 2
 
+    def test_request_path_cannot_forge_log_lines(self, caplog):
+        # A percent-encoded newline in the path must not start a new, forged
+        # [AUTH]/[CONN] line in the operator's log.
+        forged = "/api/x%0A%5BCONN%5D%20WebSocket%20closed%20code=1000"
+        with caplog.at_level(logging.WARNING, logger="atlas.core.middleware"):
+            _app().get(forged)
+            _app().get("/assets/a.css%0D%0A%5BAUTH%5D%20forged", headers=STYLESHEET)
+            _app().get("/chat%0A%5BAUTH%5D%20forged", headers=NAVIGATION)
+        messages = [r.getMessage() for r in caplog.records if r.getMessage().startswith("[AUTH]")]
+        assert len(messages) == 3
+        for message in messages:
+            assert "\n" not in message and "\r" not in message
+
 
 USER = "owner@example.com"
 

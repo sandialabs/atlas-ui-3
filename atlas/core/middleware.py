@@ -12,6 +12,7 @@ from starlette.responses import Response
 from atlas.core.agent_runs_paths import is_agent_runs_path
 from atlas.core.auth import resolve_user_from_auth_header_async
 from atlas.core.capabilities import verify_file_token
+from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.infrastructure.app_factory import app_factory
 
 logger = logging.getLogger(__name__)
@@ -228,7 +229,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             proxy_secret_value = request.headers.get(self.proxy_secret_header)
 
             if not proxy_secret_value or proxy_secret_value != self.proxy_secret:
-                logger.warning(f"[AUTH] Invalid or missing proxy secret for {request.url.path}")
+                logger.warning("[AUTH] Invalid or missing proxy secret for %s", sanitize_for_logging(request.url.path))
                 # API endpoints and sub-resources get a 401; only a page
                 # navigation is redirected to sign in.
                 if request.url.path.startswith('/api/') or not is_document_navigation(request):
@@ -298,20 +299,24 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # [AUTH] marks an authentication failure in the logs, so it is not
         # mistaken for a connectivity problem ([CONN]) -- issue #1266.
         if request.url.path.startswith('/api/') or request.url.path.startswith('/mcp/'):
-            logger.warning(f"[AUTH] Missing authentication for API endpoint: {request.url.path}")
+            logger.warning("[AUTH] Missing authentication for API endpoint: %s", sanitize_for_logging(request.url.path))
             return unauthorized_json("Unauthorized")
         if not is_document_navigation(request):
             # A sub-resource is never sent to the identity provider (see
             # is_document_navigation); the page itself handles sign-in.
             logger.warning(
-                f"[AUTH] Missing authentication for sub-resource request: {request.url.path}"
+                "[AUTH] Missing authentication for sub-resource request: %s", sanitize_for_logging(request.url.path)
             )
             return unauthorized_json("Unauthorized")
         redirect_target = self._unauthenticated_redirect_url(request)
         if self.header_auth_enabled:
-            logger.warning(f"[AUTH] Missing {self.auth_header_name}, redirecting to {redirect_target}")
+            logger.warning(
+                "[AUTH] Missing %s, redirecting to %s",
+                sanitize_for_logging(self.auth_header_name),
+                sanitize_for_logging(redirect_target),
+            )
         else:
-            logger.warning(f"[AUTH] No OIDC login session, redirecting to {redirect_target}")
+            logger.warning("[AUTH] No OIDC login session, redirecting to %s", sanitize_for_logging(redirect_target))
         return RedirectResponse(url=redirect_target, status_code=302)
 
     async def _finish(self, request: Request, call_next, user_email: str) -> Response:

@@ -294,6 +294,11 @@ export const WSProvider = ({ children, recovery = defaultAuthRecovery }) => {
         closed = true
         clearTimeout(connectTimerRef.current)
         clearTimeout(stableTimer)
+        // A liveness ping still waiting on this socket is moot: the close path
+        // below decides how to reconnect, and the ping's timeout must not
+        // start a second, unbacked-off reconnect of its own.
+        clearTimeout(pongTimerRef.current)
+        pongTimerRef.current = null
         releaseHeldNavigationFrom(ws)
         setIsConnected(false)
         // 4401 (application range) means the OIDC login behind the socket was
@@ -580,7 +585,14 @@ export const WSProvider = ({ children, recovery = defaultAuthRecovery }) => {
           setSessionEnded(false)
         }
         // A healthy probe does not clear the failure count: the upgrade may
-        // still be refused. Only a socket that opens does.
+        // still be refused. Only a socket that opens does. A socket that came
+        // up while the probe was in the air (the renewal listener, a retry)
+        // is left to finish its handshake.
+        const current = wsRef.current
+        if (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) {
+          scheduleHealthCheck(INITIAL_HEALTH_CHECK_INTERVAL)
+          return
+        }
         reconnectWebSocket()
         // The new socket's own close schedules the backoff; this is the
         // watchdog if it neither opens nor closes.
@@ -657,15 +669,18 @@ export const WSProvider = ({ children, recovery = defaultAuthRecovery }) => {
     const unsubscribeAuth = recovery.subscribe((state) => {
       setAuthRequired(state !== AUTH_STATE_OK)
     })
-    // The login was renewed (after an auth failure) or the server now names a
-    // different user. An open socket was authenticated once, at its upgrade,
-    // under the earlier login: left alone it would keep acting as that user
-    // while HTTP requests use the new one. Replace it; resume_session carries
+    // A probe may have changed the state between the first render and this
+    // subscription; pick that up now.
+    setAuthRequired(recovery.getState() !== AUTH_STATE_OK)
+    // The login was renewed after an auth failure (a different user reloads
+    // the whole page instead; see authRecovery). An open socket was
+    // authenticated once, at its upgrade, under the earlier login: left alone
+    // it would keep acting as that login. Replace it; resume_session carries
     // the conversation across. A socket that is down reconnects on its own.
-    const unsubscribeRenewal = recovery.onSessionRenewed?.(({ userChanged }) => {
+    const unsubscribeRenewal = recovery.onSessionRenewed?.(() => {
       const ws = wsRef.current
       if (!ws || ws.readyState !== WebSocket.OPEN) return
-      console.info(`[conn] Reconnecting the WebSocket under the ${userChanged ? 'new user\'s' : 'renewed'} login.`)
+      console.info('[conn] Reconnecting the WebSocket under the renewed login.')
       reconnectWebSocket()
     })
 

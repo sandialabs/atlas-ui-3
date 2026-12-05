@@ -269,17 +269,31 @@ describe('createAuthRecovery', () => {
     expect(renewed).toHaveBeenCalledTimes(1)
   })
 
-  it('reports a renewal when the server names a different user', async () => {
+  it('reloads the whole page when the server names a different user', async () => {
     const renewed = vi.fn()
+    const prepared = vi.fn()
     recovery.onSessionRenewed(renewed)
+    recovery.onBeforeReauth(prepared)
     await recovery.check('first')
     expect(recovery.getConfirmedUser()).toBe('alice@example.com')
-    expect(renewed).not.toHaveBeenCalled()
 
     fetchImpl.mockResolvedValue(response(200, { user: 'bob@example.com' }))
     await recovery.check('another tab signed in as someone else')
-    expect(renewed).toHaveBeenCalledWith({ userChanged: true, previousState: AUTH_STATE_OK })
-    expect(recovery.getConfirmedUser()).toBe('bob@example.com')
+    // The socket, config and transcript all belong to alice: reload as bob.
+    expect(navigate).toHaveBeenCalledWith('https://atlas.example/chat?x=1')
+    expect(recovery.getState()).toBe(AUTH_STATE_REDIRECTING)
+    // Nothing of alice's is kept for the reload, and no sign-in is recorded.
+    expect(prepared).not.toHaveBeenCalled()
+    expect(storage.getItem(REAUTH_ATTEMPT_KEY)).toBeNull()
+    expect(renewed).not.toHaveBeenCalled()
+  })
+
+  it('treats a 403 probe as a server problem and says why', async () => {
+    fetchImpl.mockResolvedValue(response(403))
+    const outcome = await recovery.check('proxy answering 403')
+    expect(outcome.result).toBe(PROBE_UNAVAILABLE)
+    expect(navigate).not.toHaveBeenCalled()
+    expect(silentLogger.warn).toHaveBeenCalledWith(expect.stringContaining('refused with 403'))
   })
 
   it('never redirects automatically without storage for the loop guard', async () => {
@@ -378,6 +392,22 @@ describe('installAuthFailureInterceptor', () => {
     await target.fetch('/api/ok')
     await target.fetch('/assets/x.css')
     expect(recovery.reportApiFailure).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not report a timed-out or aborted signal as a server failure', async () => {
+    const recovery = { reportApiFailure: vi.fn() }
+    const timeout = Object.assign(new Error('timed out'), { name: 'TimeoutError' })
+    const target = makeTarget(async () => { throw timeout })
+    installAuthFailureInterceptor(recovery, target)
+    await expect(target.fetch('/api/config')).rejects.toBe(timeout)
+    const controller = new AbortController()
+    controller.abort()
+    target.fetch.atlasAuthIntercepted = true
+    const odd = Object.assign(new Error('odd'), { name: 'Error' })
+    const target2 = makeTarget(async () => { throw odd })
+    installAuthFailureInterceptor(recovery, target2)
+    await expect(target2.fetch('/api/config', { signal: controller.signal })).rejects.toBe(odd)
+    expect(recovery.reportApiFailure).not.toHaveBeenCalled()
   })
 
   it('reports a thrown API fetch but not an abort, and rethrows', async () => {
