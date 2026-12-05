@@ -1701,10 +1701,12 @@ const ChatArea = () => {
                     of from the top bar. Panels open upward because the
                     composer is pinned to the bottom of the viewport and a
                     downward panel is clipped by the chat area's
-                    overflow-hidden root. The row never wraps: the model pill
-                    is the flexible item (min-w-0, truncates) and the rest are
-                    compact. */}
-                <div role="group" aria-label="Chat controls" className="composer-toolbar flex items-center gap-2 flex-nowrap min-w-0 flex-1">
+                    overflow-hidden root. A wide composer lets the settings
+                    wrap onto a second line rather than run into dictation and
+                    Send (a long model or prompt name); a narrow one keeps
+                    them on one row of compact pills that scrolls sideways as
+                    a last resort (index.css). */}
+                <div role="group" aria-label="Chat controls" className="composer-toolbar flex items-center gap-2 flex-wrap min-w-0 flex-1">
                   <ModelSelector />
                   <ToolSelector />
                   {/* The header already has a workspace switcher. On a short

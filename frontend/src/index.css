@@ -861,7 +861,9 @@
 
 .composer-toolbar-row {
   display: flex;
-  align-items: center;
+  /* When the settings wrap (a wide composer, long names) the action buttons
+     stay on the bottom line, by the thumb and under the cursor. */
+  align-items: flex-end;
   gap: 0.375rem;
   min-width: 0;
   padding: 0.25rem 0.375rem 0.375rem;
@@ -919,13 +921,15 @@
     display: none !important;
   }
 
-  /* The settings group never pushes into dictation, stop and send. Its
+  /* The settings group never pushes into dictation, stop and send. A wider
+     composer wraps it onto a second line; here it stays one row. Its
      labels are compact here (below), so it normally fits; when it still
      cannot (a 320px phone mid agent run with many controls) it scrolls
      sideways instead of overlapping them. The 3px padding, taken back by the
      negative margin, keeps the focus rings (2px ring, 1px offset) inside the
      scroller so they are not clipped. */
   .composer-toolbar {
+    flex-wrap: nowrap;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;

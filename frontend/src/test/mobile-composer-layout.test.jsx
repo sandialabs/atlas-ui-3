@@ -145,12 +145,16 @@ describe('phone-width composer layout', () => {
     }
   })
 
-  it('keeps the chat controls on one non-wrapping row', () => {
+  it('wraps the chat controls on a wide composer and keeps one row on a narrow one', () => {
     renderChat()
 
     const controls = screen.getByRole('group', { name: 'Chat controls' })
-    expect(controls).toHaveClass('composer-toolbar', 'flex-nowrap', 'min-w-0', 'flex-1')
-    expect(controls.className).not.toMatch(/(^|\s)(sm:)?flex-wrap(\s|$)/)
+    // Wide: long model or prompt names wrap instead of running into the
+    // action buttons. Narrow (container query): one scrolling row.
+    expect(controls).toHaveClass('composer-toolbar', 'flex-wrap', 'min-w-0', 'flex-1')
+    const narrow = css.slice(css.indexOf('@container composer (max-width: 40rem)'))
+    expect(narrow).toMatch(/\.composer-toolbar\s*\{\s*flex-wrap:\s*nowrap;\s*overflow-x:\s*auto;/)
+    expect(css).toMatch(/\.composer-toolbar-row\s*\{[^}]*align-items:\s*flex-end;/)
     expect(controls.closest('.composer-toolbar-row')).not.toBeNull()
     // The selectors mark their wrappers so the phone CSS can open their
     // panels from the row rather than from each trigger. (The context meter

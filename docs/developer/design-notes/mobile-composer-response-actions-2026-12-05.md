@@ -49,6 +49,14 @@ beneath. On a 375px phone the buttons took about 40% of the row's width.
     settings group scrolls sideways rather than overlapping the action
     buttons if it still does not fit.
   - `max-width: 26rem`: gauge-only context meter, no chevrons, tighter gaps.
+  - Wider than 40rem, the settings group wraps onto a second line instead
+    (long model or prompt names), with attach, dictation, Stop and Send kept
+    on the bottom line (`align-items: flex-end`). Desktop popovers keep
+    opening from their own trigger.
+- **Forms.** The `<form>` wraps only the message box. The toolbar is outside
+  it and Send submits through its `form` attribute, so the selectors' own
+  buttons (several have no `type="button"`) and the context meter's
+  compaction form can never submit the chat draft (review on #1273).
 - **Growth is upward.** The footer is bottom-anchored, so the toolbar stays
   put when the box grows; a tap never lands on a control that moved.
 - **Height.** `COMPOSER_MAX_HEIGHT` is 240px (was 128px). The inline
