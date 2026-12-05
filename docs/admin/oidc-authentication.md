@@ -1,6 +1,6 @@
 # OIDC Login, Confidential-Client Authentication, and Delegated Credentials
 
-Last updated: 2026-10-21
+Last updated: 2026-12-04
 
 Atlas can authenticate users itself as an OpenID Connect relying party, instead
 of trusting an identity header set by a reverse proxy. This is an **opt-in
@@ -368,7 +368,8 @@ A tool call never fails with a delegation stack trace.
 | --- | --- |
 | `/auth/oidc/login` returns 404 | `FEATURE_OIDC_AUTH_ENABLED` is false, or startup disabled it -- check the log for the reason. |
 | Redirect to `/?oidc_error=discovery_failed` | The issuer's discovery document is unreachable, its `issuer` claim does not match, `OIDC_ISSUER` is malformed or not `https://`, or the document advertises a non-`https://` endpoint under an `https://` issuer (check that the proxy in front of the IdP forwards `X-Forwarded-Proto`). The server log names the field and host. |
-| Redirect to `/?oidc_error=invalid_state` | The session cookie was lost between login and callback (secret changed, or the process restarted). |
+| Redirect to `/?oidc_error=invalid_state` | The session cookie was lost between login and callback (secret changed, or the process restarted). Before issue #1266, an unauthenticated stylesheet or script request could also start a second login that overwrote the first one's state; sub-resources now get a 401 instead. |
+| Tab left open overnight shows *Your session expired. Sign in again* | The automatic sign-in redirect already ran and no probe has succeeded since, so the tab is still unauthenticated and the page waits for the user instead of looping. Search the log for `[AUTH]` lines, and see [Session expiry and connection recovery](authentication.md#session-expiry-and-connection-recovery). |
 | Redirect to `/?oidc_error=token_exchange_failed` | Client authentication was rejected, or the ID token failed validation. Check the redirect URI is registered exactly. |
 | Redirect to `/?oidc_error=misconfigured` | Client credentials could not be built -- e.g. `private_key_jwt` with an unreadable key file. |
 | LiteLLM picker: `Your sign-in session has no token to present to LiteLLM gateway ...` after hours idle | The session's refresh failed. Use the **Sign in again** link, then search the log for `Could not refresh the OIDC access token`; an `invalid_grant` ended the session, anything else carries the IdP's `error_codes` (AADSTS numbers on Entra) and trace/correlation IDs to look up in the Entra sign-in logs. |

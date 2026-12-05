@@ -1,4 +1,9 @@
 import { useEffect, useRef, useCallback } from 'react'
+import { authRecovery } from '../utils/authRecovery'
+
+// While sign-in is required, a paused poller looks again this often (or at
+// its own interval, if longer).
+const AUTH_PAUSED_RECHECK_MS = 30000
 
 /**
  * Adds jitter to a delay to prevent thundering herd when multiple
@@ -144,6 +149,13 @@ export function usePollingWithBackoff(fetchFn, {
       // running from being started twice when the tab becomes visible
       // mid-request.
       if (pauseWhenHidden && typeof document !== 'undefined' && document.hidden) return
+      // The login has expired (issue #1266): every request would be a 401.
+      // Skip this pass without counting a failure and look again later; the
+      // poll resumes at its normal cadence once the user is signed in.
+      if (authRecovery.isAuthRequired()) {
+        scheduleNext(Math.max(normalInterval, AUTH_PAUSED_RECHECK_MS))
+        return
+      }
       if (inFlight) return
       inFlight = true
       try {

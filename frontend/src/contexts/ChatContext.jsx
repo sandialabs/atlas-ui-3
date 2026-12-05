@@ -36,6 +36,8 @@ import { SEARCH_TOOL, ATLAS_SERVER, migrateToolName } from '../constants/atlasTo
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
+import { authRecovery, PROBE_OK } from '../utils/authRecovery'
+import { discardReauthSnapshot, hasReauthSnapshot, peekReauthSnapshot, saveReauthSnapshot, serverRecordCoversSnapshot } from '../utils/reauthConversationSnapshot'
 
 // Safety timeout for stuck thinking state (no backend response)
 // How long to wait for a `conversation_saved` after a joined run ends before
@@ -67,6 +69,12 @@ const MAX_JOINED_RUN_REARMS = 4
 // has appeared, so `atlas_sleep`'s row and its siblings show up while the
 // agent is still working instead of only after the final reload.
 const LIVE_REFRESH_INTERVAL_MS = 3000
+// The server copy of a conversation reopened after sign-in (issue #1266) must
+// answer within this long; otherwise the copy kept in the tab is shown.
+const REAUTH_RESTORE_FETCH_TIMEOUT_MS = 10000
+// Shown when a server-saved conversation comes back from the tab's own copy
+// because the server's copy could not be reopened or lacks the latest turns.
+const REAUTH_DISPLAY_ONLY_NOTE = 'Restored the messages shown before you signed in again. The saved copy of this conversation could not be reopened or is missing some of them, so the assistant may not have them in context -- re-state anything it needs.'
 // A poll request that hangs must not stall the refresh with no feedback: it is
 // aborted after this long, which surfaces as a failure and backs off.
 const LIVE_REFRESH_FETCH_TIMEOUT_MS = 15000
@@ -594,6 +602,7 @@ export const ChatProvider = ({ children }) => {
 	// delegates to; clearChat's Undo action reaches it through this ref rather
 	// than reordering the callbacks.
 	const restoreUndoSnapshotRef = useRef(null)
+	const buildViewSnapshotRef = useRef(null)
 
 	// clearChat needs the full transcript to build its Undo snapshot, but must
 	// not take `messages` as a dependency: its identity would then change on
@@ -1237,6 +1246,13 @@ export const ChatProvider = ({ children }) => {
 
 	const sendChatMessage = useCallback((content, extraFiles = {}, { rewindToUserIndex = null, selectedToolsOverride = null, captureCorrection = null } = {}) => {
 		if (!content.trim() || !currentModel) return false
+		// Every send path (composer, suggestion chips, retries) stops here while
+		// the login is known to have expired (issue #1266): the banner asks the
+		// user to sign in, and the turn would only be refused.
+		if (authRecovery.isAuthRequired?.()) {
+			toast.error('Your session expired. Sign in again to continue.')
+			return false
+		}
 		if (contextCompaction.isManualCompacting) {
 			toast.error('The conversation is being compacted. Send your message once it has finished.')
 			return false
@@ -1599,6 +1615,31 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		})
 	}, [sendChatMessage, isThinking, isSynthesizing, isStreaming, toast])
 
+	// What the view would lose: the transcript, canvas and the conversation's
+	// bindings. Undo (New Chat) and the sign-in round trip (issue #1266) put it
+	// back through restoreUndoSnapshot. Rebuilt every render, read through a
+	// ref so callbacks always see the current view.
+	buildViewSnapshotRef.current = () => ({
+		id: activeConversationId || null,
+		// Replayed placeholder bubbles (issue #957) are transient -- a
+		// mid-answer fragment the run's stored transcript supersedes --
+		// so they are not part of what Undo puts back.
+		messages: latestMessagesRef.current.filter(m => !isReplayPlaceholder(m)).map(m => buildPersistedMessage(m)),
+		canvasContent: files.canvasContent || '',
+		metadata: {
+			workspace_id: conversationWorkspaceIdRef.current || null,
+			// The conversation's recorded classification (issue #1042):
+			// Undo reloads through loadSavedConversation, which reads it
+			// back, so the restored view keeps its level instead of being
+			// read as legacy (and the local autosave keeps the record).
+			...(conversationClassificationRef.current?.recorded
+				? { data_classification: conversationClassificationRef.current.level }
+				// An unreadable record stays unreadable (any non-string,
+				// non-null value reads back as invalid), never legacy.
+				: conversationClassificationRef.current?.invalid ? { data_classification: { invalid: true } } : {}),
+		},
+	})
+
 	const clearChat = useCallback(({ skipConfirm = false } = {}) => {
 		const isGenerating = isThinking || isSynthesizing || isStreaming
 		// Issue #884: when the current conversation is a tracked run, New Chat is
@@ -1621,26 +1662,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// frame and no re-seed while the UI happily shows the transcript back.
 		// With no id we skip the backend round-trip entirely and say so.
 		const undoSnapshot = (!skipConfirm && hasContent && !mustStopCurrentTurn)
-			? {
-				id: activeConversationId || null,
-				// Replayed placeholder bubbles (issue #957) are transient -- a
-				// mid-answer fragment the run's stored transcript supersedes --
-				// so they are not part of what Undo puts back.
-				messages: latestMessagesRef.current.filter(m => !isReplayPlaceholder(m)).map(m => buildPersistedMessage(m)),
-				canvasContent: files.canvasContent || '',
-				metadata: {
-					workspace_id: conversationWorkspaceIdRef.current || null,
-					// The conversation's recorded classification (issue #1042):
-					// Undo reloads through loadSavedConversation, which reads it
-					// back, so the restored view keeps its level instead of being
-					// read as legacy (and the local autosave keeps the record).
-					...(conversationClassificationRef.current?.recorded
-						? { data_classification: conversationClassificationRef.current.level }
-						// An unreadable record stays unreadable (any non-string,
-						// non-null value reads back as invalid), never legacy.
-						: conversationClassificationRef.current?.invalid ? { data_classification: { invalid: true } } : {}),
-				},
-			}
+			? buildViewSnapshotRef.current()
 			: null
 
 		// A second New Chat supersedes any offer still on screen.
@@ -2601,7 +2623,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// `text` -- set both so the row is actually visible. A note nobody can
 		// read is worse than no note: it would leave Undo looking like a full
 		// recovery, which is the thing this row exists to prevent.
-		const undoNote = 'Restored the previous messages. This conversation is not saved anywhere, so the assistant does not have them in context -- re-state anything it needs.'
+		const undoNote = typeof snapshot.note === 'string' && snapshot.note
+			? snapshot.note
+			: 'Restored the previous messages. This conversation is not saved anywhere, so the assistant does not have them in context -- re-state anything it needs.'
 		addMessage({
 			role: 'system',
 			type: 'system',
@@ -2616,6 +2640,133 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	}, [loadSavedConversation, resetMessages, bulkAdd, addMessage, complianceEnabled, selections])
 
 	restoreUndoSnapshotRef.current = restoreUndoSnapshot
+
+	// Issue #1266: signing in again is a full-page navigation. Keep the open
+	// conversation in this tab's sessionStorage just before it, for this user
+	// only (see reauthConversationSnapshot.js).
+	const reauthUserRef = useRef(config.user)
+	reauthUserRef.current = config.user
+	// The user this page was loaded for is the identity baseline: a later
+	// probe naming someone else reloads the page (see authRecovery).
+	useEffect(() => {
+		// Only a server-reported user: 'Unknown' and 'Unauthenticated' are the
+		// hook's placeholders before (or instead of) a config response.
+		if (config.user && config.user !== 'Unknown' && config.user !== 'Unauthenticated') {
+			authRecovery.setBaselineUser?.(config.user)
+		}
+	}, [config.user])
+	const reauthSaveModeRef = useRef(saveMode)
+	reauthSaveModeRef.current = saveMode
+	useEffect(() => authRecovery.onBeforeReauth(() => {
+		if (!latestMessagesRef.current?.length || !buildViewSnapshotRef.current) return
+		const kept = saveReauthSnapshot({
+			...buildViewSnapshotRef.current(),
+			// Only a server-saved conversation can be reopened by id: in the
+			// other modes the id has no record behind it and a restore by id
+			// would be refused, leaving the navigation unconfirmed.
+			serverStored: reauthSaveModeRef.current === 'server' && !!activeConversationIdRef.current,
+		}, reauthUserRef.current)
+		// Storage full or disabled: the sign-in still goes ahead, but say so,
+		// since the banner told the user the conversation would be kept.
+		if (!kept) console.warn('[auth] Could not keep the open conversation in this tab before signing in again (storage full or unavailable); it will not be restored.')
+	}), [])
+
+	// ...and put it back once the tab returns signed in. The identity is the
+	// server's answer to the session probe, not the cached config, so a
+	// different person signing in on the same tab never sees it. Retried each
+	// time the socket (re)connects, so a probe that failed right after the
+	// sign-in does not lose the conversation; a conversation the user started
+	// in the meantime wins, and the stored copy is dropped.
+	const reauthRestoreBusyRef = useRef(false)
+	const restoreAfterReauth = useCallback(async () => {
+		if (reauthRestoreBusyRef.current || !hasReauthSnapshot()) return
+		if (latestMessagesRef.current.length > 0) {
+			discardReauthSnapshot()
+			return
+		}
+		reauthRestoreBusyRef.current = true
+		try {
+			const { result, user } = await authRecovery.probe()
+			if (result !== PROBE_OK || !user) return
+			// Read without removing: the stored copy is dropped only once the
+			// conversation is back on screen, so a restore that fails part-way
+			// is retried on the next (re)connect instead of losing it.
+			const snapshot = peekReauthSnapshot(user)
+			if (!snapshot) return
+			if (latestMessagesRef.current.length > 0) {
+				discardReauthSnapshot()
+				return
+			}
+			if (snapshot.serverStored && snapshot.id) {
+				// A run may have finished while the user was signing in: open
+				// the server's current copy, as the sidebar would. Bounded, so a
+				// stalled response cannot hold the restore (and its busy flag)
+				// for the life of the tab.
+				const level = snapshot.metadata?.data_classification
+				const query = typeof level === 'string' ? `?${new URLSearchParams({ compliance_level: level })}` : ''
+				const controller = new AbortController()
+				const timer = setTimeout(() => controller.abort(), REAUTH_RESTORE_FETCH_TIMEOUT_MS)
+				try {
+					const res = await fetch(`/api/conversations/${encodeURIComponent(snapshot.id)}${query}`, { signal: controller.signal })
+					if (res.ok) {
+						const fullConv = await res.json()
+						// Only a record that actually holds the conversation replaces
+						// the kept copy; an empty or blank one falls back to it.
+						const usable = Array.isArray(fullConv?.messages) && fullConv.messages.some(
+							(m) => typeof m?.content === 'string' ? m.content.trim() !== '' : m?.content != null
+						)
+						if (!usable) throw new Error('the saved record holds no messages')
+						// ...and only one that holds every turn the kept copy has. The
+						// turn that met the expired login may never have been saved;
+						// reopening the record would then drop the only copy of it.
+						if (!serverRecordCoversSnapshot(fullConv, snapshot.messages)) {
+							throw new Error('the saved record is missing turns the tab still has')
+						}
+						// Awaited: the stored copy goes only once the reopen has
+						// actually succeeded. A reopen that fails falls back to it.
+						if (latestMessagesRef.current.length === 0) await loadSavedConversationRef.current(fullConv)
+						discardReauthSnapshot()
+						return
+					}
+				} catch (error) {
+					// Fall back to the copy kept in the tab.
+					console.warn('[auth] Could not reopen the saved conversation after sign-in; showing the copy kept in the tab:', error)
+				} finally {
+					clearTimeout(timer)
+				}
+			}
+			if (latestMessagesRef.current.length > 0) {
+				discardReauthSnapshot()
+				return
+			}
+			const restore = restoreUndoSnapshotRef.current
+			if (!restore) return
+			// Everything that was not reopened from the server comes back
+			// display-only. Without a fetched record there is no proof the id
+			// exists (the save mode may have been switched to server after the
+			// conversation started), and a restore by an unknown id is refused,
+			// leaving navigation out of sync.
+			await Promise.resolve(restore({
+				...snapshot,
+				id: null,
+				// The default note says the conversation is not saved anywhere,
+				// which is wrong for one the server holds (a shorter copy of).
+				...(snapshot.serverStored ? { note: REAUTH_DISPLAY_ONLY_NOTE } : {}),
+			}))
+			if (snapshot.canvasContent) files.setCanvasContent(snapshot.canvasContent)
+			discardReauthSnapshot()
+		} catch (error) {
+			console.error('[auth] Could not restore the conversation after sign-in; will retry on reconnect:', error)
+		} finally {
+			reauthRestoreBusyRef.current = false
+		}
+	// Stable on purpose: it probes, so it must run on (re)connect only, never
+	// on every render.
+	// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [])
+	useEffect(() => {
+		restoreAfterReauth()
+	}, [isConnected, restoreAfterReauth])
 
 	// Ask the backend for the file by name and let it answer. The name a chat
 	// or canvas download control carries is the one the tool advertised, while
