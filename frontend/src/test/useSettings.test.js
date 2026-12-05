@@ -19,6 +19,8 @@ const DEFAULTS = {
   // Audio button preferences (#1251): null until the user chooses.
   showSttButton: null,
   showTtsButton: null,
+  // Automatic sending of dictated messages (#1269): off by default.
+  autoSubmitDictation: false,
   ttsPlaybackRate: 1,
 }
 

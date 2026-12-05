@@ -1,6 +1,6 @@
 # Dictation and Read-Aloud
 
-Last updated: 2026-11-25
+Last updated: 2026-12-05
 
 If your administrator has turned them on, Atlas can type what you say and
 read replies to you. The two features are separate; you may have one, both
@@ -19,7 +19,22 @@ or neither.
    ![The transcript placed in the message box, ready to edit](voice-dictation-transcript.png)
 
 4. Read it over, fix anything that was misheard, add to it, and press
-   **Send** when you are ready. Dictation never sends a message for you.
+   **Send** when you are ready. Unless you turn on automatic submission
+   (below), dictation never sends a message for you.
+
+### Sending dictated prompts automatically
+
+To skip step 4, open **Settings**, go to **General**, find **Voice**, and turn
+on **Automatically submit voice queries**. It is off until you turn it on, and
+your choice is saved in this browser. With it on, the message is sent as soon
+as the transcription finishes, including anything you had already typed in the
+message box. It works the same on desktop and on a phone.
+
+Nothing is sent if you cancel the recording, if transcription fails, or if no
+speech was detected. The send follows the same rules as pressing **Send**: if a
+reply is still being written, or Atlas is not connected or you need to sign in
+again, the text stays in the message box for you to send later. Tools that need
+your approval still ask for it.
 
 Click **cancel** instead of stop to throw the recording away: nothing is
 transcribed or inserted. Recording stops by itself at the length limit your
@@ -53,7 +68,8 @@ when it has shortened one.
 ## Showing or hiding the buttons
 
 Open **Settings**, go to **General**, and find **Voice**. There is one
-switch for the microphone button and one for the read-aloud button. Until
+switch for the microphone button and one for the read-aloud button (plus the
+**Automatically submit voice queries** switch described above). Until
 you change a switch it follows your administrator's default. Your choice is
 saved in this browser.
 

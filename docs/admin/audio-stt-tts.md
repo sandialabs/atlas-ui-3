@@ -1,6 +1,6 @@
 # Dictation and Read-Aloud (Speech-to-Text and Text-to-Speech)
 
-Last updated: 2026-11-27
+Last updated: 2026-12-05
 
 Atlas can transcribe a spoken prompt (a microphone button in the message box)
 and read an assistant reply aloud (a speaker button on the reply). Each is an
@@ -315,6 +315,13 @@ Enabling a capability and showing its button are separate decisions:
    to following the administrator default.
 
 A user preference can never turn on a capability that step 1 denies.
+
+The same Voice section has an **Automatically submit voice queries** switch
+(`autoSubmitDictation` in `chatui-settings`, off by default, no administrator
+default). With it on, a successful, non-empty transcript is sent through the
+composer's normal send path as soon as it arrives, so the usual send guards and
+tool-approval rules apply; cancelled, failed and empty transcriptions are never
+sent. **Reset to defaults** turns it off.
 
 The browser learns what to draw from `/api/config/shell` and `/api/config`:
 
