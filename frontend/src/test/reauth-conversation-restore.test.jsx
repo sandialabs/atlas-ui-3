@@ -242,6 +242,15 @@ describe('keeping the conversation across sign-in (issue #1266)', () => {
     expect(stored.snapshot.serverStored).toBe(false)
   })
 
+  it('warns when the conversation cannot be kept (storage full)', async () => {
+    const { result } = renderChat()
+    await act(async () => { await result.current.loadSavedConversation(CONVERSATION) })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('QuotaExceededError') })
+    h.beforeReauth[0]()
+    expect(warn.mock.calls.some(([msg]) => String(msg).includes('Could not keep the open conversation'))).toBe(true)
+  })
+
   it('stores nothing for an empty chat', () => {
     renderChat()
     h.beforeReauth[0]()

@@ -2659,13 +2659,16 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	reauthSaveModeRef.current = saveMode
 	useEffect(() => authRecovery.onBeforeReauth(() => {
 		if (!latestMessagesRef.current?.length || !buildViewSnapshotRef.current) return
-		saveReauthSnapshot({
+		const kept = saveReauthSnapshot({
 			...buildViewSnapshotRef.current(),
 			// Only a server-saved conversation can be reopened by id: in the
 			// other modes the id has no record behind it and a restore by id
 			// would be refused, leaving the navigation unconfirmed.
 			serverStored: reauthSaveModeRef.current === 'server' && !!activeConversationIdRef.current,
 		}, reauthUserRef.current)
+		// Storage full or disabled: the sign-in still goes ahead, but say so,
+		// since the banner told the user the conversation would be kept.
+		if (!kept) console.warn('[auth] Could not keep the open conversation in this tab before signing in again (storage full or unavailable); it will not be restored.')
 	}), [])
 
 	// ...and put it back once the tab returns signed in. The identity is the
