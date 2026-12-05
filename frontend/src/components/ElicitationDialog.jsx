@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef } from 'react'
+import { useId, useState, useEffect, useRef } from 'react'
 import { X, Check, Ban, ExternalLink } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
 import { useFocusTrap } from '../utils/focusTrap'
 import {
+  fieldProblem,
   buildResponseData,
   fieldLabel,
   initialFormData,
@@ -216,6 +217,13 @@ const INPUT_CLASS = 'w-full px-3 py-2 bg-gray-700 border border-gray-600 rounded
 const FormField = ({ field, value, onChange }) => {
   const { name, type, description, required, options } = field
   const label = fieldLabel(field)
+  // Why Accept is disabled, shown once the user has started an answer; a
+  // required field still blank is marked by its asterisk instead.
+  const problem = fieldProblem(field, value)
+  const started = Array.isArray(value) ? value.length > 0 : !(value === '' || value === null || value === undefined)
+  const problemId = useId()
+  const shownProblem = problem && started ? problem : null
+  const invalidProps = shownProblem ? { 'aria-invalid': true, 'aria-describedby': problemId } : {}
 
   const renderInput = () => {
     switch (type) {
@@ -248,7 +256,7 @@ const FormField = ({ field, value, onChange }) => {
             .filter(v => (v === optionValue ? checked : chosen.includes(v))))
         }
         return (
-          <div role="group" aria-label={label} className="space-y-2">
+          <div role="group" aria-label={label} className="space-y-2" {...invalidProps}>
             {options.map(option => (
               <label key={String(option.value)} className="flex items-center gap-3 cursor-pointer">
                 <input
@@ -278,6 +286,7 @@ const FormField = ({ field, value, onChange }) => {
             max={field.maximum}
             step={type === 'integer' ? '1' : 'any'}
             aria-label={label}
+            {...invalidProps}
           />
         )
 
@@ -308,6 +317,7 @@ const FormField = ({ field, value, onChange }) => {
             // No native minLength/maxLength: they count UTF-16 units, while
             // the schema counts code points. isFieldValid enforces them.
             aria-label={label}
+            {...invalidProps}
           />
         )
     }
@@ -323,6 +333,9 @@ const FormField = ({ field, value, onChange }) => {
         <p className="text-xs text-gray-400 mb-2">{description}</p>
       )}
       {renderInput()}
+      {shownProblem && (
+        <p id={problemId} className="text-xs text-red-400 mt-1">{shownProblem}</p>
+      )}
     </div>
   )
 }

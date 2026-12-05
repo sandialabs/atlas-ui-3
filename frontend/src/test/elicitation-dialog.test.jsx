@@ -439,6 +439,48 @@ describe('ElicitationDialog - Choice Fields', () => {
     expect(accept).not.toBeDisabled()
   })
 
+  it('says why Accept is disabled, next to the field', () => {
+    render(<ElicitationDialog elicitation={{
+      elicitation_id: 'test-123',
+      tool_name: 'pick_a_number',
+      message: 'Pick a number',
+      response_schema: {
+        type: 'object',
+        properties: { value: { type: 'integer', minimum: 1, maximum: 100 } },
+        required: ['value']
+      }
+    }} />)
+
+    const input = screen.getByRole('spinbutton')
+    // Blank: the required marker says it; no message yet.
+    expect(input).not.toHaveAttribute('aria-invalid')
+    fireEvent.change(input, { target: { value: '500' } })
+    const reason = screen.getByText('Must be at most 100.')
+    expect(input).toHaveAttribute('aria-invalid', 'true')
+    expect(input).toHaveAttribute('aria-describedby', reason.id)
+    fireEvent.change(input, { target: { value: '42' } })
+    expect(screen.queryByText('Must be at most 100.')).toBeNull()
+    expect(input).not.toHaveAttribute('aria-invalid')
+  })
+
+  it('explains a malformed email', () => {
+    render(<ElicitationDialog elicitation={{
+      elicitation_id: 'test-124',
+      tool_name: 'contact',
+      message: 'Contact?',
+      response_schema: {
+        type: 'object',
+        properties: { email: { type: 'string', format: 'email' } },
+        required: ['email']
+      }
+    }} />)
+
+    const input = screen.getByLabelText('Email')
+    fireEvent.change(input, { target: { value: 'not-an-email' } })
+    expect(screen.getByText('Enter an email address.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /accept/i })).toBeDisabled()
+  })
+
   it('confirms an empty schema without sending placeholder data', () => {
     render(<ElicitationDialog elicitation={{
       elicitation_id: 'test-123',

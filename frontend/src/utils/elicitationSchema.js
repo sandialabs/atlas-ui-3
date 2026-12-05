@@ -148,35 +148,54 @@ function isUnanswered(field, value) {
   return !field.required && (isBlank(value) || isUnansweredList(field, value))
 }
 
-/** Whether one field holds an answer the server's schema will accept. */
-export function isFieldValid(field, value) {
-  if (field.type === 'none' || field.type === 'boolean') return true
+const FORMAT_HINTS = {
+  email: 'Enter an email address.',
+  uri: 'Enter a full address, such as https://example.com.',
+  date: 'Enter a valid date.',
+  'date-time': 'Enter a valid date and time.',
+}
+
+const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`
+
+/**
+ * Why one field's answer would be refused by the server's schema, or null.
+ *
+ * A required field left blank reports 'Required.'; the dialog shows that one
+ * through the field's required marker and every other reason under the field.
+ */
+export function fieldProblem(field, value) {
+  if (field.type === 'none' || field.type === 'boolean') return null
   if (field.type === 'multiselect') {
     const count = Array.isArray(value) ? value.length : 0
     // `required` only means the property is present; how many must be picked
     // is minItems. An optional list left empty is omitted from the answer.
     const minimum = typeof field.minItems === 'number' ? field.minItems : 0
-    if (count < minimum && (field.required || count > 0)) return false
-    if (typeof field.maxItems === 'number' && count > field.maxItems) return false
-    return true
+    if (count < minimum && (field.required || count > 0)) return `Choose at least ${minimum}.`
+    if (typeof field.maxItems === 'number' && count > field.maxItems) return `Choose at most ${field.maxItems}.`
+    return null
   }
-  if (isBlank(value)) return !field.required
+  if (isBlank(value)) return field.required ? 'Required.' : null
   if (field.type === 'number' || field.type === 'integer') {
-    if (typeof value !== 'number' || Number.isNaN(value)) return false
-    if (field.type === 'integer' && !Number.isInteger(value)) return false
-    if (typeof field.minimum === 'number' && value < field.minimum) return false
-    if (typeof field.maximum === 'number' && value > field.maximum) return false
-    return true
+    if (typeof value !== 'number' || Number.isNaN(value)) return 'Enter a number.'
+    if (field.type === 'integer' && !Number.isInteger(value)) return 'Enter a whole number.'
+    if (typeof field.minimum === 'number' && value < field.minimum) return `Must be at least ${field.minimum}.`
+    if (typeof field.maximum === 'number' && value > field.maximum) return `Must be at most ${field.maximum}.`
+    return null
   }
   if (field.type === 'string') {
     const text = String(value)
     // JSON Schema lengths count code points, not UTF-16 units (`.length`).
     const length = [...text].length
-    if (typeof field.minLength === 'number' && length < field.minLength) return false
-    if (typeof field.maxLength === 'number' && length > field.maxLength) return false
-    if (field.format && !matchesFormat(field.format, text)) return false
+    if (typeof field.minLength === 'number' && length < field.minLength) return `Use at least ${plural(field.minLength, 'character')}.`
+    if (typeof field.maxLength === 'number' && length > field.maxLength) return `Use at most ${plural(field.maxLength, 'character')}.`
+    if (field.format && !matchesFormat(field.format, text)) return FORMAT_HINTS[field.format] || 'Check the format.'
   }
-  return true
+  return null
+}
+
+/** Whether one field holds an answer the server's schema will accept. */
+export function isFieldValid(field, value) {
+  return fieldProblem(field, value) === null
 }
 
 /** Whether the whole form can be accepted. */

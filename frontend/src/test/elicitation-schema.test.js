@@ -351,6 +351,26 @@ describe('scopeElicitations', () => {
   })
 })
 
+describe('fieldProblem', () => {
+  it('names the rule an answer breaks', async () => {
+    const { fieldProblem } = await import('../utils/elicitationSchema')
+    const [name, count, , picks] = parseResponseSchema(schemaOf({
+      name: { type: 'string', minLength: 2, maxLength: 3 },
+      count: { type: 'integer', minimum: 1, maximum: 5 },
+      note: { type: 'string', format: 'uri' },
+      picks: { type: 'array', items: { type: 'string', enum: ['a', 'b', 'c'] }, minItems: 1, maxItems: 2 },
+    }, ['name', 'count']))
+    expect(fieldProblem(name, '')).toBe('Required.')
+    expect(fieldProblem(name, 'A')).toBe('Use at least 2 characters.')
+    expect(fieldProblem(name, 'ABCD')).toBe('Use at most 3 characters.')
+    expect(fieldProblem(name, 'AB')).toBeNull()
+    expect(fieldProblem(count, 2.5)).toBe('Enter a whole number.')
+    expect(fieldProblem(count, 0)).toBe('Must be at least 1.')
+    expect(fieldProblem(picks, ['a', 'b', 'c'])).toBe('Choose at most 2.')
+    expect(fieldProblem(picks, [])).toBeNull()
+  })
+})
+
 describe('elicitation queue bound', () => {
   it('ignores requests past the limit', () => {
     let queue = []
