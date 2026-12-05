@@ -1634,7 +1634,8 @@ const ChatArea = () => {
                   composer stays uncluttered; screen readers still hear the
                   shortcut when the message box takes focus. */}
               <span id="composer-keyboard-help" className="sr-only">
-                Enter sends the message. Shift+Enter adds a new line.
+                Enter sends the message, or picks the highlighted suggestion
+                when a suggestion list is open. Shift+Enter adds a new line.
               </span>
               
               {/* Tool Autocomplete Dropdown */}

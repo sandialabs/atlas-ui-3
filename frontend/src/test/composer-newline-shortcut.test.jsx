@@ -122,6 +122,7 @@ describe('composer newline shortcut (issue #1270)', () => {
     const description = document.getElementById(describedBy)
     expect(description).toHaveClass('sr-only')
     expect(description).toHaveTextContent(/Enter sends/i)
+    expect(description).toHaveTextContent(/picks the highlighted suggestion/i)
     expect(description).toHaveTextContent(/Shift\+Enter adds a new line/i)
   })
 
