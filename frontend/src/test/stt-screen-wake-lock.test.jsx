@@ -297,6 +297,62 @@ describe('useScreenWakeLock', () => {
     expect(sentinels[0].released).toBe(false)
   })
 
+  it('retries once when the page hid and returned before a pending request was refused', async () => {
+    const pending = deferred()
+    const { request, sentinels } = installWakeLock()
+    request.mockImplementationOnce(() => pending.promise)
+    renderHook(() => useScreenWakeLock(true))
+    // Hidden and back while the request is in flight: nothing new is sent yet.
+    act(() => { setVisibility('hidden') })
+    act(() => { setVisibility('visible') })
+    expect(request).toHaveBeenCalledTimes(1)
+
+    // The refusal arrives only now, with the page visible again.
+    await act(async () => { pending.reject(notAllowed()) })
+    await settle()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(sentinels).toHaveLength(1)
+    expect(sentinels[0].released).toBe(false)
+  })
+
+  it('treats a refusal of that retry, with the page visible throughout, as final', async () => {
+    const first = deferred()
+    const { request } = installWakeLock(async () => { throw notAllowed() })
+    request.mockImplementationOnce(() => first.promise)
+    renderHook(() => useScreenWakeLock(true))
+    act(() => { setVisibility('hidden') })
+    act(() => { setVisibility('visible') })
+    await act(async () => { first.reject(notAllowed()) })
+    await settle()
+    expect(request).toHaveBeenCalledTimes(2)
+
+    // The retry was refused while visible: no more attempts this recording.
+    for (let i = 0; i < 3; i += 1) {
+      act(() => { setVisibility('hidden') })
+      act(() => { setVisibility('visible') })
+    }
+    await settle()
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not keep a lock the browser dropped before the grant arrived, and takes a new one', async () => {
+    const pending = deferred()
+    const { request, sentinels } = installWakeLock()
+    request.mockImplementationOnce(() => pending.promise)
+    renderHook(() => useScreenWakeLock(true))
+    act(() => { setVisibility('hidden') })
+    act(() => { setVisibility('visible') })
+
+    // Granted, but already released by the browser when the page hid.
+    const dropped = new FakeSentinel()
+    dropped.released = true
+    await act(async () => { pending.resolve(dropped) })
+    await settle()
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(sentinels).toHaveLength(1)
+    expect(sentinels[0].released).toBe(false)
+  })
+
   it('does nothing without the API', async () => {
     removeWakeLock()
     expect('wakeLock' in navigator).toBe(false)

@@ -17,9 +17,12 @@ import { useEffect } from 'react'
  *   manual screen lock). If `active` is still true when the page becomes
  *   visible again, the lock is requested once more. Each return to the page
  *   gets at most one attempt.
- * - A refusal while the page is visible (permissions policy, battery saver,
- *   OS restriction) ends the attempts until `active` turns off and on again,
- *   so a denied request is never retried in a loop.
+ * - A refusal while the page stayed visible (permissions policy, battery
+ *   saver, OS restriction) ends the attempts until `active` turns off and on
+ *   again, so a denied request is never retried in a loop. A request that
+ *   spanned the page being hidden may have failed (or been dropped) because
+ *   of that, so it gets one fresh attempt once the page is visible, even if
+ *   the answer only arrives after the page is back.
  *
  * It never acquires a lock while the page is hidden and never overrides the
  * user locking the screen; it only stops the idle timeout.
@@ -34,6 +37,9 @@ export function useScreenWakeLock(active) {
     let sentinel = null
     let pending = false
     let refused = false
+    // Whether the page was hidden at any point while the current request was
+    // in flight (the visibility handler cannot act while one is pending).
+    let hiddenDuringRequest = false
 
     const releaseQuietly = (lock) => {
       try {
@@ -48,6 +54,8 @@ export function useScreenWakeLock(active) {
     const acquire = async () => {
       if (disposed || pending || sentinel || refused || !isVisible()) return
       pending = true
+      hiddenDuringRequest = false
+      let retry = false
       try {
         const lock = await wakeLock.request('screen')
         if (disposed) {
@@ -55,24 +63,40 @@ export function useScreenWakeLock(active) {
           releaseQuietly(lock)
           return
         }
-        sentinel = lock
-        const onRelease = () => {
-          if (sentinel === lock) sentinel = null
+        if (lock?.released) {
+          // Granted, then dropped by the browser (page hidden) before this
+          // code saw it; its release event has already fired.
+          retry = hiddenDuringRequest
+        } else {
+          sentinel = lock
+          const onRelease = () => {
+            if (sentinel === lock) sentinel = null
+          }
+          if (typeof lock?.addEventListener === 'function') lock.addEventListener('release', onRelease)
+          else if (lock) lock.onrelease = onRelease
         }
-        if (typeof lock?.addEventListener === 'function') lock.addEventListener('release', onRelease)
-        else if (lock) lock.onrelease = onRelease
       } catch {
-        // Refused while visible: give up for this recording. Refused because
-        // the page was hidden by the time the request ran: the next return to
-        // the page gets one more attempt.
-        if (isVisible()) refused = true
+        // Refused while the page stayed visible: give up for this recording.
+        // Refused while hidden, or after a hide and return during the
+        // request: the page being hidden may be why, so try again once the
+        // page is visible (now, or on the next return).
+        if (hiddenDuringRequest || !isVisible()) retry = true
+        else refused = true
       } finally {
         pending = false
       }
+      // A fresh request: if it is refused with the page visible throughout,
+      // that refusal is final. acquire() does nothing while hidden; the next
+      // visibilitychange tries then.
+      if (retry && !disposed) acquire()
     }
 
     const onVisibilityChange = () => {
-      if (isVisible()) acquire()
+      if (!isVisible()) {
+        if (pending) hiddenDuringRequest = true
+        return
+      }
+      acquire()
     }
 
     acquire()
