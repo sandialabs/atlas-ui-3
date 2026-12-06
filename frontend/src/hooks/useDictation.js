@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { transcribeAudio } from '../utils/audioApi'
 import { RECORDING_MIME_TYPES, recordableMimeTypes } from '../utils/audioControls'
+import { useScreenWakeLock } from './useScreenWakeLock'
 
 // Re-exported for existing imports; the list lives with the visibility rule.
 export { RECORDING_MIME_TYPES }
@@ -29,6 +30,14 @@ export const describeMicrophoneError = (error) => {
   }
 }
 
+/** Told to the user when the browser or device stopped a recording (issue #1276). */
+export const INTERRUPTED_KEPT_MESSAGE = 'Recording was interrupted, possibly because the screen turned off or another app took the microphone. The audio captured before the interruption is being transcribed; check the text before sending it.'
+export const INTERRUPTED_EMPTY_MESSAGE = 'Recording was interrupted before any audio was captured, possibly because the screen turned off or another app took the microphone. Try again.'
+
+// How long to wait for the recorder's stop event after an error before
+// handling the recording as stopped anyway.
+const STOP_AFTER_ERROR_GRACE_MS = 1000
+
 /**
  * Record from the microphone and transcribe the clip (issue #1251).
  *
@@ -40,6 +49,13 @@ export const describeMicrophoneError = (error) => {
  *
  * The audio exists only in this tab's memory until it has been sent, and the
  * microphone is released as soon as recording ends, whatever the reason.
+ *
+ * While recording, the screen is kept on where the browser supports it
+ * (issue #1276; see useScreenWakeLock). If the browser or device stops the
+ * recording anyway (the microphone track ends, the recorder fails or stops by
+ * itself), whatever was captured up to then is transcribed and handed to
+ * `onTranscript(text, { interrupted: true })`, and the user is told; with
+ * nothing captured, the user is told to try again.
  */
 export function useDictation({ maxDurationSeconds = 300, maxAudioBytes, acceptedMediaTypes, complianceLevel, onTranscript, onError, onNotice }) {
   const [status, setStatus] = useState('idle')
@@ -50,10 +66,15 @@ export function useDictation({ maxDurationSeconds = 300, maxAudioBytes, accepted
   const callbacksRef = useRef({})
   callbacksRef.current = { onTranscript, onError, onNotice, complianceLevel, maxAudioBytes, acceptedMediaTypes }
 
+  // Only while the microphone is actually recording: not during the
+  // permission prompt, and not while the clip is being transcribed.
+  useScreenWakeLock(status === 'recording')
+
   const release = useCallback((attempt) => {
     if (!attempt) return
     clearTimeout(attempt.limitTimer)
     clearInterval(attempt.ticker)
+    clearTimeout(attempt.stopFallback)
     attempt.stream?.getTracks().forEach(track => track.stop())
     attempt.stream = null
   }, [])
@@ -90,7 +111,10 @@ export function useDictation({ maxDurationSeconds = 300, maxAudioBytes, accepted
       })
       if (attemptRef.current !== attempt) return
       const trimmed = text.trim()
-      if (trimmed) callbacksRef.current.onTranscript?.(trimmed)
+      if (trimmed) {
+        if (attempt.interrupted) callbacksRef.current.onTranscript?.(trimmed, { interrupted: true })
+        else callbacksRef.current.onTranscript?.(trimmed)
+      }
       finish(attempt, trimmed ? {} : { notice: 'No speech was detected in the recording.' })
     } catch (error) {
       // An abort is a cancel: back to idle, quietly. (After cancel() this
@@ -102,6 +126,7 @@ export function useDictation({ maxDurationSeconds = 300, maxAudioBytes, accepted
   const stop = useCallback(() => {
     const attempt = attemptRef.current
     if (!attempt?.recorder || attempt.recorder.state === 'inactive') return
+    attempt.stopRequested = true
     attempt.recorder.stop()
   }, [])
 
@@ -159,13 +184,47 @@ export function useDictation({ maxDurationSeconds = 300, maxAudioBytes, accepted
     recorder.ondataavailable = (event) => {
       if (event.data?.size > 0) attempt.chunks.push(event.data)
     }
-    recorder.onerror = () => finish(attempt, { error: 'Recording stopped unexpectedly. Try again.' })
-    recorder.onstop = () => {
+    // Runs once per attempt, however the recording ended.
+    const handleStopped = () => {
+      if (attempt.stopped) return
+      attempt.stopped = true
       attempt.durationSeconds = (Date.now() - attempt.startedAt) / 1000
       release(attempt)
       if (attempt.cancelled || attemptRef.current !== attempt) return
+      // A stop nobody asked for came from the browser or the device.
+      if (!attempt.stopRequested) attempt.interrupted = true
+      if (attempt.interrupted) {
+        if (attempt.chunks.length === 0) {
+          finish(attempt, { error: INTERRUPTED_EMPTY_MESSAGE })
+          return
+        }
+        callbacksRef.current.onError?.(INTERRUPTED_KEPT_MESSAGE)
+      }
       transcribe(attempt)
     }
+    // The browser or device ended the recording: keep what was captured.
+    const interrupt = () => {
+      if (attempt.stopped || attempt.cancelled || attemptRef.current !== attempt) return
+      attempt.interrupted = true
+      try {
+        if (recorder.state !== 'inactive') {
+          recorder.stop()
+        }
+      } catch {
+        // Already stopped.
+      }
+      // The recorder normally follows with its stop event (and the last
+      // chunk); if it does not, do not leave the button stuck on Recording.
+      if (!attempt.stopped) {
+        clearTimeout(attempt.stopFallback)
+        attempt.stopFallback = setTimeout(handleStopped, STOP_AFTER_ERROR_GRACE_MS)
+      }
+    }
+    recorder.onerror = interrupt
+    recorder.onstop = handleStopped
+    // The OS took the microphone back (screen off, another app, revoked
+    // permission). Stopping the track ourselves does not fire this.
+    attempt.stream.getTracks().forEach(track => track.addEventListener?.('ended', interrupt))
     attempt.startedAt = Date.now()
     recorder.start()
     setStatus('recording')
@@ -181,6 +240,7 @@ export function useDictation({ maxDurationSeconds = 300, maxAudioBytes, accepted
       attempt.limitTimer = setTimeout(() => {
         if (attemptRef.current !== attempt || recorder.state === 'inactive') return
         callbacksRef.current.onNotice?.(`Recording stopped at the ${maxDurationSeconds}-second limit.`)
+        attempt.stopRequested = true
         recorder.stop()
       }, maxDurationSeconds * 1000)
     }

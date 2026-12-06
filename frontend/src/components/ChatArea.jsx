@@ -677,8 +677,10 @@ const ChatArea = () => {
   // on (issue #1269) the finished draft is then sent through the same path as
   // Enter, so every send guard applies; a refused send leaves it in the box.
   // Only a successful, non-empty transcription reaches here: useDictation
-  // drops empty, failed and cancelled ones.
-  const insertDictation = (text) => {
+  // drops empty, failed and cancelled ones. A transcript of a recording the
+  // browser or device interrupted (issue #1276) is only inserted, never sent
+  // automatically: it may stop mid-sentence, so the user reviews it first.
+  const insertDictation = (text, { interrupted = false } = {}) => {
     const el = textareaRef.current
     // The textarea is the current draft; state may be a render behind it.
     const current = el ? el.value : inputValue
@@ -700,7 +702,7 @@ const ChatArea = () => {
       textareaRef.current.setSelectionRange(caret, caret)
       autoResizeTextarea()
     })
-    if (!autoSubmitDictation) {
+    if (!autoSubmitDictation || interrupted) {
       focusDraft()
       return
     }
