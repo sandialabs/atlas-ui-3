@@ -203,6 +203,21 @@ describe('dictation with automatic submission on', () => {
     await waitFor(() => expect(sendChatMessage).toHaveBeenCalledWith('Typed first dictated words', {}))
   })
 
+  it('only fills the draft when the recording was interrupted (issue #1276)', async () => {
+    stubFetch(transcript('cut off mid'))
+    const track = new EventTarget()
+    track.stop = vi.fn()
+    navigator.mediaDevices.getUserMedia.mockResolvedValue({ getTracks: () => [track] })
+    const textarea = renderChat()
+    fireEvent.click(screen.getByTestId('dictation-start'))
+    await screen.findByTestId('dictation-stop')
+    // The device takes the microphone back mid-recording.
+    act(() => { track.dispatchEvent(new Event('ended')) })
+    await waitFor(() => expect(textarea.value).toBe('cut off mid'))
+    expect(toast.error).toHaveBeenCalledWith(expect.stringMatching(/Recording was interrupted/))
+    expect(sendChatMessage).not.toHaveBeenCalled()
+  })
+
   it('sends nothing when no speech was detected', async () => {
     stubFetch(transcript('   '))
     const textarea = renderChat()

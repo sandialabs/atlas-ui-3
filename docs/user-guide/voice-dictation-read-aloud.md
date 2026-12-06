@@ -45,6 +45,22 @@ chat or opening another conversation while you are recording, or while a
 recording is being transcribed, cancels it, so what you said is not put into a
 different conversation's message box.
 
+### Dictating on a phone
+
+While the microphone is recording, Atlas asks the browser to keep the screen
+on, so a long recording is not cut off when the screen would normally dim and
+turn off. The screen goes back to its normal timeout as soon as recording
+stops. This only prevents the automatic timeout: pressing the power button or
+switching to another app can still stop the recording, and some browsers or
+battery-saving modes do not allow it, in which case recording works as before.
+
+If the browser or your device stops a recording part-way (for example the
+screen turned off or another app took the microphone), Atlas tells you so and
+transcribes what it captured up to that point. Check the text, which may stop
+mid-sentence: it is put in the message box but is never sent automatically,
+even with automatic submission on. If nothing had been captured yet, Atlas
+asks you to try again.
+
 If the microphone button says access is blocked, allow the microphone for
 the site in your browser's site settings (usually the icon at the left of
 the address bar) and try again.

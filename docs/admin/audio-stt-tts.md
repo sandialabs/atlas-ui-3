@@ -576,8 +576,21 @@ provider uses LiteLLM's own HTTP client and its redirect behavior.
   keeps the generated audio and shows **Play**; a second tap starts it
   without generating it again. This path is implemented from the documented
   browser behavior and has not been verified on an iOS device.
+- While recording, the browser is asked to keep the screen on with the
+  Screen Wake Lock API (`navigator.wakeLock.request('screen')`), so a phone's
+  screen timeout does not suspend the page mid-recording. This is
+  independent of `AUDIO_STT_PROVIDER`. The lock is released as soon as
+  recording stops, is cancelled or fails; it is requested again once if the
+  page is hidden and shown while still recording, and a refusal is not
+  retried. Browsers without the API, or that refuse it (battery saver, OS
+  policy), record as before. It is not a guarantee of background recording.
+- If the browser or device ends a recording on its own (the microphone track
+  ends or the recorder fails), the audio captured so far is still transcribed
+  and the user is told it was interrupted. Such a transcript is never sent
+  automatically, even with `autoSubmitDictation` on.
 - If a reverse proxy in front of Atlas sets a `Permissions-Policy` header,
-  it must allow `microphone=(self)`.
+  it must allow `microphone=(self)` and must not deny `screen-wake-lock`
+  (when it is denied, dictation still works but the screen may time out).
 - A proxy with a request body size limit must allow uploads of
   `AUDIO_STT_MAX_AUDIO_BYTES`.
 
