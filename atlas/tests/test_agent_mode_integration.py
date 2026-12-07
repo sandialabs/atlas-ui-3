@@ -18,6 +18,8 @@ from uuid import uuid4
 
 import pytest
 
+from atlas.domain.messages.message_time import strip_message_time
+
 # Ensure backend root is on path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -229,7 +231,8 @@ async def test_agent_steering_through_chat_service():
     assert resp["type"] == "chat_response"
     assert "Done after steering." in resp["message"]
     # The steering text reached the LLM as a user message on the second step.
-    assert "now also summarize" in llm.seen_user
+    # The steer reaches the model tagged with its send time (issue #1275).
+    assert "now also summarize" in [strip_message_time(u) for u in llm.seen_user]
     # The channel is released once the turn ends, so a later chat never steers
     # into a finished loop.
     assert channel.active is False

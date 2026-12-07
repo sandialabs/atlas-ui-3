@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from atlas.application.chat.preprocessors.message_builder import MessageBuilder
+from atlas.domain.messages.message_time import strip_message_time
 from atlas.domain.messages.models import Message, MessageRole
 from atlas.domain.sessions.models import Session
 from atlas.modules.config import ConfigManager
@@ -113,7 +114,8 @@ async def test_message_builder_includes_system_prompt(tmp_path):
 
     # Verify user message is second
     assert messages[1]["role"] == "user"
-    assert messages[1]["content"] == "Hello"
+    # Tagged with its send time (issue #1275); the user text follows the tag.
+    assert strip_message_time(messages[1]["content"]) == "Hello"
 
 
 @pytest.mark.asyncio
@@ -139,7 +141,7 @@ async def test_message_builder_without_system_prompt(tmp_path):
     # Verify no system prompt
     assert len(messages) == 1
     assert messages[0]["role"] == "user"
-    assert messages[0]["content"] == "Hello"
+    assert strip_message_time(messages[0]["content"]) == "Hello"
 
 
 @pytest.mark.asyncio
@@ -167,12 +169,9 @@ async def test_message_builder_custom_prompt_replaces_default(tmp_path):
 
     assert messages[0]["role"] == "system"
     # The custom text is preserved verbatim and leads the message (issue #153
-    # contract: the default template does not leak in). The current date/time
-    # is appended as runtime enrichment (issue #823).
-    assert messages[0]["content"].startswith("You are a pirate. Arr.")
-    # The default prompt must not appear at all.
-    assert "Default assistant" not in messages[0]["content"]
-    assert "Current Date & Time" in messages[0]["content"]
+    # contract: the default template does not leak in). Nothing is appended:
+    # the time rides on the user message so the prompt stays cacheable (#1275).
+    assert messages[0]["content"] == "You are a pirate. Arr."
 
 
 @pytest.mark.asyncio
@@ -246,11 +245,9 @@ async def test_custom_system_prompt_sent_to_llm():
         msgs = captured.get("messages")
         assert msgs, "LLM was not called or messages not captured"
         assert msgs[0]["role"] == "system"
-        # Custom text leads; default template text does not leak (issue #153). The
-        # current date/time is appended as runtime enrichment (issue #823).
-        assert msgs[0]["content"].startswith("You only speak in haiku.")
-        assert "Default for" not in msgs[0]["content"]
-        assert "Current Date & Time" in msgs[0]["content"]
+        # Custom text is sent verbatim; default template text does not leak
+        # (issue #153) and no timestamp is appended (issue #1275).
+        assert msgs[0]["content"] == "You only speak in haiku."
 
 
 @pytest.mark.asyncio

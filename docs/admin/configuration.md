@@ -1,6 +1,6 @@
 # Configuration Architecture
 
-Last updated: 2026-11-20
+Last updated: 2026-12-06
 
 The application uses a layered configuration system that loads settings from two primary sources in the following order of precedence:
 
@@ -303,35 +303,51 @@ VITE_WELCOME_MESSAGE="Choose a model to begin. Contact your administrator for he
 *   **Plain text.** The value is rendered as text, not HTML; any markup in it is displayed literally. Wrapping and styling match the default message.
 *   The resolved value is printed with the other branding variables in the `[atlas-ui-3] Vite build-time environment` log at the start of a frontend build.
 
-## System Prompt Time Injection (issue #823)
+## Time Injection (issues #823, #1275)
 
-The current date/time is appended to the rendered system prompt on every turn so the model
-knows what "now" is. When a meaningful gap has opened between turns, an explicit
-"approximately N minutes have elapsed since your previous prompt" note is appended too, so
-the model can reason about long pauses (a status may have resolved, a deadline may have
-passed). The gap is measured from the previous *user* message, so the figure reflects the
-time since the user last wrote, not the wall-clock between two assistant turns. This
-enrichment is applied to both the default system prompt and a user-supplied custom system
-prompt; it is runtime addition, not part of the prompt template, so existing templates are
-unchanged.
+Each user message sent to the model starts with a short tag giving the date and time that
+message was sent, for example:
+
+```
+<message_time>2026-12-06 14:30 UTC; about 45 minutes after the previous user message</message_time>
+
+What changed since this morning?
+```
+
+The latest user message is the current turn, so its tag tells the model what "now" is. When
+the gap since the previous user message meets `SYSTEM_PROMPT_TIME_REFRESH_MINUTES`, the tag
+also says how long it has been, so the model can reason about long pauses (a status may have
+resolved, a deadline may have passed).
 
 ```bash
+# Turn time injection off entirely (default true). When false the model gets no
+# date/time information from ATLAS.
+TIME_INJECTION_ENABLED=true
 # IANA timezone name for the displayed time (default UTC). Unknown names fall
 # back to UTC. No per-user timezone plumbing is required.
 SYSTEM_PROMPT_TIMEZONE=UTC
-# Append the elapsed-time note when the gap between this turn and the previous
-# user message meets/exceeds this many minutes (default 5; 0 disables the note
-# but still injects the current date/time).
+# Add the elapsed-time note when the gap between a user message and the
+# previous one meets/exceeds this many minutes (default 5; 0 drops the note
+# but still sends the date/time).
 SYSTEM_PROMPT_TIME_REFRESH_MINUTES=5
 ```
 
-- **Always on**: the current date/time is injected on every turn regardless of the refresh
-  setting; the refresh only gates the *elapsed-time note*.
-- **No session state**: the gap is derived from the conversation history's existing message
-  timestamps (which the conversation loader preserves across save/reload), so no extra
-  per-session tracking is required.
-- **Custom prompts**: a custom system prompt still fully replaces the default *template*
-  content (issue #153); the time/elapsed lines are appended after the custom text.
+- **The system prompt is never changed.** Until #1275 the time was appended to the system
+  prompt on every turn. Prompt caching (Anthropic, Bedrock, OpenAI) matches requests by
+  exact prefix, so a timestamp in the system prompt meant nothing after it could be read
+  from cache once turns were a minute apart. The default prompt, a custom prompt and the
+  team-prompt platform message are now sent exactly as written.
+- **Earlier turns stay cacheable.** Each tag is rendered from the message's stored
+  timestamp, never from the clock, so a message carries the same tag on every later turn
+  and the request prefix is byte-identical from one turn to the next. The stored
+  conversation history is not modified; the tag is added only to the outgoing request.
+- **Attachments**: when images or PDFs are attached inline, the tag sits at the start of
+  the message's text block.
+- **Searches use the user's words**: the tag is removed before the last user message is
+  used as a RAG query (and from the conversation sent to v1 HTTP RAG backends) and before
+  it is quoted in the tool-synthesis prompt.
+- **Names**: `SYSTEM_PROMPT_TIMEZONE` and `SYSTEM_PROMPT_TIME_REFRESH_MINUTES` keep their
+  pre-#1275 names, so existing deployments need no change.
 
 ## Security Configuration (CSP and Headers)
 

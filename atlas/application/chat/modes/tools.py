@@ -15,6 +15,7 @@ from atlas.domain.errors import (
     LLMBudgetExceededError,
     LLMMalformedToolCallError,
 )
+from atlas.domain.messages.message_time import strip_message_time
 from atlas.domain.messages.models import (
     AGENT_TOOL_DIGEST_KEY,
     Message,
@@ -593,7 +594,9 @@ class ToolsModeRunner:
                 and m.get("content")
                 and not is_team_prompt_message(m)
             ):
-                user_question = m["content"]
+                # Without the <message_time> tag (issue #1275): the
+                # synthesis prompt quotes the user's own words.
+                user_question = strip_message_time(m["content"])
                 break
 
         synthesis_messages = list(messages)

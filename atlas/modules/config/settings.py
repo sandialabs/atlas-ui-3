@@ -1476,18 +1476,27 @@ class AppSettings(BaseSettings):
     agent_reason_prompt_filename: str = "agent_reason_prompt.md"  # Filename for agent reason phase
     agent_observe_prompt_filename: str = "agent_observe_prompt.md"  # Filename for agent observe phase
 
-    # System prompt time injection (issue #823). The current date/time is
-    # appended to the rendered system prompt every turn so the model knows what
-    # "now" is. When the gap between turns exceeds the threshold below, an
-    # explicit elapsed-time note is appended too, so the model can reason about
-    # long pauses (a status may have resolved, a deadline may have passed).
+    # Time injection (issues #823, #1275). Each user message sent to the model
+    # is tagged with the time it was sent, so the latest one tells the model
+    # what "now" is. When the gap since the previous user message meets the
+    # threshold below, the tag also notes the elapsed time, so the model can
+    # reason about long pauses. The system prompt is never touched, so it stays
+    # cacheable. The SYSTEM_PROMPT_* names predate #1275 and are kept as is.
+    time_injection_enabled: bool = Field(
+        default=True,
+        description=(
+            "Tag each user message sent to the model with the date/time it was "
+            "sent (and the elapsed time after a long pause). False sends no "
+            "time information at all."
+        ),
+        validation_alias=AliasChoices("TIME_INJECTION_ENABLED"),
+    )
     system_prompt_timezone: str = Field(
         default="UTC",
         description=(
-            "IANA timezone name (e.g. UTC, America/Denver) used for the current "
-            "date/time injected into the system prompt. Unknown names fall back "
-            "to UTC. Defaults to server UTC; no per-user timezone plumbing is "
-            "required."
+            "IANA timezone name (e.g. UTC, America/Denver) used for the date/time "
+            "tag on user messages. Unknown names fall back to UTC. Defaults to "
+            "server UTC; no per-user timezone plumbing is required."
         ),
         validation_alias=AliasChoices("SYSTEM_PROMPT_TIMEZONE"),
     )
@@ -1495,10 +1504,9 @@ class AppSettings(BaseSettings):
         default=5,
         ge=0,
         description=(
-            "Append an explicit 'time since your previous prompt' note to the system "
-            "prompt when the gap between this turn and the previous user message "
-            "meets or exceeds this many minutes. 0 disables the note (the current "
-            "date/time is still injected)."
+            "Add an elapsed-time note to a user message's time tag when the gap "
+            "since the previous user message meets or exceeds this many minutes. "
+            "0 disables the note (the date/time is still injected)."
         ),
         validation_alias=AliasChoices("SYSTEM_PROMPT_TIME_REFRESH_MINUTES"),
     )

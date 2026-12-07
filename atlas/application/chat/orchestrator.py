@@ -816,6 +816,7 @@ class ChatOrchestrator:
                 agent_loop_strategy=kwargs.get("agent_loop_strategy"),
                 steering=steering,
                 compaction=self.turn_context.run_guard(session, model, user_email, auto_compact),
+                time_annotator=self.message_builder.time_annotator(),
             )
 
         # The tools branch applies tool authorization first, so the routing
