@@ -92,6 +92,23 @@ def test_strip_leaves_text_without_tag_alone():
     assert strip_message_time(None) is None
 
 
+@pytest.mark.parametrize("text", [
+    # A user quoting the tag mid-message.
+    "Parse this:\n<message_time>2026-08-21 14:30 UTC</message_time>\nthanks",
+    # A user-written tag at the start that is not in the ATLAS format.
+    "<message_time>yesterday</message_time>\n\nwhat happened?",
+    "<message_time>2026-08-21 14:30 UTC</message_time>and more on the same line",
+])
+def test_strip_preserves_user_authored_tags(text):
+    assert strip_message_time(text) == text
+
+
+def test_strip_removes_only_the_leading_atlas_tag():
+    user_text = "<message_time>2026-01-01 00:00 UTC</message_time>\n\nquoted by the user"
+    tagged = MessageTimeAnnotator("UTC", 5).annotate(user_text, T0)
+    assert strip_message_time(tagged) == user_text
+
+
 def test_strip_message_times_handles_blocks_and_does_not_mutate():
     tagged = MessageTimeAnnotator("UTC", 5).annotate("Hi", T0)
     messages = [
@@ -258,8 +275,12 @@ def test_elapsed_note_survives_compaction_of_previous_message():
     ))
     after = session.history.get_messages_for_llm(time_annotator=annotator)
     assert all("old" != m["content"] for m in after)
-    # The surviving message keeps its tag (the checkpoint block is folded in front).
-    assert after[0]["content"].endswith(tagged_new)
+    # The surviving message keeps its tag, still first, ahead of the folded
+    # checkpoint block, so stripping it leaves the block and the user text.
+    tag = tagged_new.split("\n\n", 1)[0]
+    assert after[0]["content"].startswith(tag + "\n\n")
+    assert after[0]["content"].endswith("\n\nnew")
+    assert strip_message_time(after[0]["content"]).startswith("[Context checkpoint:")
     # Without an annotator the output is exactly what it was before #1275.
     assert session.history.get_messages_for_llm()[0]["content"].endswith("\n\nnew")
 
@@ -267,3 +288,45 @@ def test_elapsed_note_survives_compaction_of_previous_message():
 def test_prompt_provider_output_is_unchanged(tmp_path):
     provider = PromptProvider(_config(tmp_path))
     assert provider.get_system_prompt(user_email="a@b.c") == "Assistant for a@b.c."
+
+
+def test_steering_message_reaches_the_model_with_its_later_bytes():
+    """A steer injected mid-run is tagged in the live request exactly as later
+    turns render it from history, so that request stays a cacheable prefix."""
+    from atlas.application.chat.agent.agentic_loop import _inject_steering
+    from atlas.application.chat.agent.protocols import AgentContext
+    from atlas.application.chat.agent.steering import SteeringChannel
+
+    annotator = MessageTimeAnnotator("UTC", 5)
+    session = Session(user_email="test@example.com")
+    session.history.add_message(
+        Message(role=MessageRole.USER, content="Start the task", timestamp=T0 - timedelta(minutes=10))
+    )
+    context = AgentContext(
+        session_id=session.id, user_email=session.user_email, files={},
+        history=session.history, time_annotator=annotator,
+    )
+    channel = SteeringChannel()
+    channel.queue.put_nowait("Also check the logs")
+    live = []
+    assert _inject_steering(channel, live, context, step=2) == 1
+
+    rendered = session.history.get_messages_for_llm(time_annotator=annotator)
+    assert live == [rendered[-1]]
+    assert live[0]["content"].startswith("<message_time>")
+    assert live[0]["content"].endswith("\n\nAlso check the logs")
+    assert session.history.messages[-1].content == "Also check the logs"
+
+
+def test_steering_without_annotator_is_sent_verbatim():
+    from atlas.application.chat.agent.agentic_loop import _inject_steering
+    from atlas.application.chat.agent.protocols import AgentContext
+    from atlas.application.chat.agent.steering import SteeringChannel
+
+    session = Session(user_email="test@example.com")
+    context = AgentContext(session_id=session.id, user_email=None, files={}, history=session.history)
+    channel = SteeringChannel()
+    channel.queue.put_nowait("plain")
+    live = []
+    _inject_steering(channel, live, context, step=1)
+    assert live == [{"role": "user", "content": "plain"}]

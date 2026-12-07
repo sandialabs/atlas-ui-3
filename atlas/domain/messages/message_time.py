@@ -32,9 +32,15 @@ logger = logging.getLogger(__name__)
 
 MESSAGE_TIME_TAG = "message_time"
 
-# One line, no "<" inside, so the strip pattern below can never run past the
-# closing tag into the user's own text.
-_TAG_PATTERN = re.compile(r"(?m)^<message_time>[^<\n]*</message_time>(?:\n\n|\n|$)")
+# Exactly the tag ``MessageTimeAnnotator`` writes, and only at the very start
+# of the content, where it always puts it. Anything else -- a user who typed a
+# ``<message_time>`` line of their own, anywhere in the message -- is left
+# alone.
+_TAG_PATTERN = re.compile(
+    r"\A<message_time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
+    r"(?: [^<\n;]*)?(?:; about \d+ minutes after the previous user message)?"
+    r"</message_time>(?:\n\n|\Z)"
+)
 
 
 def _resolve_zone(timezone_name: str) -> tzinfo:
@@ -96,10 +102,14 @@ class MessageTimeAnnotator:
 
 
 def strip_message_time(text: Any) -> Any:
-    """Remove ``<message_time>`` tags from ``text``; non-strings pass through."""
-    if not isinstance(text, str) or f"<{MESSAGE_TIME_TAG}>" not in text:
+    """Remove the leading ATLAS ``<message_time>`` tag from ``text``.
+
+    Only the tag :class:`MessageTimeAnnotator` prepends is removed; user text
+    is never touched. Non-strings pass through.
+    """
+    if not isinstance(text, str) or not text.startswith(f"<{MESSAGE_TIME_TAG}>"):
         return text
-    return _TAG_PATTERN.sub("", text)
+    return _TAG_PATTERN.sub("", text, count=1)
 
 
 def strip_message_times(messages: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:

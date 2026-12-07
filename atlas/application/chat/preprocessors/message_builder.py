@@ -103,8 +103,12 @@ class MessageBuilder:
         self.prompt_provider = prompt_provider
         self._config_manager = config_manager
 
-    def _time_annotator(self) -> Optional[MessageTimeAnnotator]:
-        """The user-message time tagger, or None when time injection is off."""
+    def time_annotator(self) -> Optional[MessageTimeAnnotator]:
+        """The user-message time tagger, or None when time injection is off.
+
+        Public so the agent loop can tag a steering message with the same
+        bytes later turns render for it (issue #1275).
+        """
         cm = self._config_manager
         if cm is None and self.prompt_provider is not None:
             cm = getattr(self.prompt_provider, "config_manager", None)
@@ -189,7 +193,7 @@ class MessageBuilder:
         # timestamps, never the clock, so earlier turns render the same bytes
         # every time and stay cacheable; the stored history is not modified.
         history_messages = session.history.get_messages_for_llm(
-            time_annotator=self._time_annotator()
+            time_annotator=self.time_annotator()
         )
         messages.extend(history_messages)
 

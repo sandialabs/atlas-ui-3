@@ -121,6 +121,7 @@ class AgentModeRunner:
         agent_loop_strategy: Optional[str] = None,
         steering: Optional[SteeringChannel] = None,
         compaction: Optional[Any] = None,
+        time_annotator: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Execute agent mode.
@@ -142,6 +143,8 @@ class AgentModeRunner:
                 while a loop is genuinely consuming it.
             compaction: Optional RunCompactionGuard (issue #877) that keeps
                 the run's working transcript inside the model's context.
+            time_annotator: Optional MessageTimeAnnotator (issue #1275) used to
+                tag steering messages the way later turns render them.
 
         Returns:
             Response dictionary
@@ -173,6 +176,7 @@ class AgentModeRunner:
             # agent already read still have to reach the closing message.
             citation_register=new_register(session.history.messages),
             compaction=compaction,
+            time_annotator=time_annotator,
         )
 
         # Artifact processor wrapper for handling tool results.

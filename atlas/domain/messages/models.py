@@ -220,6 +220,17 @@ class ConversationHistory:
         self.messages = self.messages[:cut_at]
         return removed
 
+    def last_user_timestamp(self) -> Optional[datetime]:
+        """Timestamp of the newest user message the model sees, or None.
+
+        Matches the "previous user message" ``get_messages_for_llm`` uses for
+        the elapsed-time note (display-only rows are skipped).
+        """
+        for msg in reversed(self.messages):
+            if msg.role == MessageRole.USER and msg.metadata.get("message_type") not in DISPLAY_ONLY_MESSAGE_TYPES:
+                return msg.timestamp
+        return None
+
     def get_messages_for_llm(
         self, time_annotator: Optional["MessageTimeAnnotator"] = None,
     ) -> List[Dict[str, str]]:
@@ -321,8 +332,6 @@ class ConversationHistory:
             if index <= covered_through:
                 continue
             content = msg.content
-            if is_user and time_annotator is not None:
-                content = time_annotator.annotate(content, sent_at, prior)
             if pending_block:
                 if msg.role == MessageRole.USER:
                     content = f"{pending_block}\n\n{content}" if content else pending_block
@@ -335,6 +344,11 @@ class ConversationHistory:
             if citation_line and index == citation_index:
                 content = f"{content}\n\n{citation_line}" if content else citation_line
             content = append_canvas_block(content, canvas_by_index.get(index))
+            if is_user and time_annotator is not None:
+                # Always the very first thing in the message (ahead of a folded
+                # checkpoint block), so strip_message_time only ever needs to
+                # look at the start of the content.
+                content = time_annotator.annotate(content, sent_at, prior)
             out.append({"role": msg.role.value, "content": content})
         if pending_block:
             out.append({"role": MessageRole.USER.value, "content": pending_block})

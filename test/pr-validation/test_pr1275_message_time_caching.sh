@@ -9,7 +9,8 @@
 #   gap the tag includes the elapsed-time note; earlier user messages keep tags.
 # - The whole previous request is a byte-identical prefix of the next request.
 # - TIME_INJECTION_ENABLED=false sends no time tag at all.
-# - Unit tests: atlas/tests/test_message_time.py and the prompt-layout suites.
+# - Unit tests: atlas/tests/test_message_time.py and the prompt-layout suites,
+#   then the full backend suite.
 
 set -uo pipefail
 
@@ -104,6 +105,12 @@ python -m pytest atlas/tests/test_message_time.py atlas/tests/test_system_prompt
     atlas/tests/test_team_prompt_precedence.py -q -p no:cacheprovider >"$SCRATCH_DIR/pytest.log" 2>&1 || rc=$?
 [ $rc -ne 0 ] && tail -20 "$SCRATCH_DIR/pytest.log"
 print_result $rc "unit tests: message time, system prompt loading, team prompt layout"
+
+# Backend suite (test/pr-validation/README.md: final validation step).
+rc=0
+./test/run_tests.sh backend >"$SCRATCH_DIR/backend.log" 2>&1 || rc=$?
+[ $rc -ne 0 ] && tail -30 "$SCRATCH_DIR/backend.log"
+print_result $rc "backend test suite (./test/run_tests.sh backend)"
 
 echo ""
 echo "=========================================="
