@@ -33,9 +33,11 @@ del _Path, _dotenv_values, _dotenv_loading_disabled, _env_path, _env_values, _su
 # Standard imports follow - must come after LiteLLM logging suppression above
 # ruff: noqa: E402
 import asyncio
+import contextvars
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -992,6 +994,15 @@ RESUME_SESSION_PARAM = "resume_session"
 # conversation a session carries is stored. A store that does not answer counts
 # as "stored" (fail closed).
 _STORE_LOOKUP_TIMEOUT_SECONDS = 5.0
+# The lookup runs on its own small pool, not the loop's default executor: a
+# lookup that outlives its wait keeps its thread (and pooled connection), so a
+# store that hangs parks at most this many per process and does not stall other
+# ``to_thread`` work. A lookup still queued when its caller times out is
+# cancelled and never starts.
+_STORE_LOOKUP_MAX_THREADS = 4
+_STORE_LOOKUP_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_STORE_LOOKUP_MAX_THREADS, thread_name_prefix="atlas-resume-lookup"
+)
 
 
 async def _conversation_may_be_stored(chat_service, conversation_id) -> bool:
@@ -1014,7 +1025,10 @@ async def _conversation_may_be_stored(chat_service, conversation_id) -> bool:
         # Synchronous store query: keep it off the event loop, and do not let a
         # hung store hold the handshake (the thread itself cannot be cancelled).
         found = await asyncio.wait_for(
-            asyncio.to_thread(lookup, str(conversation_id)), _STORE_LOOKUP_TIMEOUT_SECONDS
+            asyncio.get_running_loop().run_in_executor(
+                _STORE_LOOKUP_EXECUTOR, contextvars.copy_context().run, lookup, str(conversation_id)
+            ),
+            _STORE_LOOKUP_TIMEOUT_SECONDS,
         )
         return found is not None
     except asyncio.TimeoutError:
