@@ -160,13 +160,16 @@ The wire contract for `chat` frames after a resume follows from that:
 - The store lookup waits at most 5 seconds, then the conversation counts as
   stored. Each server process runs at most 4 lookups at a time on a thread
   pool of their own; further lookups queue, and one still queued when its 5
-  seconds are over is not run. A lookup that outlives its wait keeps its
+  seconds are over does not query the store. At most 64 lookups are running
+  or queued per process: a resume past that is not queued and counts the
+  conversation as stored right away. A lookup that outlives its wait keeps its
   thread, and the pooled database connection it may hold, until the store
   call returns. A database that hangs while clients reconnect therefore parks
   at most 4 lookup threads per process, and those lookups no longer take
   threads from the pool the rest of the process uses for `asyncio.to_thread`
   work. While all 4 are parked, later resumes on that process wait the 5
-  seconds and count the conversation as stored.
+  seconds, or none once 64 are running or queued, and count the conversation as
+  stored.
 - An off-record (incognito) session is guarded the same way. The shared store
   never holds its messages, so it resumes with an empty history already.
 - The decision is part of the adopted snapshot. There is no per-frame state, so
