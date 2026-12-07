@@ -998,7 +998,8 @@ _STORE_LOOKUP_TIMEOUT_SECONDS = 5.0
 # lookup that outlives its wait keeps its thread (and pooled connection), so a
 # store that hangs parks at most this many per process and does not stall other
 # ``to_thread`` work. A lookup still queued when its caller times out is
-# cancelled and never starts.
+# cancelled and never starts. The pool lives as long as the process and is
+# deliberately never shut down.
 _STORE_LOOKUP_MAX_THREADS = 4
 _STORE_LOOKUP_EXECUTOR = ThreadPoolExecutor(
     max_workers=_STORE_LOOKUP_MAX_THREADS, thread_name_prefix="atlas-resume-lookup"

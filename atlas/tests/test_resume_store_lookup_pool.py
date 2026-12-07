@@ -55,14 +55,14 @@ def test_a_hung_store_parks_only_the_lookup_pool(monkeypatch, lookup_pool):
         finally:
             release.set()
 
-    answers, other_work, parked = asyncio.run(keep_reconnecting())
-    lookup_pool.shutdown(wait=True)
+    answers, other_work, started_while_hung = asyncio.run(keep_reconnecting())
 
     assert answers == [True] * (pool * 9)
     assert other_work == "ran"
-    assert parked == pool
-    # A lookup still queued when its caller timed out never reached the store.
-    assert len(started) == pool
+    assert started_while_hung == pool
+
+    lookup_pool.shutdown(wait=True)
+    assert len(started) == pool, "a lookup whose caller had timed out ran once the store was released"
 
 
 def test_a_burst_against_a_store_that_answers_is_answered_in_turn(lookup_pool):
