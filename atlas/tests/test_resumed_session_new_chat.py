@@ -20,7 +20,6 @@ model loop is replaced).
 """
 
 import asyncio
-import time
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -134,27 +133,41 @@ def _connect(session):
     )
 
 
-def _wait(predicate, seconds=10.0):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.02)
-    return False
-
-
 def _send(ws, w, content, expected_turns, **frame):
-    """Send a chat and read until its run has ended (bounded), so the next frame
-    does not race the turn's commit."""
+    """Wait for this turn's completion before sending another frame or closing."""
     ws.send_json({"type": "chat", "content": content, "model": "m", "save_mode": "server", **frame})
+    run_id = None
     for _ in range(200):
         reply = ws.receive_json()
         if reply.get("type") == "error":
-            break
-        run = reply.get("run") if reply.get("type") == "run_status" else None
-        if run and run.get("status") in ("completed", "failed", "cancelled"):
-            break
-    assert len(w.seen) >= expected_turns, "the turn never started"
+            pytest.fail(f"Chat {content!r} failed: {reply}")
+        if reply.get("type") == "run_started":
+            run_id = reply["run_id"]
+        if reply.get("type") != "run_status" or run_id is None:
+            continue
+        run = reply["run"]
+        # Status updates can be queued from earlier runs on this socket.
+        if run["run_id"] == run_id and run["status"] in ("completed", "failed", "cancelled"):
+            assert run["status"] == "completed", run
+            assert len(w.seen) == expected_turns
+            return
+    pytest.fail(f"No terminal status for chat {content!r} (run {run_id})")
+
+
+def test_send_ignores_other_runs_terminal_status():
+    ws = MagicMock()
+    w = _Wired(None, None, [])
+
+    def receive():
+        yield {"type": "run_status", "run": {"run_id": "previous", "status": "completed"}}
+        yield {"type": "run_started", "run_id": "current"}
+        yield {"type": "run_status", "run": {"run_id": "other", "status": "completed"}}
+        w.seen.append({})
+        yield {"type": "run_status", "run": {"run_id": "current", "status": "completed"}}
+
+    ws.receive_json.side_effect = receive()
+    _send(ws, w, "hello", 1)
+    assert ws.receive_json.call_count == 4
 
 
 def _saved_ids(w):
@@ -250,10 +263,8 @@ def test_off_record_then_saved_starts_empty(wired):
     previous = _previous(wired.repo, history=["old question"])
     with _connect(previous) as ws:
         assert ws.receive_json()["resumed"] is True
-        ws.send_json({"type": "chat", "content": "secret", "model": "m",
-                      "save_mode": "none", "incognito": True})
-        assert _wait(lambda: len(wired.seen) >= 1)
-        time.sleep(0.5)
+        _send(ws, wired, "secret", 1, save_mode="none", incognito=True)
+        assert wired.store.saved == []
         _send(ws, wired, "kept", 2)
     assert wired.seen[1]["conversation"] not in (None, OLD)
     assert wired.store.saved, "the new conversation was not saved"
