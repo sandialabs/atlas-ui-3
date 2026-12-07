@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Offline checks of the Helm chart in deploy/helm.
+
+Runs ``helm lint --strict`` and ``helm template`` (no cluster is contacted)
+over the configurations operators are expected to use -- defaults, the
+examples/ files, external PostgreSQL/Redis, ingress, OpenShift, nginx,
+autoscaling, persistence and secrets from an existing Secret -- and asserts
+the properties the chart promises: pinned images, restricted security
+contexts, probes and limits on every container, secrets only in Secrets,
+shared state wired the same way as deploy/kubernetes, and refusal to render a
+multi-replica deployment without shared state.
+
+Set ATLAS_HELM_DRY_RUN_CONTEXT=<kube context> (and optionally
+ATLAS_HELM_DRY_RUN_NAMESPACE) to also validate every render with
+``kubectl apply --dry-run=server`` against that cluster; nothing is created.
+
+Run by test/helm_render_checks.sh (CI, on the host: the hermetic test image
+has no helm). Needs python3 with PyYAML and helm 3.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+CHART = ROOT / "deploy" / "helm"
+EXAMPLES = CHART / "examples"
+RELEASE = "rel"
+FULL = f"{RELEASE}-atlas"
+WORKLOAD_KINDS = ("Deployment", "StatefulSet")
+SECRET_SUFFIXES = ("_KEY", "_SECRET", "_PASSWORD", "_TOKEN", "_SALT")
+
+results: List[tuple] = []
+
+
+def check(name: str) -> Callable:
+    def wrap(fn: Callable) -> Callable:
+        try:
+            fn()
+            results.append((name, True, ""))
+            print(f"PASSED: {name}")
+        except (AssertionError, KeyError, IndexError, ValueError, TypeError, StopIteration) as exc:
+            results.append((name, False, repr(exc)))
+            print(f"FAILED: {name}: {exc!r}")
+        return fn
+    return wrap
+
+
+def helm(args: List[str], expect_ok: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(["helm", *args], capture_output=True, text=True)
+    if expect_ok and proc.returncode != 0:
+        raise ValueError(f"helm {' '.join(args)} failed:\n{proc.stderr}")
+    return proc
+
+
+def set_args(values: Optional[Dict[str, str]], files: Optional[List[Path]]) -> List[str]:
+    args: List[str] = []
+    for f in files or []:
+        args += ["-f", str(f)]
+    for key, value in (values or {}).items():
+        args += ["--set-string" if isinstance(value, str) else "--set", f"{key}={value}"]
+    return args
+
+
+def render(values: Optional[Dict[str, str]] = None, files: Optional[List[Path]] = None,
+           api_versions: Optional[List[str]] = None) -> List[dict]:
+    extra = set_args(values, files)
+    for api in api_versions or []:
+        extra += ["--api-versions", api]
+    out = helm(["template", RELEASE, str(CHART), "--namespace", "atlas", *extra]).stdout
+    docs = [d for d in yaml.safe_load_all(out) if d]
+    dry_run(out)
+    return docs
+
+
+def render_fails(values: Dict[str, str], message: str) -> None:
+    proc = helm(["template", RELEASE, str(CHART), *set_args(values, None)], expect_ok=False)
+    assert proc.returncode != 0, f"render with {values} should have failed"
+    assert message in proc.stderr, f"expected {message!r} in: {proc.stderr}"
+
+
+def dry_run(manifest: str) -> None:
+    context = os.environ.get("ATLAS_HELM_DRY_RUN_CONTEXT")
+    if not context:
+        return
+    namespace = os.environ.get("ATLAS_HELM_DRY_RUN_NAMESPACE", "default")
+    # Server-side dry run validates against the cluster's schemas. OpenShift
+    # kinds are skipped on clusters that do not serve them.
+    docs = [d for d in yaml.safe_load_all(manifest) if d]
+    keep = [d for d in docs if d["apiVersion"].split("/")[0] not in ("route.openshift.io", "image.openshift.io")]
+    proc = subprocess.run(
+        ["kubectl", "--context", context, "-n", namespace, "apply", "--dry-run=server", "-f", "-"],
+        input=yaml.safe_dump_all(keep), capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise ValueError(f"kubectl dry-run failed:\n{proc.stderr}")
+
+
+def values_file(values: dict) -> Path:
+    """Write values to a temporary file (for content --set cannot express)."""
+    handle = tempfile.NamedTemporaryFile("w", suffix=".yaml", prefix="helm-values-", delete=False)
+    with handle:
+        yaml.safe_dump(values, handle)
+    return Path(handle.name)
+
+
+def of_kind(docs: List[dict], kind: str) -> List[dict]:
+    return [d for d in docs if d["kind"] == kind]
+
+
+def named(docs: List[dict], kind: str, name: str) -> dict:
+    return next(d for d in docs if d["kind"] == kind and d["metadata"]["name"] == name)
+
+
+def pod_specs(docs: List[dict]) -> List[dict]:
+    specs = [d["spec"]["template"]["spec"] for d in docs if d["kind"] in WORKLOAD_KINDS]
+    specs += [d["spec"] for d in of_kind(docs, "Pod")]
+    return specs
+
+
+def containers(spec: dict) -> List[dict]:
+    return list(spec.get("initContainers", [])) + list(spec["containers"])
+
+
+def api_deployment(docs: List[dict]) -> dict:
+    return named(docs, "Deployment", f"{FULL}")
+
+
+def api_env(docs: List[dict]) -> Dict[str, dict]:
+    container = next(c for c in api_deployment(docs)["spec"]["template"]["spec"]["containers"] if c["name"] == "atlas")
+    return {e["name"]: e for e in container.get("env", [])}
+
+
+def env_configmap(docs: List[dict]) -> Dict[str, str]:
+    return named(docs, "ConfigMap", f"{FULL}-env")["data"]
+
+
+def assert_common(docs: List[dict], openshift: bool = False) -> None:
+    """Properties every supported configuration must have."""
+    for spec in pod_specs(docs):
+        psc = spec.get("securityContext", {})
+        assert psc.get("runAsNonRoot") is True, f"pod without runAsNonRoot: {spec['containers'][0]['name']}"
+        assert psc.get("seccompProfile", {}).get("type") == "RuntimeDefault"
+        if openshift:
+            for field in ("runAsUser", "runAsGroup", "fsGroup"):
+                assert field not in psc, f"OpenShift render pins {field}"
+        assert spec.get("automountServiceAccountToken") is False
+        for c in containers(spec):
+            image = c["image"]
+            assert not image.endswith(":latest") and (":" in image.rsplit("/", 1)[-1] or "@" in image), image
+            sc = c.get("securityContext", {})
+            assert sc.get("allowPrivilegeEscalation") is False, c["name"]
+            assert sc.get("capabilities", {}).get("drop") == ["ALL"], c["name"]
+            assert c.get("resources", {}).get("limits", {}).get("memory"), f"no memory limit: {c['name']}"
+    for d in docs:
+        if d["kind"] in WORKLOAD_KINDS:
+            for c in d["spec"]["template"]["spec"]["containers"]:
+                assert "readinessProbe" in c and "livenessProbe" in c, f"probes missing: {c['name']}"
+    data = env_configmap(docs)
+    for key, value in data.items():
+        assert value != "", f"empty env value rendered: {key}"
+        assert not key.endswith(SECRET_SUFFIXES), f"secret-looking key in ConfigMap: {key}"
+    assert data["ATLAS_HOST"] == "0.0.0.0"
+
+
+@check("helm lint --strict passes for defaults and every example")
+def _lint() -> None:
+    helm(["lint", "--strict", str(CHART)])
+    for example in sorted(EXAMPLES.glob("*.yaml")):
+        helm(["lint", "--strict", str(CHART), "-f", str(example)])
+
+
+@check("defaults: one replica, bundled PostgreSQL + Redis, migrations, generated secrets")
+def _defaults() -> None:
+    docs = render()
+    assert_common(docs)
+    dep = api_deployment(docs)
+    assert dep["spec"]["replicas"] == 1
+    spec = dep["spec"]["template"]["spec"]
+    assert [c["name"] for c in spec["initContainers"]] == ["migrate"]
+    assert spec["initContainers"][0]["command"][-1] == "atlas.modules.chat_history.schema_migration"
+    env = api_env(docs)
+    assert env["CHAT_HISTORY_DB_URL"]["value"].startswith("postgresql://atlas:$(DB_PASSWORD)@rel-atlas-postgresql:5432/")
+    assert env["REDIS_URL"]["value"] == "redis://:$(REDIS_PASSWORD)@rel-atlas-redis:6379/0"
+    for key in ("MCP_TOKEN_ENCRYPTION_KEY", "CAPABILITY_TOKEN_SECRET", "PROXY_SECRET"):
+        assert env[key]["valueFrom"]["secretKeyRef"]["name"] == f"{FULL}", key
+    secret = named(docs, "Secret", f"{FULL}")
+    assert {"MCP_TOKEN_ENCRYPTION_KEY", "CAPABILITY_TOKEN_SECRET", "PROXY_SECRET",
+            "POSTGRES_PASSWORD", "REDIS_PASSWORD"} <= set(secret["data"])
+    cm = env_configmap(docs)
+    assert cm["SESSION_REPOSITORY_TYPE"] == "redis"
+    assert cm["APP_CONFIG_DIR"] == "/app/config"
+    assert cm["MCP_TOKEN_STORAGE_DIR"].startswith("/data")
+    assert "CHAT_HISTORY_DB_URL" not in cm and "REDIS_URL" not in cm
+    assert of_kind(docs, "StatefulSet") and named(docs, "Service", f"{FULL}-redis")
+    assert not of_kind(docs, "Ingress") and not of_kind(docs, "PodDisruptionBudget")
+    # Config files are mounted with subdirectories preserved.
+    vol = next(v for v in spec["volumes"] if v["name"] == "config")
+    paths = {i["path"] for i in vol["configMap"]["items"]}
+    assert {"llmconfig.yml", "mcp.json", "rag-sources.json", "personas/general-assistant.md"} <= paths
+
+
+@check("standalone off: no PostgreSQL/Redis, no migrations, heartbeat-only gating of shared state")
+def _no_companions() -> None:
+    docs = render({"postgresql.enabled": False, "redis.enabled": False})
+    assert_common(docs)
+    assert not of_kind(docs, "StatefulSet")
+    spec = api_deployment(docs)["spec"]["template"]["spec"]
+    assert "initContainers" not in spec
+    env = api_env(docs)
+    assert "CHAT_HISTORY_DB_URL" not in env and "REDIS_URL" not in env
+    assert "SESSION_REPOSITORY_TYPE" not in env_configmap(docs)
+    probe = spec["containers"][0]["startupProbe"]["exec"]["command"][-1]
+    assert "chat_history" not in probe and "session_store" not in probe
+
+
+@check("external database/redis from URL values land in the chart Secret, not the ConfigMap")
+def _external_urls() -> None:
+    docs = render({
+        "postgresql.enabled": False, "redis.enabled": False,
+        "externalDatabase.url": "postgresql://u:p@db.example.com:5432/atlas",
+        "externalRedis.url": "rediss://:p@redis.example.com:6380/0",
+        "replicaCount": 3, "env.USE_MOCK_S3": "false",
+    })
+    assert_common(docs)
+    env = api_env(docs)
+    assert env["CHAT_HISTORY_DB_URL"]["valueFrom"]["secretKeyRef"]["key"] == "CHAT_HISTORY_DB_URL"
+    assert env["REDIS_URL"]["valueFrom"]["secretKeyRef"]["key"] == "REDIS_URL"
+    secret = named(docs, "Secret", f"{FULL}")
+    assert "CHAT_HISTORY_DB_URL" in secret["data"] and "REDIS_URL" in secret["data"]
+    rendered = yaml.safe_dump(env_configmap(docs))
+    assert "db.example.com" not in rendered and "redis.example.com" not in rendered
+    assert named(docs, "PodDisruptionBudget", f"{FULL}")["spec"]["maxUnavailable"] == 1
+    assert api_deployment(docs)["spec"]["replicas"] == 3
+
+
+@check("examples/values-production.yaml: 3 replicas, existing Secret, OIDC, ingress TLS, network policy")
+def _production() -> None:
+    docs = render(files=[EXAMPLES / "values-production.yaml"])
+    assert_common(docs)
+    assert not of_kind(docs, "StatefulSet")
+    env = api_env(docs)
+    for key in ("CHAT_HISTORY_DB_URL", "REDIS_URL", "OIDC_CLIENT_SECRET", "MCP_TOKEN_ENCRYPTION_KEY"):
+        assert env[key]["valueFrom"]["secretKeyRef"]["name"] == "atlas-credentials", key
+    assert not of_kind(docs, "Secret"), "chart must not create a Secret when everything comes from existingSecret"
+    cm = env_configmap(docs)
+    assert cm["OIDC_REDIRECT_URI"] == "https://atlas.example.com/auth/oidc/callback"
+    assert cm["BACKEND_PUBLIC_URL"] == "https://atlas.example.com"
+    ing = named(docs, "Ingress", f"{FULL}")
+    assert ing["spec"]["tls"][0]["secretName"] == "atlas-tls"
+    assert ing["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"] == f"{FULL}"
+    assert of_kind(docs, "NetworkPolicy")
+    assert "initContainers" in api_deployment(docs)["spec"]["template"]["spec"]
+
+
+@check("examples/values-openshift.yaml: Route, ImageStream trigger, no pinned UIDs")
+def _openshift() -> None:
+    docs = render(files=[EXAMPLES / "values-openshift.yaml"])
+    assert_common(docs, openshift=True)
+    route = named(docs, "Route", f"{FULL}")
+    assert route["spec"]["tls"]["termination"] == "edge"
+    assert route["spec"]["to"]["name"] == f"{FULL}"
+    assert named(docs, "ImageStream", f"{FULL}")
+    dep = api_deployment(docs)
+    assert "image.openshift.io/triggers" in dep["metadata"]["annotations"]
+    assert env_configmap(docs)["BACKEND_PUBLIC_URL"] == "https://atlas.apps.cluster.example.com"
+
+
+@check("examples/values-dev.yaml renders")
+def _dev() -> None:
+    docs = render(files=[EXAMPLES / "values-dev.yaml"])
+    assert_common(docs)
+    sts = of_kind(docs, "StatefulSet")[0]
+    assert "volumeClaimTemplates" not in sts["spec"]
+
+
+@check("secrets.values and existingSecretKeys become one secretKeyRef each")
+def _secrets() -> None:
+    docs = render({
+        "secrets.values.OPENAI_API_KEY": "sk-test-value",
+        "secrets.existingSecret": "vault-synced",
+        "secrets.existingSecretKeys[0]": "ANTHROPIC_API_KEY",
+        "secrets.existingSecretKeys[1]": "MCP_TOKEN_ENCRYPTION_KEY",
+    })
+    assert_common(docs)
+    env = api_env(docs)
+    assert env["OPENAI_API_KEY"]["valueFrom"]["secretKeyRef"]["name"] == f"{FULL}"
+    assert env["ANTHROPIC_API_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "vault-synced"
+    assert env["MCP_TOKEN_ENCRYPTION_KEY"]["valueFrom"]["secretKeyRef"]["name"] == "vault-synced"
+    secret = named(docs, "Secret", f"{FULL}")
+    assert "MCP_TOKEN_ENCRYPTION_KEY" not in secret["data"], "generated key must yield to the existing Secret"
+    assert "sk-test-value" not in yaml.safe_dump(env_configmap(docs))
+
+
+@check("nginx proxy + ingress + network policy: traffic goes ingress -> nginx -> ATLAS")
+def _nginx() -> None:
+    docs = render({"nginx.enabled": True, "ingress.enabled": True, "networkPolicy.enabled": True})
+    assert_common(docs)
+    ing = named(docs, "Ingress", f"{FULL}")
+    assert ing["spec"]["rules"][0]["http"]["paths"][0]["backend"]["service"]["name"] == f"{FULL}-nginx"
+    conf = named(docs, "ConfigMap", f"{FULL}-nginx")["data"]["default.conf"]
+    assert "proxy_set_header Upgrade $http_upgrade" in conf and f"server {RELEASE}-atlas:8000" in conf
+    api_policy = named(docs, "NetworkPolicy", f"{FULL}")
+    sources = api_policy["spec"]["ingress"][0]["from"]
+    assert any(s.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component") == "proxy" for s in sources)
+    db_policy = named(docs, "NetworkPolicy", f"{FULL}-database")
+    assert db_policy["spec"]["ingress"][0]["from"][0]["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "api"
+
+
+@check("autoscaling, persistence and config overrides")
+def _hpa_persistence() -> None:
+    docs = render({
+        "autoscaling.enabled": True, "env.USE_MOCK_S3": "false",
+        "persistence.runtime.enabled": True, "persistence.runtime.accessModes[0]": "ReadWriteMany",
+        "persistence.data.enabled": True, "persistence.data.existingClaim": "atlas-data",
+    }, files=[values_file({"config": {"files": {
+        "messages.txt": "Scheduled maintenance Friday",
+        "mcp.json": '{"demo": {"url": "http://mcp.example.com/mcp", "groups": ["users"]}}',
+    }}})])
+    assert_common(docs)
+    assert "replicas" not in api_deployment(docs)["spec"]
+    assert named(docs, "HorizontalPodAutoscaler", f"{FULL}")["spec"]["minReplicas"] == 2
+    pvcs = {p["metadata"]["name"]: p for p in of_kind(docs, "PersistentVolumeClaim")}
+    assert set(pvcs) == {f"{FULL}-runtime"}, pvcs.keys()
+    assert pvcs[f"{FULL}-runtime"]["spec"]["accessModes"] == ["ReadWriteMany"]
+    volumes = {v["name"]: v for v in api_deployment(docs)["spec"]["template"]["spec"]["volumes"]}
+    assert volumes["data"]["persistentVolumeClaim"]["claimName"] == "atlas-data"
+    data = named(docs, "ConfigMap", f"{FULL}-config")["data"]
+    assert data["messages.txt"] == "Scheduled maintenance Friday"
+    assert "mcp.example.com" in data["mcp.json"]
+
+
+@check("existing ConfigMap replaces the chart config files")
+def _existing_configmap() -> None:
+    docs = render({"config.existingConfigMap": "my-atlas-config"})
+    assert not [d for d in of_kind(docs, "ConfigMap") if d["metadata"]["name"] == f"{FULL}-config"]
+    volumes = {v["name"]: v for v in api_deployment(docs)["spec"]["template"]["spec"]["volumes"]}
+    assert volumes["config"]["configMap"]["name"] == "my-atlas-config"
+
+
+@check("chart refuses multi-replica renders without shared state, and conflicting settings")
+def _guards() -> None:
+    render_fails({"replicaCount": 2, "redis.enabled": False, "env.USE_MOCK_S3": "false"}, "shared session store")
+    render_fails({"replicaCount": 2, "postgresql.enabled": False, "env.USE_MOCK_S3": "false"}, "needs PostgreSQL")
+    render_fails({"replicaCount": 2}, "real S3 storage")
+    render_fails({"autoscaling.enabled": True}, "real S3 storage")
+    render_fails({"externalDatabase.url": "postgresql://x"}, "either postgresql.enabled or externalDatabase")
+    render_fails({"externalRedis.url": "redis://x"}, "either redis.enabled or externalRedis")
+    render_fails({"secrets.values.OPENAI_API_KEY": "x", "env.OPENAI_API_KEY": "x"}, "keep secrets out of env")
+    render_fails({"secrets.generate": False}, "MCP_TOKEN_ENCRYPTION_KEY")
+
+
+def main() -> int:
+    total = len(results)
+    failed = [r for r in results if not r[1]]
+    print(f"\n{total - len(failed)}/{total} Helm chart checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

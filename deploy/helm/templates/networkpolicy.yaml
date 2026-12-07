@@ -1,0 +1,80 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $port := .Values.service.port }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "atlas.fullname" . }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "api") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "atlas.selectorLabels" (dict "ctx" . "component" "api") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    # Without nginx and networkPolicy.ingressFrom, any source may reach the
+    # ATLAS port (and only that port).
+    - ports:
+        - port: {{ $port }}
+          protocol: TCP
+      {{- if or .Values.nginx.enabled .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- if .Values.nginx.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "atlas.selectorLabels" (dict "ctx" . "component" "proxy") | nindent 14 }}
+        {{- end }}
+        {{- if .Values.tests.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "atlas.selectorLabels" (dict "ctx" . "component" "test") | nindent 14 }}
+        {{- end }}
+        {{- with .Values.networkPolicy.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+{{- range $component := list "database" "session-store" }}
+{{- if or (and (eq $component "database") $.Values.postgresql.enabled) (and (eq $component "session-store") $.Values.redis.enabled) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "atlas.fullname" $ }}-{{ $component }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" $ "component" $component) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "atlas.selectorLabels" (dict "ctx" $ "component" $component) | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    # Only the ATLAS pods (API and migrate init container).
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "atlas.selectorLabels" (dict "ctx" $ "component" "api") | nindent 14 }}
+{{- end }}
+{{- end }}
+{{- if .Values.nginx.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "atlas.nginx.fullname" . }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "proxy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "atlas.selectorLabels" (dict "ctx" . "component" "proxy") | nindent 6 }}
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: {{ .Values.nginx.port }}
+          protocol: TCP
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,166 @@
+# Deploying ATLAS with Helm
+
+Last updated: 2026-12-07
+
+The Helm chart in [`deploy/helm/`](../../deploy/helm/) deploys ATLAS to
+Kubernetes or OpenShift. It is the configurable, general-purpose way to run
+ATLAS in a cluster; [`deploy/kubernetes/`](kubernetes-staging.md) remains the
+fixed three-replica staging overlay used to validate multi-replica behavior.
+Both use the same image, probes, migration init container and shared-state
+layout.
+
+## What the chart deploys
+
+| Resource | When | Notes |
+|----------|------|-------|
+| ATLAS Deployment + Service | always | The API also serves the web UI on one port (8000). One `migrate` init container per pod runs Alembic under a PostgreSQL advisory lock. |
+| ConfigMap `<release>-atlas-env` | always | Every non-secret setting from `values.yaml` `env`. |
+| ConfigMap `<release>-atlas-config` | `config.enabled` | Config files mounted read-only at `APP_CONFIG_DIR` (`/app/config`). |
+| Secret `<release>-atlas` | when the chart holds any secret | `secrets.values`, generated keys, bundled database/Redis passwords. Kept on uninstall. |
+| PostgreSQL StatefulSet + Service | `postgresql.enabled` (default) | Single instance, `postgres:16-alpine` pinned by digest, 8Gi volume. |
+| Redis Deployment + Service | `redis.enabled` (default) | Single instance, password protected, no persistence, `noeviction`. |
+| Ingress / Route / ImageStream | `ingress.enabled` / `openshift.route.enabled` / `openshift.imageStream.enabled` | |
+| HPA, PodDisruptionBudget | `autoscaling.enabled`; PDB with more than one replica | |
+| NetworkPolicies | `networkPolicy.enabled` | PostgreSQL/Redis reachable only from ATLAS pods. |
+| nginx proxy | `nginx.enabled` | Optional; most clusters do not need it. |
+| `helm test` Pod | `tests.enabled` | Calls `/api/heartbeat` and `/api/health` through the Service. |
+
+## Quick start
+
+```bash
+helm upgrade --install atlas deploy/helm \
+  --namespace atlas --create-namespace \
+  --set image.repository=registry.example.com/atlas/atlas-ui-3 \
+  --set image.tag=0.15.0 \
+  --set secrets.values.OPENAI_API_KEY=sk-... \
+  --set-file config.files.llmconfig\\.yml=./my-llmconfig.yml
+
+kubectl -n atlas rollout status deploy/atlas
+helm test atlas -n atlas
+kubectl -n atlas port-forward svc/atlas 8000:8000
+```
+
+Worked examples live in [`deploy/helm/examples/`](../../deploy/helm/examples/):
+`values-dev.yaml` (smallest install), `values-openshift.yaml` (Route,
+ImageStream, restricted-v2 SCC) and `values-production.yaml` (three replicas,
+managed PostgreSQL/Redis/S3, OIDC, secrets from an existing Secret).
+
+## Configuring ATLAS
+
+### Environment variables
+
+Every ATLAS setting is an environment variable, and every one of them appears
+in `values.yaml` under `env` (credentials under `secrets.values`), grouped by
+area with its default. Uncomment and set what you need; a key set to `""` or
+`null` is not rendered, so the application default applies. The long-form
+description of each variable is in [`.env.example`](../../.env.example).
+
+A few variables are set by the chart and must not be set in `env`:
+`ATLAS_HOST`, `PORT`, `APP_CONFIG_DIR`, `CHAT_HISTORY_DB_URL`, `REDIS_URL` and
+`SESSION_REPOSITORY_TYPE`. `BACKEND_PUBLIC_URL` and, with OIDC on,
+`OIDC_REDIRECT_URI` / `OIDC_POST_LOGOUT_REDIRECT_URI` are derived from
+`publicUrl` (or the ingress/route host) unless you set them in `env`.
+
+`VITE_*` flags are compiled into the frontend: set them as build arguments
+when you build the image, not in the chart.
+
+### Secrets
+
+Three ways, which can be combined:
+
+1. `secrets.existingSecret` + `secrets.existingSecretKeys`: a Secret you
+   manage (External Secrets, Sealed Secrets, Vault). Recommended for
+   production. Each listed key becomes the environment variable of the same
+   name.
+2. `secrets.values`: the chart creates the Secret. Convenient for test
+   clusters; the values end up in the Helm release record.
+3. `secrets.generate` (default `true`): `MCP_TOKEN_ENCRYPTION_KEY` and
+   `CAPABILITY_TOKEN_SECRET` (plus `PROXY_SECRET` when
+   `FEATURE_PROXY_SECRET_ENABLED` and `OIDC_SESSION_SECRET` when
+   `FEATURE_OIDC_AUTH_ENABLED`) are generated once and kept across upgrades.
+   ATLAS refuses to start without `MCP_TOKEN_ENCRYPTION_KEY`, and replicas must
+   share `CAPABILITY_TOKEN_SECRET`.
+
+Secrets are injected one `secretKeyRef` per key, so nothing else stored in a
+Secret reaches the process environment (or stdio MCP servers it starts).
+
+### Config files
+
+The files in [`deploy/helm/files/config/`](../../deploy/helm/files/config/)
+(`llmconfig.yml`, `mcp.json`, `rag-sources.json`, `compliance-levels.json`,
+`splash-config.json`, `splash-screen.md`, `personas/`) are generic examples:
+edit them in place, override single files with `config.files` (`--set-file`
+works well), or mount your own ConfigMap with `config.existingConfigMap`. Any
+file you do not provide falls back to the default packaged in the image
+(`atlas/config/`), so you only ship what you change. `${VAR}` placeholders
+inside the files resolve from the container environment, which is how API
+keys reach `llmconfig.yml` and `rag-sources.json`.
+
+The mount is read-only: edits through the admin UI do not persist in a
+cluster. Change the files and run `helm upgrade`; pods roll automatically when
+a config file, setting or chart-managed secret changes.
+
+### Authentication
+
+The default is header authentication behind an authenticating reverse proxy
+(`FEATURE_PROXY_SECRET_ENABLED=true`): the proxy sets `X-User-Email` and sends
+the generated `PROXY_SECRET` in `X-Proxy-Secret`; requests without it are
+rejected. For login handled by ATLAS itself, set
+`FEATURE_PROXY_SECRET_ENABLED=false`, `FEATURE_OIDC_AUTH_ENABLED=true`,
+`OIDC_ISSUER`, `OIDC_CLIENT_ID` and the client secret, and register
+`<publicUrl>/auth/oidc/callback` with the identity provider. See
+[Authentication](authentication.md).
+
+## Scaling and shared state
+
+One replica works with the defaults. More than one replica (or the HPA)
+requires the shared state described in AGENTS.md "Horizontal Scaling", and the
+chart refuses to render otherwise:
+
+- PostgreSQL: `postgresql.enabled` (bundled) or `externalDatabase`.
+- Redis: `redis.enabled` (bundled) or `externalRedis`. Use a single logical
+  primary, not Redis Cluster, with `maxmemory-policy noeviction` (see
+  [Session Store](session-store.md)).
+- S3: `env.USE_MOCK_S3: "false"` with the `S3_*` settings.
+
+Per-pod paths (`/data`, `/app/runtime`, `/app/logs`) are `emptyDir` by
+default. MCP per-user OAuth tokens (`MCP_TOKEN_STORAGE_DIR=/data/tokens`) and
+user feedback files are therefore per replica; enable
+`persistence.data` / `persistence.runtime` with a `ReadWriteMany` claim if
+they must be shared. The connection budgets in `values.yaml`
+(`REDIS_MAX_CONNECTIONS`, `CHAT_HISTORY_DB_POOL_SIZE` +
+`CHAT_HISTORY_DB_MAX_OVERFLOW`) are per replica; keep replicas x budget (plus
+one surge replica) below `redis.maxClients` and `postgresql.maxConnections`.
+
+## Probes and rollouts
+
+The startup probe reads `/api/health` and admits a pod only when it is
+`healthy` and, when configured, chat history and the Redis session store
+answer (3 minutes for MCP discovery). Readiness and liveness use the cheap
+`/api/heartbeat`, so a database blip degrades `/api/health` without removing
+every replica. Rollouts add one pod at a time with `maxUnavailable: 0`, and
+pods drain for `preStopSleepSeconds` before shutdown. Set
+`probes.startup.strict=false` to gate on `/api/heartbeat` only.
+
+## OpenShift
+
+Set `openshift.enabled=true`: the ATLAS pods never pin a UID, and the bundled
+PostgreSQL/Redis drop their fixed UIDs so the restricted-v2 SCC can assign
+one. Use `openshift.route.enabled` instead of (or as well as) an Ingress, and
+`openshift.imageStream.enabled` to import the image and roll the Deployment
+when the tag moves.
+
+## Validating changes to the chart
+
+```bash
+bash test/helm_render_checks.sh                 # helm lint --strict + helm template matrix
+./test/run_tests.sh backend                     # includes atlas/tests/test_helm_chart_sync.py
+# Optional: schema-validate every render against a cluster (creates nothing)
+ATLAS_HELM_DRY_RUN_CONTEXT=<context> ATLAS_HELM_DRY_RUN_NAMESPACE=<ns> bash test/helm_render_checks.sh
+```
+
+`test_helm_chart_sync.py` fails when a setting in `AppSettings` or
+`.env.example` is missing from `values.yaml`, when a credential is placed in
+`env`, or when a chart config file no longer loads with the server's models.
+New settings and config files must be added to the chart in the same PR (see
+AGENTS.md "Helm chart").

@@ -14,3 +14,6 @@ export ATLAS_KUBE_CONTEXT=<staging context> ATLAS_IMAGE=<registry>/atlas-ui-3:<t
 - `overlays/staging-openshift/`: the same, without fixed UIDs (restricted-v2 SCC)
 - `validate_replicas.py`: per-replica health, auth, shared state, cross-replica session resume
 - `podman_rehearsal.py`: run the rendered overlay with podman when no cluster is available
+
+For a configurable deployment (any replica count, external services,
+ingress or OpenShift Route), use the Helm chart in [`../helm/`](../helm/README.md).
