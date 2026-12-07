@@ -59,13 +59,18 @@ def _values() -> dict:
 
 def _represented_names() -> set[str]:
     """Names values.yaml actually declares: `env` / `secrets.values` keys,
-    active or commented out (`# NAME: ...`), plus the explicit "Set by the
+    active or commented out (`# NAME: ...` inside those blocks), plus the explicit "Set by the
     chart" / "Build-time only" notes above `env:`. A name that only appears
     in prose elsewhere does not count."""
     text = _values_text()
     values = _values()
     names = set(values.get("env") or {}) | set((values.get("secrets") or {}).get("values") or {})
-    names |= set(re.findall(r"^\s*#\s?([A-Z][A-Z0-9_]+):", text, re.MULTILINE))
+    for block in ("env", "secrets"):
+        # Commented `# NAME:` keys count only inside the `env:` / `secrets:` blocks.
+        start = text.index(f"\n{block}:")
+        end = re.compile(r"^[a-zA-Z]", re.MULTILINE).search(text, start + len(block) + 3)
+        body = text[start:end.start() if end else len(text)]
+        names |= set(re.findall(r"^\s+#\s?([A-Z][A-Z0-9_]+):", body, re.MULTILINE))
     start = text.index("# Set by the chart, not here:")
     end = text.index("\nenv:", start)
     names |= set(re.findall(r"\b([A-Z][A-Z0-9_]{2,})\b", text[start:end]))

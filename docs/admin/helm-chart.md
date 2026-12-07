@@ -92,24 +92,31 @@ Secrets are injected one `secretKeyRef` per key, so nothing else stored in a
 Secret reaches the process environment (or stdio MCP servers it starts).
 
 Generated values are read back from the release's Secret with Helm `lookup`,
-which needs cluster access. On `helm upgrade` the chart refuses to render if it
-cannot read that Secret (client-side `--dry-run`, or no RBAC to get Secrets),
-rather than silently replacing `MCP_TOKEN_ENCRYPTION_KEY` (stored MCP tokens
+which needs cluster access. On `helm upgrade` the chart refuses to render if
+that Secret is missing or unreadable (deleted by hand, client-side `--dry-run`,
+no RBAC to get Secrets), rather than silently replacing `MCP_TOKEN_ENCRYPTION_KEY` (stored MCP tokens
 become unreadable) or the database/Redis passwords. Use `--dry-run=server` to
 preview upgrades. `helm template` never sees the cluster, so GitOps tools that
 render with it (Argo CD, Flux post-rendering) would generate new values on every
 sync: set `secrets.generate=false` and supply every credential through
 `secrets.existingSecret`, plus `postgresql.auth.existingSecret` and
-`redis.auth.existingSecret` for the bundled services.
+`redis.auth.existingSecret` for the bundled services. A key missing from an
+existing Secret (a feature turned on later) is generated normally; set
+`secrets.allowGenerateOnUpgrade=true` only to upgrade a release that never had
+a chart Secret.
 
 The render also fails, with the fix in the message, when:
 
-- an `env` key ends in `_KEY`, `_SECRET`, `_PASSWORD`, `_TOKEN` or `_SALT`
-  (it would land in the plain ConfigMap);
+- an `env` key ends in `_KEY`, `_SECRET`, `_PASSWORD`, `_TOKEN`, `_SALT`,
+  `_CREDENTIALS` or `_DSN`, an `env` value is a URL with a password, or `env`
+  sets the chart-managed `CHAT_HISTORY_DB_URL` / `REDIS_URL` (all would land in
+  the plain ConfigMap); likewise an `extraEnv` credential with a literal
+  `value` instead of `valueFrom`;
 - `FEATURE_PROXY_SECRET_ENABLED` (default on) is on with header auth and no
   `PROXY_SECRET` source, or OIDC is on with no `OIDC_SESSION_SECRET` source
-  (ATLAS would reject every request, or turn OIDC off). `extraEnv` and
-  `extraEnvFrom` count as sources;
+  (ATLAS would reject every request, or turn OIDC off). `extraEnv` entries
+  count as sources, and so do `extraEnvFrom` `secretRef`s: their keys are
+  checked when the Secret is readable, and trusted otherwise;
 - `postgresql.auth.password`, `username`, `database` or `redis.auth.password`
   contain characters other than letters, digits and `. _ ~ -` (they are
   embedded unescaped in the connection URLs).

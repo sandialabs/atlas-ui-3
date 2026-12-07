@@ -436,6 +436,28 @@ def _review_round_2() -> None:
     assert "@sha256:" in nginx["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
+@check("review round 3: URL credentials, extraEnv literals, extraEnvFrom sources, null env, upgrade opt-in")
+def _review_round_3() -> None:
+    render_fails({"env.CHAT_HISTORY_DB_URL": "postgresql://u:p@h/db"}, "env.CHAT_HISTORY_DB_URL is managed by the chart")
+    render_fails({"env.REDIS_URL": "redis://h:6379/0"}, "env.REDIS_URL is managed by the chart")
+    render_fails({"env.HELP_CONTENT_URL": "https://user:pw@host/help"}, "is a URL with a password")
+    render({"env.HELP_CONTENT_URL": "https://host/help?ref=a@b"})
+    render_fails({"env.SOME_CREDENTIALS": "x"}, "looks like a credential")
+    render_fails({"extraEnv[0].name": "OPENAI_API_KEY", "extraEnv[0].value": "sk-x"}, "has a literal value")
+    render({"extraEnv[0].name": "OPENAI_API_KEY", "extraEnv[0].valueFrom.secretKeyRef.name": "s",
+            "extraEnv[0].valueFrom.secretKeyRef.key": "k"})
+    no_generate = {"secrets.generate": False, "env.FEATURE_PROXY_SECRET_ENABLED": "false"}
+    # A configMapRef cannot supply a credential; a secretRef is trusted when it cannot be read.
+    render_fails({**no_generate, "extraEnvFrom[0].configMapRef.name": "cm"}, "MCP_TOKEN_ENCRYPTION_KEY")
+    render({**no_generate, "extraEnvFrom[0].secretRef.name": "atlas-keys"})
+    render_fails({**no_generate, "extraEnvFrom[0].secretRef.name": "atlas-keys",
+                  "extraEnvFrom[0].prefix": "OTHER_"}, "MCP_TOKEN_ENCRYPTION_KEY")
+    render(files=[values_file({"env": None})])
+    render_fails({}, "Set secrets.allowGenerateOnUpgrade=true only", extra=["--is-upgrade"])
+    assert helm(["template", RELEASE, str(CHART), "--is-upgrade",
+                 "--set", "secrets.allowGenerateOnUpgrade=true"]).returncode == 0
+
+
 def main() -> int:
     total = len(results)
     failed = [r for r in results if not r[1]]

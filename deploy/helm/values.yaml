@@ -266,7 +266,15 @@ secrets:
   # PROXY_SECRET / OIDC_SESSION_SECRET when their feature is on) when not
   # supplied above. Generated values are kept across `helm upgrade`. All
   # replicas share them, which multi-replica operation requires.
+  # Values are read back with `lookup`: `helm template` (GitOps tools that
+  # render with it) cannot, and would make new ones on every render, so set
+  # generate=false there and supply every credential via existingSecret.
   generate: true
+  # -- An upgrade fails rather than generate values when the chart Secret
+  # cannot be read or is missing (deleted, client-side dry-run, no RBAC), so
+  # stored MCP tokens and database passwords are never silently replaced.
+  # Set true only for an upgrade of a release that never had a chart Secret.
+  allowGenerateOnUpgrade: false
 
 # ---------------------------------------------------------------------------
 # Chat history database (PostgreSQL)

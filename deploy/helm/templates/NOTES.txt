@@ -22,10 +22,10 @@ Run the release test:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
 Authentication:
 {{- if include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED") }}
   OIDC login is enabled. Register this redirect URI with your identity provider:
-    {{ index .Values.env "OIDC_REDIRECT_URI" | default (printf "%s/auth/oidc/callback" ($url | default "https://<public-host>")) }}
+    {{ index (.Values.env | default dict) "OIDC_REDIRECT_URI" | default (printf "%s/auth/oidc/callback" ($url | default "https://<public-host>")) }}
 {{- else if include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_PROXY_SECRET_ENABLED") }}
   Header auth behind an authenticating proxy. The proxy must set
-  {{ index .Values.env "AUTH_USER_HEADER" | default "X-User-Email" }} and send the shared secret in {{ index .Values.env "PROXY_SECRET_HEADER" | default "X-Proxy-Secret" }}.
+  {{ index (.Values.env | default dict) "AUTH_USER_HEADER" | default "X-User-Email" }} and send the shared secret in {{ index (.Values.env | default dict) "PROXY_SECRET_HEADER" | default "X-Proxy-Secret" }}.
   {{- if has "PROXY_SECRET" (include "atlas.generatedKeys" . | fromJsonArray) }}
   The secret was generated; read it with:
     kubectl -n {{ .Release.Namespace }} get secret {{ include "atlas.secretName" . }} -o jsonpath='{.data.PROXY_SECRET}' | base64 -d
@@ -41,7 +41,7 @@ NOTE: chat history uses the image's DuckDB file under {{ .Values.persistence.dat
 {{- if not .Values.persistence.data.enabled }} on an emptyDir: it is lost when the pod restarts{{ end }}.
 Configure postgresql or externalDatabase for durable history.
 {{- end }}
-{{- if ne (index .Values.env "USE_MOCK_S3" | default "false" | toString | lower) "false" }}
+{{- if ne (index (.Values.env | default dict) "USE_MOCK_S3" | default "false" | toString | lower) "false" }}
 
 NOTE: env.USE_MOCK_S3 is true: uploaded files live inside the pod and are
 lost on restart. Configure S3 (env.USE_MOCK_S3=false, env.S3_*, secrets) for production.

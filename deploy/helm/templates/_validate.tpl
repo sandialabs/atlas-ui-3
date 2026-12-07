@@ -13,7 +13,7 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- if not (or (has "CAPABILITY_TOKEN_SECRET" (include "atlas.generatedKeys" . | fromJsonArray)) (has "CAPABILITY_TOKEN_SECRET" (include "atlas.secretValueKeys" . | fromJsonArray)) (has "CAPABILITY_TOKEN_SECRET" .Values.secrets.existingSecretKeys)) -}}
 {{- fail "More than one ATLAS replica needs one shared CAPABILITY_TOKEN_SECRET (otherwise each pod signs file-download tokens with its own key): set secrets.generate=true or supply it in secrets.values / secrets.existingSecretKeys." -}}
 {{- end -}}
-{{- if ne (index .Values.env "USE_MOCK_S3" | default "false" | toString | lower) "false" -}}
+{{- if ne (index (.Values.env | default dict) "USE_MOCK_S3" | default "false" | toString | lower) "false" -}}
 {{- fail "More than one ATLAS replica needs real S3 storage: set env.USE_MOCK_S3=\"false\" and the env.S3_* settings (the mock keeps files inside one pod)." -}}
 {{- end -}}
 {{- end -}}
@@ -47,16 +47,31 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- fail "redis.auth.password may only contain letters, digits and . _ ~ - (it is embedded unescaped in REDIS_URL)." -}}
 {{- end -}}
 {{- range $key := include "atlas.secretValueKeys" . | fromJsonArray -}}
-{{- if hasKey $.Values.env $key -}}
-{{- if not (kindIs "invalid" (index $.Values.env $key)) -}}
+{{- if hasKey ($.Values.env | default dict) $key -}}
+{{- if not (kindIs "invalid" (index ($.Values.env | default dict) $key)) -}}
 {{- fail (printf "%s is set in both env and secrets.values; keep secrets out of env." $key) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
 {{- /* Credentials belong in secrets.values / existingSecret, never the env ConfigMap. */ -}}
-{{- range $key, $_ := .Values.env -}}
-{{- if and (include "atlas.envSet" (dict "ctx" $ "key" $key)) (regexMatch "(_KEY|_SECRET|_PASSWORD|_TOKEN|_SALT)$" $key) -}}
+{{- $credentialKey := "(_KEY|_SECRET|_PASSWORD|_TOKEN|_SALT|_CREDENTIALS|_DSN)$" -}}
+{{- $urlWithPassword := "^[A-Za-z][A-Za-z0-9+.-]*://[^/@?#\\s]*:[^/@?#\\s]*@" -}}
+{{- range $key, $value := .Values.env -}}
+{{- if include "atlas.envSet" (dict "ctx" $ "key" $key) -}}
+{{- if regexMatch $credentialKey $key -}}
 {{- fail (printf "env.%s looks like a credential and would be stored in a plain ConfigMap: move it to secrets.values or secrets.existingSecret." $key) -}}
+{{- end -}}
+{{- if has $key (list "CHAT_HISTORY_DB_URL" "REDIS_URL") -}}
+{{- fail (printf "env.%s is managed by the chart: use postgresql/externalDatabase or redis/externalRedis (URLs carry passwords and belong in a Secret)." $key) -}}
+{{- end -}}
+{{- if regexMatch $urlWithPassword (toString $value) -}}
+{{- fail (printf "env.%s is a URL with a password and would be stored in a plain ConfigMap: move it to secrets.values or secrets.existingSecret." $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range .Values.extraEnv -}}
+{{- if and (hasKey . "value") (regexMatch $credentialKey .name) -}}
+{{- fail (printf "extraEnv %s has a literal value and looks like a credential (it would be stored in the Deployment): use valueFrom.secretKeyRef, secrets.values or secrets.existingSecret." .name) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

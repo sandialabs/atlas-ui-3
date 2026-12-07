@@ -141,7 +141,7 @@ Takes {"ctx": $, "key": "NAME"}.
 {{- $appDefaults := dict "FEATURE_PROXY_SECRET_ENABLED" "true" "FEATURE_HEADER_AUTH_ENABLED" "true" -}}
 {{- $v := "" -}}
 {{- if include "atlas.envSet" . -}}
-{{- $v = index .ctx.Values.env .key | toString | lower -}}
+{{- $v = index (.ctx.Values.env | default dict) .key | toString | lower -}}
 {{- else -}}
 {{- $v = index $appDefaults .key | default "false" -}}
 {{- end -}}
@@ -150,7 +150,7 @@ Takes {"ctx": $, "key": "NAME"}.
 
 {{/* Whether an `env` entry carries a value (the ConfigMap drops null and empty ones). */}}
 {{- define "atlas.envSet" -}}
-{{- $v := index .ctx.Values.env .key -}}
+{{- $v := index (.ctx.Values.env | default dict) .key -}}
 {{- if and (not (kindIs "invalid" $v)) (ne (toString $v) "") -}}true{{- end -}}
 {{- end -}}
 
@@ -171,9 +171,10 @@ Redis checksum) sees the same one.
 Takes {"ctx": $, "key": "NAME", "length": 48}.
 
 `lookup` needs cluster access. On an upgrade the chart refuses to render when
-it cannot read the release state (client-side `--dry-run`, missing RBAC on
-Secrets), because a fresh value would replace the stored key and make the
-data it protects unreadable. `helm template` cannot tell; GitOps renders must
+the Secret cannot be read or is gone (client-side `--dry-run`, missing RBAC,
+deleted by hand), because a fresh value would replace the stored key and make
+the data it protects unreadable. A key missing from an existing Secret (a
+feature turned on later) is generated. `helm template` cannot tell; GitOps renders must
 supply every credential instead (secrets.generate=false, see README).
 */}}
 {{- define "atlas.generatedSecret" -}}
@@ -187,12 +188,8 @@ supply every credential instead (secrets.generate=false, see README).
 {{- if hasKey $cache.data .key -}}
 {{- $_ := set $cache.values .key (index $cache.data .key | b64dec) -}}
 {{- else -}}
-{{- if and $root.Release.IsUpgrade (not $cache.found) -}}
-{{- /* Helm's own release record (default "secret" storage) proves lookup works. */ -}}
-{{- $record := lookup "v1" "Secret" $root.Release.Namespace (printf "sh.helm.release.v1.%s.v%d" $root.Release.Name (sub (int $root.Release.Revision) 1)) -}}
-{{- if empty $record -}}
-{{- fail (printf "Cannot read Secret %s/%s to reuse the generated %s (client-side --dry-run, or no RBAC to get Secrets). Regenerating it would orphan data it protects. Use --dry-run=server, grant get on Secrets, or supply the value in secrets.values / secrets.existingSecret." $root.Release.Namespace (include "atlas.secretName" $root) .key) -}}
-{{- end -}}
+{{- if and $root.Release.IsUpgrade (not $cache.found) (not $root.Values.secrets.allowGenerateOnUpgrade) -}}
+{{- fail (printf "Cannot read Secret %s/%s to reuse the generated %s: it is missing, or unreadable (client-side --dry-run, no RBAC to get Secrets). A new value would orphan the data it protects. Use --dry-run=server or grant get on Secrets; restore the Secret if it was deleted; or supply the value in secrets.values / secrets.existingSecret. Set secrets.allowGenerateOnUpgrade=true only if this release never had a chart Secret." $root.Release.Namespace (include "atlas.secretName" $root) .key) -}}
 {{- end -}}
 {{- $_ := set $cache.values .key (randAlphaNum (.length | default 48 | int)) -}}
 {{- end -}}
@@ -393,12 +390,24 @@ proxy secret off, turn the header fallback off unless env sets it.
 
 {{/*
 Whether a secret env var has a source: generated, secrets.values,
-secrets.existingSecretKeys, extraEnv, or (unknowable) extraEnvFrom.
+secrets.existingSecretKeys, extraEnv, or an extraEnvFrom secretRef. A
+secretRef's keys are checked with `lookup` when the Secret is readable;
+otherwise (helm template, Secret created later) it is trusted.
 Takes {"ctx": $, "key": "NAME"}.
 */}}
 {{- define "atlas.secretProvided" -}}
 {{- $ctx := .ctx -}}
+{{- $key := .key -}}
 {{- $sources := concat (include "atlas.generatedKeys" $ctx | fromJsonArray) (include "atlas.secretValueKeys" $ctx | fromJsonArray) ($ctx.Values.secrets.existingSecretKeys | default list) -}}
 {{- range $ctx.Values.extraEnv -}}{{- $sources = append $sources .name -}}{{- end -}}
-{{- if or (has .key $sources) $ctx.Values.extraEnvFrom -}}true{{- end -}}
+{{- $found := has $key $sources -}}
+{{- range $ctx.Values.extraEnvFrom -}}
+{{- if and .secretRef (hasPrefix (.prefix | default "") $key) -}}
+{{- $s := lookup "v1" "Secret" $ctx.Release.Namespace .secretRef.name -}}
+{{- if or (empty $s) (hasKey (dig "data" dict $s) (trimPrefix (.prefix | default "") $key)) -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}true{{- end -}}
 {{- end -}}
