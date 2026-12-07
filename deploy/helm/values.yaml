@@ -285,8 +285,9 @@ postgresql:
   auth:
     username: atlas
     database: atlas_chat_history
-    # -- Leave empty to generate one (kept across upgrades). Must be URL-safe.
-    password: ""
+    # -- Unset: a password is generated (kept across upgrades). If you set
+    # one, it must be URL-safe.
+    # password: <url-safe password>
     # -- Use an existing Secret for the password instead.
     existingSecret: ""
     existingSecretPasswordKey: password
@@ -360,8 +361,9 @@ redis:
     digest: "sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f"
     pullPolicy: IfNotPresent
   auth:
-    # -- Leave empty to generate one (kept across upgrades). Must be URL-safe.
-    password: ""
+    # -- Unset: a password is generated (kept across upgrades). If you set
+    # one, it must be URL-safe.
+    # password: <url-safe password>
     existingSecret: ""
     existingSecretPasswordKey: password
   # -- Budget: replicas x REDIS_MAX_CONNECTIONS (+ one surge replica).

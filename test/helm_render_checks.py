@@ -20,6 +20,7 @@ has no helm). Needs python3 with PyYAML and helm 3.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -334,7 +335,7 @@ def _hpa_persistence() -> None:
     assert volumes["data"]["persistentVolumeClaim"]["claimName"] == "atlas-data"
     data = named(docs, "ConfigMap", f"{FULL}-config")["data"]
     assert data["messages.txt"] == "Scheduled maintenance Friday"
-    assert "mcp.example.com" in data["mcp.json"]
+    assert json.loads(data["mcp.json"])["demo"]["url"] == "http://mcp.example.com/mcp"
 
 
 @check("existing ConfigMap replaces the chart config files")
