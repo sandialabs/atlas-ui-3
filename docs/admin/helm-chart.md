@@ -91,6 +91,32 @@ the chart.
 Secrets are injected one `secretKeyRef` per key, so nothing else stored in a
 Secret reaches the process environment (or stdio MCP servers it starts).
 
+Generated values are read back from the release's Secret with Helm `lookup`,
+which needs cluster access. On `helm upgrade` the chart refuses to render if it
+cannot read that Secret (client-side `--dry-run`, or no RBAC to get Secrets),
+rather than silently replacing `MCP_TOKEN_ENCRYPTION_KEY` (stored MCP tokens
+become unreadable) or the database/Redis passwords. Use `--dry-run=server` to
+preview upgrades. `helm template` never sees the cluster, so GitOps tools that
+render with it (Argo CD, Flux post-rendering) would generate new values on every
+sync: set `secrets.generate=false` and supply every credential through
+`secrets.existingSecret`, plus `postgresql.auth.existingSecret` and
+`redis.auth.existingSecret` for the bundled services.
+
+The render also fails, with the fix in the message, when:
+
+- an `env` key ends in `_KEY`, `_SECRET`, `_PASSWORD`, `_TOKEN` or `_SALT`
+  (it would land in the plain ConfigMap);
+- `FEATURE_PROXY_SECRET_ENABLED` (default on) is on with header auth and no
+  `PROXY_SECRET` source, or OIDC is on with no `OIDC_SESSION_SECRET` source
+  (ATLAS would reject every request, or turn OIDC off). `extraEnv` and
+  `extraEnvFrom` count as sources;
+- `postgresql.auth.password`, `username`, `database` or `redis.auth.password`
+  contain characters other than letters, digits and `. _ ~ -` (they are
+  embedded unescaped in the connection URLs).
+
+A boolean `env` entry that is empty or null is dropped from the ConfigMap, so
+the application default applies; the chart's own checks use the same defaults.
+
 ### Config files
 
 The files in [`deploy/helm/files/config/`](../../deploy/helm/files/config/)
@@ -154,8 +180,14 @@ The startup probe reads `/api/health` and admits a pod only when it is
 answer (3 minutes for MCP discovery). Readiness and liveness use the cheap
 `/api/heartbeat`, so a database blip degrades `/api/health` without removing
 every replica. Rollouts add one pod at a time with `maxUnavailable: 0`, and
-pods drain for `preStopSleepSeconds` before shutdown. Set
+pods drain for `preStopSleepSeconds` before shutdown. When the strict probe
+fails, its message (`kubectl describe pod`) includes the `/api/health` report,
+so a stuck rollout shows which check is failing. Set
 `probes.startup.strict=false` to gate on `/api/heartbeat` only.
+
+The image tag defaults to the chart's `appVersion`, which the release workflow
+(`scripts/release_bump.py apply`) sets to each released ATLAS version. The
+chart's own `version` changes only when the chart does.
 
 ## OpenShift
 

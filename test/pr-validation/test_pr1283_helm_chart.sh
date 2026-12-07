@@ -72,10 +72,15 @@ data.update({
 for key, value in sorted(data.items()):
     print(f"export {key}={shlex.quote(value)}")
 PY
+if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then
+    echo "Port $PORT is already in use; set ATLAS_PR1283_PORT to a free port." >&2
+    exit 1
+fi
 SECRET="pr1283-proxy-secret-$(python -c 'import secrets; print(secrets.token_hex(16))')"
 (
     cd atlas || exit 1
-    env -i PATH="$PATH" PYTHONPATH="$PYTHONPATH" bash -c "
+    # exec: SERVER_PID is then the server itself, so cleanup really stops it.
+    exec env -i PATH="$PATH" PYTHONPATH="$PYTHONPATH" bash -c "
         source '$SCRATCH_DIR/env.sh'
         export PYTHON_DOTENV_DISABLED=1 ATLAS_ENV_FILE=/dev/null
         export MCP_TOKEN_ENCRYPTION_KEY=\$(python -c 'import secrets; print(secrets.token_hex(32))')

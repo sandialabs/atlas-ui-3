@@ -53,6 +53,12 @@ deploy/helm/
   fails to render otherwise.
 - The chart Secret and PersistentVolumeClaims are kept on `helm uninstall`
   (`helm.sh/resource-policy: keep`); delete them by hand to start over.
+- Generated credentials need `lookup` (cluster access): upgrades fail rather
+  than regenerate them, and `helm template`/GitOps renders must supply every
+  credential (`secrets.generate=false` + existing Secrets). See
+  docs/admin/helm-chart.md "Secrets".
+- `appVersion` is bumped by the release workflow, so the default image tag
+  follows the latest ATLAS release.
 
 ## Keeping the chart current
 

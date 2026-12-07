@@ -81,8 +81,8 @@ def render(values: Optional[Dict[str, str]] = None, files: Optional[List[Path]] 
     return docs
 
 
-def render_fails(values: Dict[str, str], message: str) -> None:
-    proc = helm(["template", RELEASE, str(CHART), *set_args(values, None)], expect_ok=False)
+def render_fails(values: Dict[str, str], message: str, extra: Optional[List[str]] = None) -> None:
+    proc = helm(["template", RELEASE, str(CHART), *set_args(values, None), *(extra or [])], expect_ok=False)
     assert proc.returncode != 0, f"render with {values} should have failed"
     assert message in proc.stderr, f"expected {message!r} in: {proc.stderr}"
 
@@ -392,6 +392,46 @@ def _review_fixes_secrets() -> None:
     assert vol["configMap"]["items"] == [{"key": "personas__a.md", "path": "personas/a.md"}]
     render_fails({"replicaCount": 2, "env.USE_MOCK_S3": "false", "secrets.generate": False,
                   "secrets.values.MCP_TOKEN_ENCRYPTION_KEY": "x" * 40}, "shared CAPABILITY_TOKEN_SECRET")
+
+
+@check("review round 2: credential guards, flag defaults, URL-safe passwords, one generated value per render, upgrade lookup guard")
+def _review_round_2() -> None:
+    supplied = {"secrets.generate": False, "secrets.values.MCP_TOKEN_ENCRYPTION_KEY": "x" * 40}
+    render_fails({"env.OPENAI_API_KEY": "sk-x"}, "env.OPENAI_API_KEY looks like a credential")
+    render_fails({"env.DB_PASSWORD": "x"}, "env.DB_PASSWORD looks like a credential")
+    render_fails(supplied, "no PROXY_SECRET is supplied")
+    # The app defaults FEATURE_PROXY_SECRET_ENABLED to true: an empty value is not "off".
+    render_fails({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": ""}, "no PROXY_SECRET is supplied")
+    render({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": "false"})
+    render({**supplied, "secrets.values.PROXY_SECRET": "p" * 40})
+    render(files=[values_file({**{"secrets": {"generate": False, "values": {"MCP_TOKEN_ENCRYPTION_KEY": "x" * 40}}},
+                               "extraEnvFrom": [{"secretRef": {"name": "proxy"}}]})])
+    render_fails({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": "false", "env.FEATURE_OIDC_AUTH_ENABLED": "true"},
+                 "no OIDC_SESSION_SECRET is supplied")
+    render_fails({"postgresql.auth.password": "p@ss"}, "postgresql.auth.password may only contain")
+    render_fails({"redis.auth.password": "a/b"}, "redis.auth.password may only contain")
+    render({"postgresql.auth.password": "Ok-pass_1.2~3", "redis.auth.password": "Ok-pass_1.2~3"})
+    # An empty FEATURE_HEADER_AUTH_ENABLED is dropped (app default true), so OIDC still turns it off.
+    cm = env_configmap(render({"env.FEATURE_OIDC_AUTH_ENABLED": "true", "env.FEATURE_PROXY_SECRET_ENABLED": "false",
+                               "env.FEATURE_HEADER_AUTH_ENABLED": ""}))
+    assert cm["FEATURE_HEADER_AUTH_ENABLED"] == "false", cm.get("FEATURE_HEADER_AUTH_ENABLED")
+    # The Redis checksum hashes the same generated password the Secret stores.
+    import base64
+    import hashlib
+    docs = render()
+    password = base64.b64decode(named(docs, "Secret", FULL)["data"]["REDIS_PASSWORD"]).decode()
+    annotation = named(docs, "Deployment", f"{FULL}-redis")["spec"]["template"]["metadata"]["annotations"]["checksum/auth"]
+    assert annotation == hashlib.sha256(f"{password}//password".encode()).hexdigest()
+    # An upgrade that cannot read the stored Secret must not regenerate it.
+    render_fails({}, "Cannot read Secret", extra=["--is-upgrade"])
+    proc = helm(["template", RELEASE, str(CHART), "--is-upgrade",
+                 *set_args({**supplied, "secrets.values.PROXY_SECRET": "p" * 40,
+                            "postgresql.auth.password": "a", "redis.auth.password": "b"}, None)])
+    assert proc.returncode == 0
+    probe = api_deployment(docs)["spec"]["template"]["spec"]["containers"][0]["startupProbe"]["exec"]["command"][2]
+    assert "print(" in probe and "not ready" in probe
+    nginx = named(render({"nginx.enabled": True}), "Deployment", f"{FULL}-nginx")
+    assert "@sha256:" in nginx["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
 def main() -> int:

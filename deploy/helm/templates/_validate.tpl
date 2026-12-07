@@ -26,8 +26,25 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- if and .Values.secrets.existingSecretKeys (not .Values.secrets.existingSecret) -}}
 {{- fail "secrets.existingSecretKeys is set but secrets.existingSecret is empty." -}}
 {{- end -}}
-{{- if and (not .Values.secrets.generate) (not (has "MCP_TOKEN_ENCRYPTION_KEY" (include "atlas.secretValueKeys" . | fromJsonArray))) (not (has "MCP_TOKEN_ENCRYPTION_KEY" .Values.secrets.existingSecretKeys)) -}}
+{{- if not (include "atlas.secretProvided" (dict "ctx" . "key" "MCP_TOKEN_ENCRYPTION_KEY")) -}}
 {{- fail "ATLAS refuses to start without MCP_TOKEN_ENCRYPTION_KEY: provide it in secrets.values or secrets.existingSecretKeys, or set secrets.generate=true." -}}
+{{- end -}}
+{{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_PROXY_SECRET_ENABLED")) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_HEADER_AUTH_ENABLED")) (not (include "atlas.secretProvided" (dict "ctx" . "key" "PROXY_SECRET"))) -}}
+{{- fail "FEATURE_PROXY_SECRET_ENABLED is on but no PROXY_SECRET is supplied, so ATLAS would reject every request: provide it in secrets.values or secrets.existingSecretKeys (and configure the proxy to send it), set secrets.generate=true, or set env.FEATURE_PROXY_SECRET_ENABLED=\"false\" when nothing but the trusted proxy can reach the pods." -}}
+{{- end -}}
+{{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED")) (not (include "atlas.secretProvided" (dict "ctx" . "key" "OIDC_SESSION_SECRET"))) -}}
+{{- fail "FEATURE_OIDC_AUTH_ENABLED is on but no OIDC_SESSION_SECRET is supplied, so ATLAS would turn OIDC login off at startup: provide it in secrets.values or secrets.existingSecretKeys, or set secrets.generate=true." -}}
+{{- end -}}
+{{- /* The bundled database/Redis URLs embed these unescaped (via $(VAR) interpolation). */ -}}
+{{- if .Values.postgresql.enabled -}}
+{{- range $field, $value := dict "postgresql.auth.username" .Values.postgresql.auth.username "postgresql.auth.database" .Values.postgresql.auth.database "postgresql.auth.password" (.Values.postgresql.auth.password | default "") -}}
+{{- if and $value (not (regexMatch "^[A-Za-z0-9._~-]+$" (toString $value))) -}}
+{{- fail (printf "%s may only contain letters, digits and . _ ~ - (it is embedded unescaped in CHAT_HISTORY_DB_URL). Use externalDatabase.url with a percent-encoded URL for other characters." $field) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.redis.enabled .Values.redis.auth.password (not (regexMatch "^[A-Za-z0-9._~-]+$" (toString .Values.redis.auth.password))) -}}
+{{- fail "redis.auth.password may only contain letters, digits and . _ ~ - (it is embedded unescaped in REDIS_URL)." -}}
 {{- end -}}
 {{- range $key := include "atlas.secretValueKeys" . | fromJsonArray -}}
 {{- if hasKey $.Values.env $key -}}
@@ -36,7 +53,10 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- if and .Values.nginx.enabled (not (or .Values.ingress.enabled .Values.openshift.route.enabled)) -}}
-{{- /* nginx without an ingress/route is allowed (port-forward or LoadBalancer). */ -}}
+{{- /* Credentials belong in secrets.values / existingSecret, never the env ConfigMap. */ -}}
+{{- range $key, $_ := .Values.env -}}
+{{- if and (include "atlas.envSet" (dict "ctx" $ "key" $key)) (regexMatch "(_KEY|_SECRET|_PASSWORD|_TOKEN|_SALT)$" $key) -}}
+{{- fail (printf "env.%s looks like a credential and would be stored in a plain ConfigMap: move it to secrets.values or secrets.existingSecret." $key) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}

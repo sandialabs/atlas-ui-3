@@ -16,7 +16,8 @@ check
 plan --bump {major,minor,patch}
     Print the next version derived from the current version.
 apply --version X.Y.Z [--date YYYY-MM-DD] [--force]
-    Bump ``atlas/version.py`` and ``pyproject.toml``, and reshape
+    Bump ``atlas/version.py``, ``pyproject.toml`` and the Helm chart's
+    ``appVersion`` (its default image tag) when the chart exists, and reshape
     ``CHANGELOG.md`` so ``## [Unreleased]`` becomes
     ``## [X.Y.Z] - YYYY-MM-DD`` with a fresh empty ``[Unreleased]`` above it.
 notes --version X.Y.Z
@@ -41,6 +42,7 @@ import sys
 VERSION_FILE = pathlib.Path("atlas/version.py")
 PYPROJECT_FILE = pathlib.Path("pyproject.toml")
 CHANGELOG_FILE = pathlib.Path("CHANGELOG.md")
+HELM_CHART_FILE = pathlib.Path("deploy/helm/Chart.yaml")
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 UNRELEASED_RE = re.compile(r"^## \[Unreleased\][ \t]*$", re.MULTILINE)
@@ -149,6 +151,18 @@ def apply_bump(version: str, date: str, force: bool) -> None:
             f"expected exactly one version line under [project] in {PYPROJECT_FILE}"
         )
 
+    chart_text = None
+    if HELM_CHART_FILE.exists():
+        chart_text, count = re.subn(
+            r'^appVersion:.*$',
+            f'appVersion: "{version}"',
+            HELM_CHART_FILE.read_text(encoding="utf-8"),
+            count=1,
+            flags=re.MULTILINE,
+        )
+        if count != 1:
+            raise ReleaseBumpError(f"expected an appVersion line in {HELM_CHART_FILE}")
+
     changelog_text = CHANGELOG_FILE.read_text(encoding="utf-8")
     match = UNRELEASED_RE.search(changelog_text)
     if not match:
@@ -163,9 +177,13 @@ def apply_bump(version: str, date: str, force: bool) -> None:
     VERSION_FILE.write_text(auth_text, encoding="utf-8")
     PYPROJECT_FILE.write_text(pyproject_text, encoding="utf-8")
     CHANGELOG_FILE.write_text(reshaped, encoding="utf-8")
+    if chart_text is not None:
+        HELM_CHART_FILE.write_text(chart_text, encoding="utf-8")
 
     print(f"{VERSION_FILE}: {old} -> {version}")
     print(f"{PYPROJECT_FILE}: {old} -> {version}")
+    if chart_text is not None:
+        print(f"{HELM_CHART_FILE}: appVersion -> {version}")
     print(f"{CHANGELOG_FILE}: [Unreleased] -> [{version}] - {date}")
 
 

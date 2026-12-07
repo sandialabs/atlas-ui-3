@@ -132,11 +132,26 @@ host or the OpenShift route host. Empty when none is configured.
 {{- end -}}
 
 {{/*
-Truthiness of an `env` entry ("true"/"1"/"yes"/true). Takes {"ctx": $, "key": "NAME"}.
+Effective truthiness of a boolean `env` setting ("true"/"1"/"yes"/"on").
+An unset, null or empty entry is dropped from the env ConfigMap, so the app
+default applies: mirror it here for the flags the chart reasons about.
+Takes {"ctx": $, "key": "NAME"}.
 */}}
 {{- define "atlas.envTrue" -}}
-{{- $v := index .ctx.Values.env .key | default "" | toString | lower -}}
+{{- $appDefaults := dict "FEATURE_PROXY_SECRET_ENABLED" "true" "FEATURE_HEADER_AUTH_ENABLED" "true" -}}
+{{- $v := "" -}}
+{{- if include "atlas.envSet" . -}}
+{{- $v = index .ctx.Values.env .key | toString | lower -}}
+{{- else -}}
+{{- $v = index $appDefaults .key | default "false" -}}
+{{- end -}}
 {{- if has $v (list "true" "1" "yes" "on") -}}true{{- end -}}
+{{- end -}}
+
+{{/* Whether an `env` entry carries a value (the ConfigMap drops null and empty ones). */}}
+{{- define "atlas.envSet" -}}
+{{- $v := index .ctx.Values.env .key -}}
+{{- if and (not (kindIs "invalid" $v)) (ne (toString $v) "") -}}true{{- end -}}
 {{- end -}}
 
 {{/* Shared state: which backends the API pods use. */}}
@@ -150,19 +165,39 @@ Truthiness of an `env` entry ("true"/"1"/"yes"/true). Takes {"ctx": $, "key": "N
 
 {{/*
 Value for a chart-generated secret key: the value already stored in the
-release's Secret (so upgrades keep it), else a fresh random value.
+release's Secret (so upgrades keep it), else a fresh random value. Values are
+memoized per render, so every template that needs a key (the Secret, the
+Redis checksum) sees the same one.
 Takes {"ctx": $, "key": "NAME", "length": 48}.
-`helm template` cannot read the cluster, so it renders a new value each time.
+
+`lookup` needs cluster access. On an upgrade the chart refuses to render when
+it cannot read the release state (client-side `--dry-run`, missing RBAC on
+Secrets), because a fresh value would replace the stored key and make the
+data it protects unreadable. `helm template` cannot tell; GitOps renders must
+supply every credential instead (secrets.generate=false, see README).
 */}}
 {{- define "atlas.generatedSecret" -}}
-{{- $existing := lookup "v1" "Secret" .ctx.Release.Namespace (include "atlas.secretName" .ctx) -}}
-{{- $data := dict -}}
-{{- if $existing -}}{{- $data = $existing.data | default dict -}}{{- end -}}
-{{- if hasKey $data .key -}}
-{{- index $data .key | b64dec -}}
-{{- else -}}
-{{- randAlphaNum (.length | default 48 | int) -}}
+{{- $root := .ctx -}}
+{{- if not (hasKey $root "atlasSecretCache") -}}
+{{- $existing := lookup "v1" "Secret" $root.Release.Namespace (include "atlas.secretName" $root) -}}
+{{- $_ := set $root "atlasSecretCache" (dict "found" (not (empty $existing)) "data" (dig "data" dict $existing) "values" dict) -}}
 {{- end -}}
+{{- $cache := $root.atlasSecretCache -}}
+{{- if not (hasKey $cache.values .key) -}}
+{{- if hasKey $cache.data .key -}}
+{{- $_ := set $cache.values .key (index $cache.data .key | b64dec) -}}
+{{- else -}}
+{{- if and $root.Release.IsUpgrade (not $cache.found) -}}
+{{- /* Helm's own release record (default "secret" storage) proves lookup works. */ -}}
+{{- $record := lookup "v1" "Secret" $root.Release.Namespace (printf "sh.helm.release.v1.%s.v%d" $root.Release.Name (sub (int $root.Release.Revision) 1)) -}}
+{{- if empty $record -}}
+{{- fail (printf "Cannot read Secret %s/%s to reuse the generated %s (client-side --dry-run, or no RBAC to get Secrets). Regenerating it would orphan data it protects. Use --dry-run=server, grant get on Secrets, or supply the value in secrets.values / secrets.existingSecret." $root.Release.Namespace (include "atlas.secretName" $root) .key) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $cache.values .key (randAlphaNum (.length | default 48 | int)) -}}
+{{- end -}}
+{{- end -}}
+{{- index $cache.values .key -}}
 {{- end -}}
 
 {{/*
@@ -331,12 +366,39 @@ client headers and proves itself with PROXY_SECRET. With OIDC on and the
 proxy secret off, turn the header fallback off unless env sets it.
 */}}
 {{- define "atlas.headerAuthDefaultOff" -}}
-{{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED")) (not (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_PROXY_SECRET_ENABLED"))) (kindIs "invalid" (index .Values.env "FEATURE_HEADER_AUTH_ENABLED")) -}}true{{- end -}}
+{{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED")) (not (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_PROXY_SECRET_ENABLED"))) (not (include "atlas.envSet" (dict "ctx" . "key" "FEATURE_HEADER_AUTH_ENABLED"))) -}}true{{- end -}}
 {{- end -}}
 
 {{/* Redis password the chart manages (empty when it comes from an existing Secret). */}}
 {{- define "atlas.redis.password" -}}
 {{- if not .Values.redis.auth.existingSecret -}}
-{{- .Values.redis.auth.password | default (include "atlas.generatedSecret" (dict "ctx" . "key" "REDIS_PASSWORD" "length" 32)) -}}
+{{- if .Values.redis.auth.password -}}
+{{- .Values.redis.auth.password -}}
+{{- else -}}
+{{- include "atlas.generatedSecret" (dict "ctx" . "key" "REDIS_PASSWORD" "length" 32) -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* PostgreSQL password the chart manages (empty when it comes from an existing Secret). */}}
+{{- define "atlas.postgresql.password" -}}
+{{- if not .Values.postgresql.auth.existingSecret -}}
+{{- if .Values.postgresql.auth.password -}}
+{{- .Values.postgresql.auth.password -}}
+{{- else -}}
+{{- include "atlas.generatedSecret" (dict "ctx" . "key" "POSTGRES_PASSWORD" "length" 32) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Whether a secret env var has a source: generated, secrets.values,
+secrets.existingSecretKeys, extraEnv, or (unknowable) extraEnvFrom.
+Takes {"ctx": $, "key": "NAME"}.
+*/}}
+{{- define "atlas.secretProvided" -}}
+{{- $ctx := .ctx -}}
+{{- $sources := concat (include "atlas.generatedKeys" $ctx | fromJsonArray) (include "atlas.secretValueKeys" $ctx | fromJsonArray) ($ctx.Values.secrets.existingSecretKeys | default list) -}}
+{{- range $ctx.Values.extraEnv -}}{{- $sources = append $sources .name -}}{{- end -}}
+{{- if or (has .key $sources) $ctx.Values.extraEnvFrom -}}true{{- end -}}
 {{- end -}}

@@ -211,7 +211,7 @@ jobs:
           git config user.name "atlas-release-bot"
           git config user.email "atlas-release-bot@users.noreply.github.com"
           # `changes` stages the deletions of the fragments composed above.
-          git add atlas/version.py pyproject.toml uv.lock CHANGELOG.md changes
+          git add atlas/version.py pyproject.toml uv.lock deploy/helm/Chart.yaml CHANGELOG.md changes
           git commit -m "chore(release): cut ${YEAR_MONTH} at v${NEW_VERSION}"
 
       - name: Push release branch

@@ -286,7 +286,7 @@ postgresql:
     username: atlas
     database: atlas_chat_history
     # -- Unset: a password is generated (kept across upgrades). If you set
-    # one, it must be URL-safe.
+    # one, use only letters, digits and . _ ~ - (the render fails otherwise).
     # password: <url-safe password>
     # -- Use an existing Secret for the password instead.
     existingSecret: ""
@@ -362,7 +362,7 @@ redis:
     pullPolicy: IfNotPresent
   auth:
     # -- Unset: a password is generated (kept across upgrades). If you set
-    # one, it must be URL-safe.
+    # one, use only letters, digits and . _ ~ - (the render fails otherwise).
     # password: <url-safe password>
     existingSecret: ""
     existingSecretPasswordKey: password
@@ -466,7 +466,8 @@ nginx:
   image:
     repository: docker.io/nginxinc/nginx-unprivileged
     tag: "1.29-alpine"
-    digest: ""
+    # Pinned like the other images; clear it to follow the tag.
+    digest: "sha256:0c79d56aee561a1d81c63f00eee5fb5fe29279560cdc55e91425133104c7fbe6"
     pullPolicy: IfNotPresent
   port: 8080
   clientMaxBodySize: 250m

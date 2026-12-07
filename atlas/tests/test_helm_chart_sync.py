@@ -57,16 +57,31 @@ def _values() -> dict:
     return yaml.safe_load(_values_text())
 
 
+def _represented_names() -> set[str]:
+    """Names values.yaml actually declares: `env` / `secrets.values` keys,
+    active or commented out (`# NAME: ...`), plus the explicit "Set by the
+    chart" / "Build-time only" notes above `env:`. A name that only appears
+    in prose elsewhere does not count."""
+    text = _values_text()
+    values = _values()
+    names = set(values.get("env") or {}) | set((values.get("secrets") or {}).get("values") or {})
+    names |= set(re.findall(r"^\s*#\s?([A-Z][A-Z0-9_]+):", text, re.MULTILINE))
+    start = text.index("# Set by the chart, not here:")
+    end = text.index("\nenv:", start)
+    names |= set(re.findall(r"\b([A-Z][A-Z0-9_]{2,})\b", text[start:end]))
+    return names
+
+
 @pytest.mark.parametrize("source", ["AppSettings", ".env.example"])
 def test_every_setting_is_represented_in_helm_values(source):
     names = _settings_env_names() if source == "AppSettings" else _env_example_names()
-    text = _values_text()
-    missing = sorted(n for n in names if not re.search(rf"\b{re.escape(n)}\b", text))
+    represented = _represented_names()
+    missing = sorted(names - represented)
     assert not missing, (
         f"{len(missing)} environment variable(s) from {source} are not represented in "
         f"deploy/helm/values.yaml: {missing}. Add each one under `env` (active or as a "
-        "commented default), under `secrets.values` if it is a credential, or to the "
-        "chart-managed / build-time notes. See AGENTS.md 'Helm chart'."
+        "commented `# NAME: default` line), under `secrets.values` if it is a credential, "
+        "or to the chart-managed / build-time notes above `env:`. See AGENTS.md 'Helm chart'."
     )
 
 

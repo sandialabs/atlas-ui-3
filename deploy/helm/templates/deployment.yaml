@@ -131,6 +131,9 @@ spec:
                   {{- if $redis }}
                   ok = ok and report.get("session_store", {}).get("status") == "ok"
                   {{- end }}
+                  if not ok:
+                      # Shown in the pod's "Startup probe failed" event.
+                      print("not ready: " + json.dumps(report)[:900])
                   sys.exit(0 if ok else 1)
             {{- else }}
             httpGet:

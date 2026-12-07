@@ -55,10 +55,16 @@ spec:
             exec:
               command: ["pg_isready", "-U", {{ $pg.auth.username | quote }}, "-d", {{ $pg.auth.database | quote }}, "-h", "127.0.0.1"]
             periodSeconds: 5
+          # First boot (initdb) or crash recovery on slow storage can take
+          # minutes; liveness must not kill it half way.
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ $pg.auth.username | quote }}, "-d", {{ $pg.auth.database | quote }}, "-h", "127.0.0.1"]
+            periodSeconds: 5
+            failureThreshold: 60
           livenessProbe:
             exec:
               command: ["pg_isready", "-U", {{ $pg.auth.username | quote }}, "-d", {{ $pg.auth.database | quote }}, "-h", "127.0.0.1"]
-            initialDelaySeconds: 30
             periodSeconds: 20
           {{- with $pg.resources }}
           resources:
