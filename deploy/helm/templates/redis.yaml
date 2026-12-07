@@ -21,6 +21,10 @@ spec:
       {{- include "atlas.selectorLabels" (dict "ctx" . "component" "session-store") | nindent 6 }}
   template:
     metadata:
+      annotations:
+        # Restart Redis when the chart-managed password changes, so it never
+        # keeps an old password the restarted API no longer sends.
+        checksum/auth: {{ printf "%s/%s/%s" (include "atlas.redis.password" .) $r.auth.existingSecret $r.auth.existingSecretPasswordKey | sha256sum }}
       labels:
         {{- include "atlas.labels" (dict "ctx" . "component" "session-store") | nindent 8 }}
     spec:
@@ -30,7 +34,7 @@ spec:
       {{- . | nindent 6 }}
       {{- end }}
       securityContext:
-        {{- include "atlas.companionPodSecurityContext" (dict "ctx" . "sc" $r.podSecurityContext) | nindent 8 }}
+        {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" $r.podSecurityContext) | nindent 8 }}
       containers:
         - name: redis
           image: {{ include "atlas.imageRef" (dict "image" $r.image "defaultTag" "7-alpine") | quote }}

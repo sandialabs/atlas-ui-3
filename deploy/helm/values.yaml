@@ -55,9 +55,11 @@ podAnnotations: {}
 podLabels: {}
 
 # -- Pod security context for the ATLAS pods. The image runs as UID 10001 and
-# does not need a fixed UID, so this works on OpenShift restricted-v2 as is.
+# does not need a fixed UID. fsGroup makes persistence claims writable; it is
+# dropped when openshift.enabled is true (the restricted-v2 SCC assigns one).
 podSecurityContext:
   runAsNonRoot: true
+  fsGroup: 10001
   seccompProfile:
     type: RuntimeDefault
 
@@ -212,6 +214,12 @@ config:
   files: {}
   # -- Mount this ConfigMap (keys are file names) instead of the chart's.
   existingConfigMap: ""
+  # -- Optional key -> path mapping for existingConfigMap. ConfigMap keys cannot
+  # contain "/", so map persona files into the personas/ subdirectory:
+  #   - {key: llmconfig.yml, path: llmconfig.yml}
+  #   - {key: personas__analyst.md, path: personas/analyst.md}
+  # When empty, every key is mounted at the config root.
+  existingConfigMapItems: []
 
 # ---------------------------------------------------------------------------
 # Secrets
@@ -393,11 +401,14 @@ externalRedis:
 # ---------------------------------------------------------------------------
 # emptyDir by default (per pod, lost on reschedule). Durable or shared data
 # belongs in PostgreSQL, Redis or S3 (AGENTS.md "Horizontal Scaling"). Enable a
-# claim only where you need the files to survive restarts; with more than one
-# replica it must be ReadWriteMany.
+# claim only where you need the files to survive restarts.
 persistence:
   # -- /data: MCP per-user OAuth tokens (MCP_TOKEN_STORAGE_DIR) and the
-  # DuckDB fallback used when no PostgreSQL is configured.
+  # DuckDB fallback used when no PostgreSQL is configured. Survives restarts
+  # with a claim, but do NOT share one claim between replicas: the token store
+  # caches per process and rewrites its file, so replicas would overwrite each
+  # other's tokens. With several replicas, users may re-authorize MCP servers
+  # per replica.
   data:
     enabled: false
     mountPath: /data
@@ -406,7 +417,9 @@ persistence:
     storageClass: ""
     accessModes: ["ReadWriteOnce"]
     annotations: {}
-  # -- /app/runtime: user feedback (RUNTIME_FEEDBACK_DIR), runtime logs.
+  # -- /app/runtime: user feedback (RUNTIME_FEEDBACK_DIR), runtime logs. Feedback
+  # files are written once per submission, so a ReadWriteMany claim can collect
+  # them from every replica.
   runtime:
     enabled: false
     mountPath: /app/runtime
@@ -525,6 +538,9 @@ env:
   # and proves itself with PROXY_SECRET in PROXY_SECRET_HEADER. With the
   # feature on and no secret, every request is rejected (fail closed).
   FEATURE_PROXY_SECRET_ENABLED: "true"
+  # Accept the identity header at all. With OIDC on and the proxy secret off,
+  # the chart sets this to "false" (unless set here): otherwise any client
+  # could claim any identity by sending the header.
   # FEATURE_HEADER_AUTH_ENABLED: "true"
   # AUTH_USER_HEADER: "X-User-Email"
   # AUTH_USER_HEADER_TYPE: "email-string"

@@ -14,10 +14,8 @@ spec:
   {{- with include "atlas.imagePullSecrets" . | trim }}
       {{- . | nindent 2 }}
       {{- end }}
-  {{- with .Values.podSecurityContext }}
   securityContext:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
+    {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" .Values.podSecurityContext) | nindent 4 }}
   containers:
     # Reuses the ATLAS image (python is already there; no extra image to mirror).
     - name: heartbeat

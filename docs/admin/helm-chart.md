@@ -81,6 +81,13 @@ Three ways, which can be combined:
    ATLAS refuses to start without `MCP_TOKEN_ENCRYPTION_KEY`, and replicas must
    share `CAPABILITY_TOKEN_SECRET`.
 
+More than one replica requires a shared `CAPABILITY_TOKEN_SECRET` (generated
+or supplied); the chart refuses to render without one. Empty entries in
+`secrets.values` count as not set. Changing `redis.auth.password` restarts the
+bundled Redis with it; the bundled PostgreSQL only reads its password when the
+volume is first initialized, so change it with `ALTER USER` before updating
+the chart.
+
 Secrets are injected one `secretKeyRef` per key, so nothing else stored in a
 Secret reaches the process environment (or stdio MCP servers it starts).
 
@@ -106,9 +113,14 @@ The default is header authentication behind an authenticating reverse proxy
 (`FEATURE_PROXY_SECRET_ENABLED=true`): the proxy sets `X-User-Email` and sends
 the generated `PROXY_SECRET` in `X-Proxy-Secret`; requests without it are
 rejected. For login handled by ATLAS itself, set
-`FEATURE_PROXY_SECRET_ENABLED=false`, `FEATURE_OIDC_AUTH_ENABLED=true`,
+`FEATURE_PROXY_SECRET_ENABLED=false`, `FEATURE_HEADER_AUTH_ENABLED=false`,
+`FEATURE_OIDC_AUTH_ENABLED=true`,
 `OIDC_ISSUER`, `OIDC_CLIENT_ID` and the client secret, and register
-`<publicUrl>/auth/oidc/callback` with the identity provider. See
+`<publicUrl>/auth/oidc/callback` with the identity provider. Header
+authentication defaults to on in ATLAS and is a fallback when no OIDC session
+exists, so without the proxy secret any client could claim an identity by
+sending the header; the chart therefore sets `FEATURE_HEADER_AUTH_ENABLED=false`
+when OIDC is on and the proxy secret is off, unless you set it yourself. See
 [Authentication](authentication.md).
 
 ## Scaling and shared state
@@ -124,10 +136,13 @@ chart refuses to render otherwise:
 - S3: `env.USE_MOCK_S3: "false"` with the `S3_*` settings.
 
 Per-pod paths (`/data`, `/app/runtime`, `/app/logs`) are `emptyDir` by
-default. MCP per-user OAuth tokens (`MCP_TOKEN_STORAGE_DIR=/data/tokens`) and
-user feedback files are therefore per replica; enable
-`persistence.data` / `persistence.runtime` with a `ReadWriteMany` claim if
-they must be shared. The connection budgets in `values.yaml`
+default (pods get `fsGroup: 10001`, so enabled claims are writable). MCP
+per-user OAuth tokens (`MCP_TOKEN_STORAGE_DIR=/data/tokens`) are per replica,
+and sharing them is not supported: the token store caches per process and
+rewrites its file, so replicas on one `ReadWriteMany` claim would overwrite
+each other's tokens. With several replicas, a user may have to authorize an
+MCP server again on another replica. User feedback files can be collected
+from every replica with a `ReadWriteMany` claim on `persistence.runtime`. The connection budgets in `values.yaml`
 (`REDIS_MAX_CONNECTIONS`, `CHAT_HISTORY_DB_POOL_SIZE` +
 `CHAT_HISTORY_DB_MAX_OVERFLOW`) are per replica; keep replicas x budget (plus
 one surge replica) below `redis.maxClients` and `postgresql.maxConnections`.

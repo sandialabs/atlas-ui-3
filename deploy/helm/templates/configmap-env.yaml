@@ -24,10 +24,13 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- if include "atlas.headerAuthDefaultOff" . -}}
+{{- $_ := set $env "FEATURE_HEADER_AUTH_ENABLED" "false" -}}
+{{- end -}}
 {{- if include "atlas.redis.enabled" . -}}
 {{- $_ := set $env "SESSION_REPOSITORY_TYPE" "redis" -}}
 {{- if not (hasKey $env "REDIS_KEY_PREFIX") -}}
-{{- $_ := set $env "REDIS_KEY_PREFIX" (include "atlas.fullname" .) -}}
+{{- $_ := set $env "REDIS_KEY_PREFIX" (printf "%s-%s" .Release.Namespace (include "atlas.fullname" .)) -}}
 {{- end -}}
 {{- end -}}
 apiVersion: v1

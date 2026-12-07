@@ -29,7 +29,7 @@ spec:
       {{- . | nindent 6 }}
       {{- end }}
       securityContext:
-        {{- include "atlas.companionPodSecurityContext" (dict "ctx" . "sc" $pg.podSecurityContext) | nindent 8 }}
+        {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" $pg.podSecurityContext) | nindent 8 }}
       containers:
         - name: postgresql
           image: {{ include "atlas.imageRef" (dict "image" $pg.image "defaultTag" "16-alpine") | quote }}

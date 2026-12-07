@@ -82,6 +82,8 @@ networkPolicy:
 env:
   # OIDC instead of header auth
   FEATURE_PROXY_SECRET_ENABLED: "false"
+  # No identity header from clients: every request must carry an OIDC session.
+  FEATURE_HEADER_AUTH_ENABLED: "false"
   FEATURE_OIDC_AUTH_ENABLED: "true"
   OIDC_ISSUER: "https://idp.example.com/realms/atlas"
   OIDC_CLIENT_ID: "atlas"

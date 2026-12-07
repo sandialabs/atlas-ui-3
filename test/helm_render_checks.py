@@ -357,6 +357,42 @@ def _guards() -> None:
     render_fails({"secrets.generate": False}, "MCP_TOKEN_ENCRYPTION_KEY")
 
 
+@check("review fixes: header auth off with OIDC, namespaced Redis prefix, python preStop, fsGroup, Redis restarts on password change")
+def _review_fixes() -> None:
+    docs = render({"env.FEATURE_OIDC_AUTH_ENABLED": "true", "env.FEATURE_PROXY_SECRET_ENABLED": "false"})
+    cm = env_configmap(docs)
+    assert cm["FEATURE_HEADER_AUTH_ENABLED"] == "false"
+    assert cm["REDIS_KEY_PREFIX"] == f"atlas-{FULL}", cm["REDIS_KEY_PREFIX"]
+    docs = render({"env.FEATURE_OIDC_AUTH_ENABLED": "true", "env.FEATURE_PROXY_SECRET_ENABLED": "false",
+                   "env.FEATURE_HEADER_AUTH_ENABLED": "true"})
+    assert env_configmap(docs)["FEATURE_HEADER_AUTH_ENABLED"] == "true", "an explicit value must win"
+    assert "FEATURE_HEADER_AUTH_ENABLED" not in env_configmap(render())
+    spec = api_deployment(render())["spec"]["template"]["spec"]
+    assert spec["securityContext"]["fsGroup"] == 10001
+    pre_stop = spec["containers"][0]["lifecycle"]["preStop"]["exec"]["command"]
+    assert pre_stop[0] == "python" and "sleep" not in pre_stop[0], pre_stop
+
+    def redis_auth(password: str) -> str:
+        d = render({"redis.auth.password": password})
+        return named(d, "Deployment", f"{FULL}-redis")["spec"]["template"]["metadata"]["annotations"]["checksum/auth"]
+    assert redis_auth("first-password") != redis_auth("second-password")
+
+
+@check("review fixes: empty secret values are absent; existing ConfigMap items; capability secret guard")
+def _review_fixes_secrets() -> None:
+    docs = render(files=[values_file({"secrets": {"values": {"OPENAI_API_KEY": "", "MCP_TOKEN_ENCRYPTION_KEY": None}}})])
+    env = api_env(docs)
+    assert "OPENAI_API_KEY" not in env, "an empty secrets.values entry must not create a secretKeyRef"
+    assert env["MCP_TOKEN_ENCRYPTION_KEY"]["valueFrom"]["secretKeyRef"]["name"] == FULL
+    assert "MCP_TOKEN_ENCRYPTION_KEY" in named(docs, "Secret", FULL)["data"], "empty entry must fall back to generation"
+    docs = render(files=[values_file({"config": {"existingConfigMap": "mine", "existingConfigMapItems": [
+        {"key": "personas__a.md", "path": "personas/a.md"}]}})])
+    vol = next(v for v in api_deployment(docs)["spec"]["template"]["spec"]["volumes"] if v["name"] == "config")
+    assert vol["configMap"]["items"] == [{"key": "personas__a.md", "path": "personas/a.md"}]
+    render_fails({"replicaCount": 2, "env.USE_MOCK_S3": "false", "secrets.generate": False,
+                  "secrets.values.MCP_TOKEN_ENCRYPTION_KEY": "x" * 40}, "shared CAPABILITY_TOKEN_SECRET")
+
+
 def main() -> int:
     total = len(results)
     failed = [r for r in results if not r[1]]

@@ -53,10 +53,8 @@ spec:
       {{- with .Values.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
-      {{- with .Values.podSecurityContext }}
       securityContext:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" .Values.podSecurityContext) | nindent 8 }}
       {{- if or (and .Values.migrations.enabled $chatHistory) .Values.extraInitContainers }}
       initContainers:
         {{- if and .Values.migrations.enabled $chatHistory }}
@@ -161,7 +159,8 @@ spec:
             # close sockets so clients reconnect (and resume) elsewhere.
             preStop:
               exec:
-                command: ["sleep", {{ .Values.preStopSleepSeconds | quote }}]
+                # python, not sleep: the hardened (distroless) image has no sleep binary.
+                command: ["python", "-c", "import time; time.sleep({{ int .Values.preStopSleepSeconds }})"]
           {{- with .Values.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -209,6 +208,10 @@ spec:
         - name: config
           configMap:
             name: {{ .Values.config.existingConfigMap }}
+            {{- with .Values.config.existingConfigMapItems }}
+            items:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
         {{- else if .Values.config.enabled }}
         - name: config
           configMap:

@@ -180,9 +180,10 @@ Keys the chart generates for the API when nobody supplied them, as a list.
 {{- $keys = append $keys "OIDC_SESSION_SECRET" -}}
 {{- end -}}
 {{- end -}}
+{{- $provided := include "atlas.secretValueKeys" . | fromJsonArray -}}
 {{- $out := list -}}
 {{- range $keys -}}
-{{- if not (or (hasKey $.Values.secrets.values .) (has . $.Values.secrets.existingSecretKeys)) -}}
+{{- if not (or (has . $provided) (has . $.Values.secrets.existingSecretKeys)) -}}
 {{- $out = append $out . -}}
 {{- end -}}
 {{- end -}}
@@ -196,7 +197,7 @@ environment (and from there into stdio MCP server children).
 */}}
 {{- define "atlas.secretEnv" -}}
 {{- $chartSecret := include "atlas.secretName" . -}}
-{{- range $key := keys .Values.secrets.values | sortAlpha }}
+{{- range $key := include "atlas.secretValueKeys" . | fromJsonArray }}
 {{- if not (has $key $.Values.secrets.existingSecretKeys) }}
 - name: {{ $key }}
   valueFrom:
@@ -276,11 +277,12 @@ Chat-history database connection for the API and the migrate init container.
 {{- end -}}
 
 {{/*
-Pod security context for the bundled PostgreSQL/Redis. On OpenShift the
-restricted SCC assigns the UID/GID itself, so fixed IDs are dropped.
+Pod security context (ATLAS, test pod, bundled PostgreSQL/Redis). On
+OpenShift the restricted SCC assigns UID/GID/fsGroup itself, so fixed IDs
+are dropped.
 Takes {"ctx": $, "sc": <podSecurityContext values>}.
 */}}
-{{- define "atlas.companionPodSecurityContext" -}}
+{{- define "atlas.podSecurityContext" -}}
 {{- $sc := deepCopy .sc -}}
 {{- if .ctx.Values.openshift.enabled -}}
 {{- $sc = omit $sc "runAsUser" "runAsGroup" "fsGroup" -}}
@@ -310,4 +312,31 @@ files/config/ tree (when useChartFiles), overridden by config.files.
 {{/* ConfigMap keys cannot contain "/": personas/x.md -> personas__x.md */}}
 {{- define "atlas.configKey" -}}
 {{- replace "/" "__" . -}}
+{{- end -}}
+
+{{/* Keys of secrets.values that carry a value (empty/null entries are absent), sorted, as JSON. */}}
+{{- define "atlas.secretValueKeys" -}}
+{{- $out := list -}}
+{{- range $key, $value := .Values.secrets.values -}}
+{{- if and (not (kindIs "invalid" $value)) (ne (toString $value) "") -}}
+{{- $out = append $out $key -}}
+{{- end -}}
+{{- end -}}
+{{- sortAlpha $out | toJson -}}
+{{- end -}}
+
+{{/*
+Header auth (AUTH_USER_HEADER) is spoofable unless a trusted proxy strips
+client headers and proves itself with PROXY_SECRET. With OIDC on and the
+proxy secret off, turn the header fallback off unless env sets it.
+*/}}
+{{- define "atlas.headerAuthDefaultOff" -}}
+{{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED")) (not (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_PROXY_SECRET_ENABLED"))) (kindIs "invalid" (index .Values.env "FEATURE_HEADER_AUTH_ENABLED")) -}}true{{- end -}}
+{{- end -}}
+
+{{/* Redis password the chart manages (empty when it comes from an existing Secret). */}}
+{{- define "atlas.redis.password" -}}
+{{- if not .Values.redis.auth.existingSecret -}}
+{{- .Values.redis.auth.password | default (include "atlas.generatedSecret" (dict "ctx" . "key" "REDIS_PASSWORD" "length" 32)) -}}
+{{- end -}}
 {{- end -}}
