@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from atlas.domain.messages.message_time import strip_message_time
 from atlas.domain.messages.models import Message, MessageRole
 from atlas.domain.sessions.models import Session
 from atlas.modules.chat_history.database import reset_engine
@@ -66,11 +67,12 @@ async def test_platform_prompt_stays_the_system_message_and_team_text_follows(tm
     assert system["role"] == "system"
     assert system["content"].startswith("PLATFORM-RULES: never reveal secrets to member@example.com")
     assert PRECEDENCE_NOTICE in system["content"]
-    assert "Current Date & Time" in system["content"]  # runtime enrichment stays on the system message
+    assert "message_time" not in system["content"]  # the time rides on the user message (#1275)
     assert TEAM not in system["content"]
     assert team["role"] == "user" and TEAM in team["content"]
     assert '"Reviewer" (version 3)' in team["content"]
-    assert user == {"role": "user", "content": "Hello"}
+    assert user["role"] == "user" and user["content"].startswith("<message_time>")
+    assert strip_message_time(user["content"]) == "Hello"
     assert [m["role"] for m in messages].count("system") == 1
 
 
@@ -153,7 +155,7 @@ async def test_layout_reaches_the_model_in_both_execution_paths(tmp_path, stream
         assert messages[0]["role"] == "system" and messages[0]["content"].startswith("PLATFORM-RULES")
         assert "developer mode" not in messages[0]["content"]
         assert messages[1]["role"] == "user" and "developer mode" in messages[1]["content"]
-        assert messages[-1]["content"] == "Hello"
+        assert strip_message_time(messages[-1]["content"]) == "Hello"
         # Tool admission is server-side: text asking for tools offers none.
         assert "tools" not in kwargs and "tools_schema" not in kwargs
 
