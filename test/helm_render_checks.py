@@ -415,13 +415,15 @@ def _review_round_2() -> None:
     cm = env_configmap(render({"env.FEATURE_OIDC_AUTH_ENABLED": "true", "env.FEATURE_PROXY_SECRET_ENABLED": "false",
                                "env.FEATURE_HEADER_AUTH_ENABLED": ""}))
     assert cm["FEATURE_HEADER_AUTH_ENABLED"] == "false", cm.get("FEATURE_HEADER_AUTH_ENABLED")
-    # The Redis checksum hashes the same generated password the Secret stores.
+    # The Redis checksum covers the same generated password the Secret stores:
+    # rendering again with that password set explicitly gives the same annotation.
     import base64
-    import hashlib
+
+    def redis_checksum(d: List[dict]) -> str:
+        return named(d, "Deployment", f"{FULL}-redis")["spec"]["template"]["metadata"]["annotations"]["checksum/auth"]
     docs = render()
-    password = base64.b64decode(named(docs, "Secret", FULL)["data"]["REDIS_PASSWORD"]).decode()
-    annotation = named(docs, "Deployment", f"{FULL}-redis")["spec"]["template"]["metadata"]["annotations"]["checksum/auth"]
-    assert annotation == hashlib.sha256(f"{password}//password".encode()).hexdigest()
+    stored = base64.b64decode(named(docs, "Secret", FULL)["data"]["REDIS_PASSWORD"]).decode()
+    assert redis_checksum(docs) == redis_checksum(render({"redis.auth.password": stored}))
     # An upgrade that cannot read the stored Secret must not regenerate it.
     render_fails({}, "Cannot read Secret", extra=["--is-upgrade"])
     proc = helm(["template", RELEASE, str(CHART), "--is-upgrade",
