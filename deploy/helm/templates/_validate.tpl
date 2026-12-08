@@ -75,8 +75,8 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- end -}}
 {{- end -}}
 {{- range .Values.extraEnv -}}
-{{- if and (hasKey . "value") (regexMatch $credentialKey .name) -}}
-{{- fail (printf "extraEnv %s has a literal value and looks like a credential (it would be stored in the Deployment): use valueFrom.secretKeyRef, secrets.values or secrets.existingSecret." .name) -}}
+{{- if and (regexMatch $credentialKey .name) (not (dig "valueFrom" "secretKeyRef" "" .)) -}}
+{{- fail (printf "extraEnv %s looks like a credential but does not come from a Secret (a literal value is stored in the Deployment, a ConfigMap in plain text): use valueFrom.secretKeyRef, secrets.values or secrets.existingSecret." .name) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

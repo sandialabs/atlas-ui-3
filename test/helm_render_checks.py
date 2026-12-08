@@ -437,14 +437,16 @@ def _review_round_2() -> None:
     assert "@sha256:" in nginx["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
-@check("review rounds 3-4: URL credentials, extraEnv literals, extraEnvFrom sources, null env, upgrade opt-in, generated-keys record")
+@check("review rounds 3-5: URL credentials, extraEnv credential sources, extraEnvFrom sources, null env, upgrade opt-in, generated-keys record")
 def _review_round_3() -> None:
     render_fails({"env.CHAT_HISTORY_DB_URL": "postgresql://u:p@h/db"}, "env.CHAT_HISTORY_DB_URL is managed by the chart")
     render_fails({"env.REDIS_URL": "redis://h:6379/0"}, "env.REDIS_URL is managed by the chart")
     render_fails({"env.HELP_CONTENT_URL": "https://user:pw@host/help"}, "is a URL with a password")
     render({"env.HELP_CONTENT_URL": "https://host/help?ref=a@b"})
     render_fails({"env.SOME_CREDENTIALS": "x"}, "looks like a credential")
-    render_fails({"extraEnv[0].name": "OPENAI_API_KEY", "extraEnv[0].value": "sk-x"}, "has a literal value")
+    render_fails({"extraEnv[0].name": "OPENAI_API_KEY", "extraEnv[0].value": "sk-x"}, "does not come from a Secret")
+    render_fails({"extraEnv[0].name": "PROXY_SECRET", "extraEnv[0].valueFrom.configMapKeyRef.name": "cm",
+                  "extraEnv[0].valueFrom.configMapKeyRef.key": "k"}, "does not come from a Secret")
     render({"extraEnv[0].name": "OPENAI_API_KEY", "extraEnv[0].valueFrom.secretKeyRef.name": "s",
             "extraEnv[0].valueFrom.secretKeyRef.key": "k"})
     no_generate = {"secrets.generate": False, "env.FEATURE_PROXY_SECRET_ENABLED": "false"}
@@ -458,6 +460,9 @@ def _review_round_3() -> None:
                   "extraEnvFrom[0].prefix": "OTHER_",
                   "secrets.extraEnvFromKeys[0]": "MCP_TOKEN_ENCRYPTION_KEY"}, "MCP_TOKEN_ENCRYPTION_KEY")
     render_fails({"secrets.extraEnvFromKeys[0]": "PROXY_SECRET"}, "extraEnvFrom has no secretRef")
+    # extraEnvFromKeys lists env var names, after the secretRef's prefix.
+    render({**no_generate, "extraEnvFrom[0].secretRef.name": "atlas-keys", "extraEnvFrom[0].prefix": "MCP_",
+            "secrets.extraEnvFromKeys[0]": "MCP_TOKEN_ENCRYPTION_KEY"})
     render(files=[values_file({"env": None})])
     render_fails({}, "Set secrets.allowGenerateOnUpgrade=true only", extra=["--is-upgrade"])
     assert helm(["template", RELEASE, str(CHART), "--is-upgrade",

@@ -275,7 +275,8 @@ secrets:
   # stored MCP tokens and database passwords are never silently replaced.
   # Set true only for an upgrade of a release that never had a chart Secret.
   allowGenerateOnUpgrade: false
-  # -- Keys an extraEnvFrom secretRef provides, for the credential checks when
+  # -- Env var names (after any extraEnvFrom prefix) that an extraEnvFrom
+  # secretRef provides, for the credential checks when
   # the chart cannot read that Secret (helm template, Secret created later).
   # A readable secretRef is checked directly and needs no entry here.
   extraEnvFromKeys: []

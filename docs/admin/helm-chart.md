@@ -103,8 +103,10 @@ sync: set `secrets.generate=false` and supply every credential through
 `redis.auth.existingSecret` for the bundled services. A key missing from an
 existing Secret is generated normally when the chart never generated it before
 (a feature turned on later); the Secret's `atlas/generated-keys` annotation
-records which keys it did generate, and an upgrade refuses to replace one of
-those that was removed by hand. Set
+records which keys it did generate (or reused from the Secret), and an
+upgrade refuses to replace one of those that was removed by hand. Recorded
+keys stay in the Secret when their feature is turned off, so turning it back
+on reuses them. Set
 `secrets.allowGenerateOnUpgrade=true` only to upgrade a release that never had
 a chart Secret.
 
@@ -113,15 +115,15 @@ The render also fails, with the fix in the message, when:
 - an `env` key ends in `_KEY`, `_SECRET`, `_PASSWORD`, `_TOKEN`, `_SALT`,
   `_CREDENTIALS` or `_DSN`, an `env` value is a URL with a password, or `env`
   sets the chart-managed `CHAT_HISTORY_DB_URL` / `REDIS_URL` (all would land in
-  the plain ConfigMap); likewise an `extraEnv` credential with a literal
-  `value` instead of `valueFrom`;
+  the plain ConfigMap); likewise an `extraEnv` credential that does not use
+  `valueFrom.secretKeyRef` (a literal `value`, a `configMapKeyRef`);
 - `FEATURE_PROXY_SECRET_ENABLED` (default on) is on with header auth and no
   `PROXY_SECRET` source, or OIDC is on with no `OIDC_SESSION_SECRET` source
   (ATLAS would reject every request, or turn OIDC off). `extraEnv` entries
   count as sources, and so do `extraEnvFrom` `secretRef`s whose Secret the
   chart can read and that hold the key. When the chart cannot read it
   (`helm template`, a Secret created later), list the keys it provides in
-  `secrets.extraEnvFromKeys`;
+  `secrets.extraEnvFromKeys` (env var names, after any `prefix`);
 - `postgresql.auth.password`, `username`, `database` or `redis.auth.password`
   contain characters other than letters, digits and `. _ ~ -` (they are
   embedded unescaped in the connection URLs).

@@ -398,18 +398,19 @@ proxy secret off, turn the header fallback off unless env sets it.
 Whether a secret env var has a source: generated, secrets.values,
 secrets.existingSecretKeys, extraEnv, or an extraEnvFrom secretRef. A
 secretRef counts when `lookup` shows it holds the key; when it cannot be read
-(helm template, Secret created later) only keys listed in
-secrets.extraEnvFromKeys count.
+(helm template, Secret created later) only env var names (after any prefix)
+listed in secrets.extraEnvFromKeys count. Secrets are only looked up while
+the key is still unaccounted for.
 Takes {"ctx": $, "key": "NAME"}.
 */}}
 {{- define "atlas.secretProvided" -}}
 {{- $ctx := .ctx -}}
 {{- $key := .key -}}
 {{- $sources := concat (include "atlas.generatedKeys" $ctx | fromJsonArray) (include "atlas.secretValueKeys" $ctx | fromJsonArray) ($ctx.Values.secrets.existingSecretKeys | default list) -}}
-{{- range $ctx.Values.extraEnv -}}{{- $sources = append $sources .name -}}{{- end -}}
+{{- range $ctx.Values.extraEnv -}}{{- if dig "valueFrom" "secretKeyRef" "" . -}}{{- $sources = append $sources .name -}}{{- end -}}{{- end -}}
 {{- $found := has $key $sources -}}
 {{- range $ctx.Values.extraEnvFrom -}}
-{{- if and .secretRef (hasPrefix (.prefix | default "") $key) -}}
+{{- if and (not $found) .secretRef (hasPrefix (.prefix | default "") $key) -}}
 {{- $s := lookup "v1" "Secret" $ctx.Release.Namespace .secretRef.name -}}
 {{- if or (and (empty $s) (has $key ($ctx.Values.secrets.extraEnvFromKeys | default list))) (hasKey (dig "data" dict $s) (trimPrefix (.prefix | default "") $key)) -}}
 {{- $found = true -}}
