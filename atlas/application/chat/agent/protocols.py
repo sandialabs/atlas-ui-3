@@ -44,6 +44,10 @@ class AgentContext:
     # keeps the working transcript inside the model's window at step
     # boundaries and recovers from a context-length error. None disables it.
     compaction: Optional[Any] = None
+    # Tags user messages with their send time (issue #1275), so a steering
+    # message reaches the live model with the same bytes that later turns
+    # render for it from history. None means time injection is off.
+    time_annotator: Optional[Any] = None
 
 
 @dataclass

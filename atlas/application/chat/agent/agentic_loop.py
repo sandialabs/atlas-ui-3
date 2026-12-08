@@ -675,12 +675,19 @@ def _inject_steering(
                 "Truncated a steering message from %d to %d chars at step %d",
                 len(text), _STEERING_MAX_CHARS, step,
             )
-        messages.append({"role": "user", "content": text})
-        context.history.add_message(Message(
+        previous_user_ts = context.history.last_user_timestamp()
+        stored = Message(
             role=MessageRole.USER,
             content=text,
             metadata={"steered": True, "step": step},
-        ))
+        )
+        context.history.add_message(stored)
+        # The live request gets the same <message_time> tag later turns render
+        # for this row from history (issue #1275), so the bytes the model saw
+        # here stay a cacheable prefix. The stored content stays plain.
+        annotator = getattr(context, "time_annotator", None)
+        live = annotator.annotate(text, stored.timestamp, previous_user_ts) if annotator is not None else text
+        messages.append({"role": "user", "content": live})
         drained += 1
     if drained:
         logger.info(

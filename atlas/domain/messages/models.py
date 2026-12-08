@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from uuid import UUID, uuid4
 
 from atlas.domain.chat.citation_register import CITATIONS_METADATA_KEY
@@ -13,6 +13,9 @@ from atlas.domain.messages.canvas_context import (
     canvas_folds,
     latest_canvas_supplement,
 )
+
+if TYPE_CHECKING:
+    from atlas.domain.messages.message_time import MessageTimeAnnotator
 
 # A compaction record (issue #877). The row marks where in the transcript the
 # context was compacted and carries the checkpoint itself in its metadata; the
@@ -217,8 +220,27 @@ class ConversationHistory:
         self.messages = self.messages[:cut_at]
         return removed
 
-    def get_messages_for_llm(self) -> List[Dict[str, str]]:
+    def last_user_timestamp(self) -> Optional[datetime]:
+        """Timestamp of the newest user message the model sees, or None.
+
+        Matches the "previous user message" ``get_messages_for_llm`` uses for
+        the elapsed-time note (display-only rows are skipped).
+        """
+        for msg in reversed(self.messages):
+            if msg.role == MessageRole.USER and msg.metadata.get("message_type") not in DISPLAY_ONLY_MESSAGE_TYPES:
+                return msg.timestamp
+        return None
+
+    def get_messages_for_llm(
+        self, time_annotator: Optional["MessageTimeAnnotator"] = None,
+    ) -> List[Dict[str, str]]:
         """Get messages formatted for LLM API.
+
+        With a ``time_annotator`` (issue #1275), every user message is prefixed
+        with a ``<message_time>`` tag rendered from its own stored timestamp
+        (and the previous user message's, for the elapsed-time note). The tag
+        depends only on stored data, so a message renders the same bytes on
+        every turn and the request prefix stays cacheable.
 
         Display-only messages (``message_type`` in :data:`DISPLAY_ONLY_MESSAGE_TYPES`)
         are excluded. These are records kept purely so the UI can re-render a
@@ -296,10 +318,18 @@ class ConversationHistory:
 
         out: List[Dict[str, str]] = []
         pending_block = checkpoint_block
+        # Tracked over every user message, compacted ones included, so the
+        # elapsed-time note of a message does not change when a checkpoint
+        # later covers the message before it.
+        previous_user_ts: Optional[datetime] = None
         for index, msg in enumerate(self.messages):
-            if index <= covered_through:
-                continue
             if msg.metadata.get("message_type") in DISPLAY_ONLY_MESSAGE_TYPES:
+                continue
+            is_user = msg.role == MessageRole.USER
+            sent_at, prior = (msg.timestamp, previous_user_ts) if is_user else (None, None)
+            if is_user:
+                previous_user_ts = msg.timestamp
+            if index <= covered_through:
                 continue
             content = msg.content
             if pending_block:
@@ -314,6 +344,11 @@ class ConversationHistory:
             if citation_line and index == citation_index:
                 content = f"{content}\n\n{citation_line}" if content else citation_line
             content = append_canvas_block(content, canvas_by_index.get(index))
+            if is_user and time_annotator is not None:
+                # Always the very first thing in the message (ahead of a folded
+                # checkpoint block), so strip_message_time only ever needs to
+                # look at the start of the content.
+                content = time_annotator.annotate(content, sent_at, prior)
             out.append({"role": msg.role.value, "content": content})
         if pending_block:
             out.append({"role": MessageRole.USER.value, "content": pending_block})
