@@ -138,6 +138,7 @@ def test_a_lookup_that_cannot_be_submitted_counts_as_stored(monkeypatch):
             raise AssertionError("the pool is shut down")
 
     assert asyncio.run(main._conversation_may_be_stored(_Service(_NeverAsked()), "conv")) is True
+    assert main._store_lookups_pending == 1, "a lookup that may already be queued must keep its place"
 
 
 def test_a_store_that_raises_counts_as_stored(lookup_pool):

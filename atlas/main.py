@@ -1074,6 +1074,7 @@ async def _conversation_may_be_stored(chat_service, conversation_id) -> bool:
     except Exception:
         # The place is not given back here: a submission can fail after the
         # lookup is queued, and the worker that takes it gives the place back.
+        # One that fails before queuing (pool shut down, at process exit) keeps it.
         logger.warning("Could not start checking whether a resumed conversation is stored", exc_info=True)
         return True
 
