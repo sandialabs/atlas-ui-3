@@ -38,6 +38,7 @@ from .utilities.effective_tools import (
     has_search_tool,
     resolve_effective_tools,
 )
+from .utilities.memory_turn import apply_memory_tools
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +329,21 @@ class ChatOrchestrator:
             "model could not read the sources you selected."
         )
 
+    async def _warn_if_memory_unavailable(
+        self, session: Session, model_supports_tools: bool, only_rag: bool
+    ) -> None:
+        """One line when the user asked for memory but this turn cannot use it."""
+        if session.context.get("memory_requested") is not True:
+            return
+        reason = session.context.get("memory_refusal")
+        if not reason and session.context.get("memory_enabled") is True:
+            if not model_supports_tools:
+                reason = "This model cannot use tools, so memory is unavailable."
+            elif only_rag:
+                reason = "Memory is not used in RAG-only mode."
+        if reason:
+            await self.event_publisher.publish_warning(message=reason)
+
     async def _warn_if_sources_unsearchable(
         self,
         selected_tools: Optional[List[str]],
@@ -597,6 +613,17 @@ class ChatOrchestrator:
             and not only_rag
             and self._search_allowed_with_outbound_tools(selected_tools),
         )
+        # Built-in memory: the "Use memory" switch (decided server-side in
+        # service.py) adds every memory tool, or removes any that arrived from
+        # the client or a stored selection. Before the hook, so a hook can
+        # narrow them away like any other tool but never add one.
+        effective_tools = apply_memory_tools(
+            effective_tools,
+            memory_enabled=session.context.get("memory_enabled") is True,
+            app_settings=getattr(self.config_manager, "app_settings", None),
+            imply=model_supports_tools and not only_rag,
+        )
+        await self._warn_if_memory_unavailable(session, model_supports_tools, only_rag)
 
         # UserPromptSubmit hook (GH #713): fires after the user message is added,
         # before file ingestion and mode dispatch. A hook may rewrite/redact the

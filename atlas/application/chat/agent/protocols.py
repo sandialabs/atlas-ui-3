@@ -36,6 +36,10 @@ class AgentContext:
     # honour it -- ``atlas_launch_subagent`` refuses to start a sub-conversation, whose
     # transcript is saved by definition (#925).
     incognito: bool = False
+    # Built-in memory for this turn, decided server-side by ChatService from
+    # the user's "Use memory" switch, incognito and the compliance level.
+    # Memory tools refuse to run unless it is exactly True.
+    memory_enabled: bool = False
     # User opted into auto-approve for this turn. The tool gate reads the
     # run record when one is bound; this copy covers a turn that is not a
     # tracked run, so the decision still does not wait on a browser.

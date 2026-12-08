@@ -32,6 +32,7 @@ from atlas.modules.mcp_tools.atlas_server import (
     RESULT_TOOL_NAME,
     SEARCH_TOOL_NAME,
     is_deprecated_tool_alias,
+    is_memory_tool,
     launch_tool_enabled,
     normalize_tool_name,
     search_kwargs_for,
@@ -973,6 +974,15 @@ class ExecutionMixin:
                 resolved_name,
             )
         # Handle canvas pseudo-tool
+        if is_memory_tool(resolved_name):
+            # Built-in memory. Every gate (deployment flag, the user's "Use
+            # memory" switch, incognito, compliance level) is re-checked from
+            # the trusted context inside, whatever route brought the name here.
+            from atlas.modules.memory.memory_tool_executor import execute_memory_tool
+
+            return await execute_memory_tool(
+                tool_call, resolved_name, context, _client().config_manager.app_settings
+            )
         if resolved_name == CANVAS_TOOL_NAME:
             # Canvas tool just returns the content - it's handled by frontend
             content = tool_call.arguments.get("content", "")

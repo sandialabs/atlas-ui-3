@@ -1354,3 +1354,27 @@ class TestTheSessionUserReachesTheSchemaScopingAPI:
         args, kwargs = tool_mgr.get_tools_schema.call_args
         passed = kwargs.get("user_email") or (args[1] if len(args) > 1 else None)
         assert passed == "test@example.com"
+
+
+# -- Tests: built-in memory switch reaches tool execution ----------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_memory_switch_reaches_the_tool_context(enabled):
+    """Agent-mode tool calls carry the turn's memory decision; without it the
+    memory tool executor refuses every call as 'turned off'."""
+    llm = FakeLLM([
+        LLMResponse(content="", tool_calls=[_make_tool_call("c1", "atlas_memory_search", '{"query": "x"}')]),
+        LLMResponse(content="done"),
+    ])
+    mgr = _make_tool_manager({"atlas_memory_search": "{}"})
+    ctx = _make_context()
+    ctx.memory_enabled = enabled
+    _, handler = _collect_events()
+    await _make_loop(llm, mgr).run(
+        model="test-model", messages=[{"role": "user", "content": "Hi"}], context=ctx,
+        selected_tools=["atlas_memory_search"], data_sources=None, max_steps=3,
+        temperature=0.7, event_handler=handler,
+    )
+    contexts = [c.kwargs.get("context") or c.args[1] for c in mgr.execute_tool.await_args_list]
+    assert contexts and all(c["memory_enabled"] is enabled for c in contexts)

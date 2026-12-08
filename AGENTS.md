@@ -255,6 +255,7 @@ Distinguish between unnecessary interface clutter and information essential to u
 - `FEATURE_COMPLIANCE_LEVELS_ENABLED` - Compliance level enforcement
 - `FEATURE_COMPLIANCE_LEVEL_REQUIRED` - Require a concrete compliance level per turn (no "All Levels"); `COMPLIANCE_DEFAULT_LEVEL` picks the starting level
 - `FEATURE_AGENT_MODE_AVAILABLE` - Agent mode UI toggle
+- `FEATURE_MEMORY_ENABLED` - Built-in memory (needs chat history): per-user memories partitioned by (user, compliance level), Memory tab, `atlas_memory_*` tools added to a turn only by the user's "Use memory" switch (`use_memory` frame field) and refused at execution otherwise (incognito, no level). See `docs/admin/memory.md`
 - `FEATURE_AUDIO_STT_ENABLED` / `FEATURE_AUDIO_TTS_ENABLED` - Dictation and read-aloud over OpenAI-compatible audio endpoints (`AUDIO_STT_*` / `AUDIO_TTS_*`; independent of the chat models; see `docs/admin/audio-stt-tts.md`)
 - `VITE_FEATURE_ANIMATED_LOGO` - Animated logo (build-time Vite flag; must also be added to `Dockerfile` ARG and `test_docker_env_sync.py` exclusion list)
 - `VITE_FEATURE_RAG_CITATIONS` - Perplexity-style inline citations & collapsible Sources section for RAG responses (build-time Vite flag; defaults to `false`; must also be added to `Dockerfile` ARG and `test_docker_env_sync.py` exclusion list)

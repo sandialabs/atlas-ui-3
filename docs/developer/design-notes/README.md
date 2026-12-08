@@ -46,3 +46,4 @@ docs that describe how the system works today, see the
 - [Empty Checkpoint Recovery](empty-checkpoint-recovery-2026-11-01.md) - Diagnostics, reasoning-aware output budget and one bounded retry for blank summarizer replies (issue #1138)
 - [Server-side Auto-approve for Background Runs](server-side-auto-approve-2026-11-07.md) - The auto-approve switch is captured on the run and answered by the tool gate, so opted-in runs keep executing after the browser closes (PR #1171)
 - [Team Prompt Library](team-prompt-library-2026-11-09.md) - Versioned, group-shared system prompts resolved and authorized server-side on every turn (issue #1169)
+- [Built-in Memory](built-in-memory-2026-12-07.md) - Per-user durable memory partitioned by (user, compliance level), offered to the model by one "Use memory" switch

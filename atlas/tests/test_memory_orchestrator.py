@@ -1,0 +1,99 @@
+"""The "Use memory" switch through ChatOrchestrator.execute().
+
+The turn's memory decision lives in ``session.context["memory_enabled"]``
+(set server-side by ChatService). These tests pin what the model is offered:
+every memory tool when it is on, none when it is off -- even if the client
+named them -- and a warning when the user asked for memory the turn cannot use.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import pytest
+
+from atlas.application.chat.orchestrator import ChatOrchestrator
+from atlas.domain.sessions.models import Session
+from atlas.infrastructure.sessions.in_memory_repository import InMemorySessionRepository
+from atlas.modules.mcp_tools.memory_tool_schemas import MEMORY_TOOL_NAMES
+
+
+def _config():
+    return SimpleNamespace(app_settings=SimpleNamespace(
+        feature_rag_enabled=False,
+        feature_atlas_rag_tools_enabled=False,
+        feature_atlas_search_with_outbound_tools=True,
+        feature_memory_enabled=True,
+        feature_chat_history_enabled=True,
+        memory_effective=True,
+        feature_compliance_levels_enabled=False,
+        memory_read_only=False,
+    ))
+
+
+class _AllowAll:
+    async def filter_authorized_tools(self, selected_tools, user_email=None):
+        return list(selected_tools)
+
+
+def _orchestrator(tools_mode, plain_mode=None):
+    orch = ChatOrchestrator(
+        llm=MagicMock(),
+        event_publisher=AsyncMock(),
+        session_repository=InMemorySessionRepository(),
+        tools_mode=SimpleNamespace(run_streaming=tools_mode),
+        plain_mode=SimpleNamespace(run_streaming=plain_mode or AsyncMock(return_value={"mode": "plain"})),
+        config_manager=_config(),
+    )
+    orch.tool_authorization = _AllowAll()
+    return orch
+
+
+async def _run(orch, context, selected_tools):
+    sid = uuid4()
+    session = Session(id=sid, user_email="u@example.com")
+    session.context.update(context)
+    await orch.session_repository.create(session)
+    await orch.execute(
+        session_id=sid, content="hello", model="test-model",
+        selected_tools=selected_tools, files=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_switch_on_offers_every_memory_tool_without_any_selection():
+    tools_mode = AsyncMock(return_value={"mode": "tools"})
+    orch = _orchestrator(tools_mode)
+    await _run(orch, {"memory_enabled": True, "memory_requested": True}, None)
+    assert tools_mode.await_args.kwargs["selected_tools"] == list(MEMORY_TOOL_NAMES)
+    orch.event_publisher.publish_warning.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_switch_off_strips_memory_tools_the_client_named():
+    tools_mode = AsyncMock(return_value={"mode": "tools"})
+    orch = _orchestrator(tools_mode)
+    await _run(orch, {"memory_enabled": False}, ["calc", "atlas_memory_write", "atlas_memory_search"])
+    assert tools_mode.await_args.kwargs["selected_tools"] == ["calc"]
+
+
+@pytest.mark.asyncio
+async def test_switch_off_with_only_memory_tools_runs_without_tools():
+    tools_mode = AsyncMock(return_value={"mode": "tools"})
+    plain_mode = AsyncMock(return_value={"mode": "plain"})
+    orch = _orchestrator(tools_mode, plain_mode)
+    await _run(orch, {"memory_enabled": False}, ["atlas_memory_write"])
+    tools_mode.assert_not_awaited()
+    plain_mode.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_requested_but_refused_memory_warns_once():
+    tools_mode = AsyncMock(return_value={"mode": "tools"})
+    orch = _orchestrator(tools_mode)
+    await _run(orch, {
+        "memory_enabled": False,
+        "memory_requested": True,
+        "memory_refusal": "Memory is off in incognito.",
+    }, None)
+    orch.event_publisher.publish_warning.assert_awaited_once_with(message="Memory is off in incognito.")

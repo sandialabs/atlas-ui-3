@@ -346,6 +346,8 @@ class AgenticLoop(AgentLoopProtocol):
                     # Off-the-server turns: atlas_launch_subagent refuses to start a
                     # sub-conversation that would persist one (#925).
                     "incognito": context.incognito,
+                    # Built-in memory switch for this turn (trusted, server-side).
+                    "memory_enabled": context.memory_enabled is True,
                     "auto_approve_tools": context.auto_approve_tools is True,
                     # Required so MCP tool calls reuse a persistent session via
                     # MCPSessionManager. Without it, call_tool() falls back to a

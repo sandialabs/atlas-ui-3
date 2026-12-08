@@ -1436,6 +1436,8 @@ export const ChatProvider = ({ children }) => {
 			persona_id: activeKeyIsPersona ? personaIdFromKey(activeKey) : undefined,
 			selected_data_sources: dataSourcesToSend,
 			data_sources_auto: dataSourcesAuto,
+			// Memory is on only when the deployment offers it and the user opted in.
+			use_memory: !!config.features?.memory && selections.useMemory === true,
 			user: config.user,
 			files: { ...extraFiles, ...tagged },
 			// Gate the wire flag on availability as well: useAgentMode already derives
@@ -3292,6 +3294,11 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// whether levels are enforced -- for conversation classification checks.
 		activeComplianceFilter,
 		complianceEnabled,
+		// Built-in memory: the per-browser switch and the compliance level whose
+		// memories apply (the open conversation's locked level, else the filter).
+		useMemory: selections.useMemory === true,
+		setUseMemory: selections.setUseMemory,
+		memoryLevel: activeConversationClassification?.level ?? activeComplianceFilter ?? null,
 		complianceLevels,
 		complianceMode,
 		complianceRequired,

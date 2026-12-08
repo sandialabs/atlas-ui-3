@@ -1,0 +1,451 @@
+"""Persistence for built-in memories, always inside one partition.
+
+Invariants this module upholds (and the tests check):
+
+* Every read and write filters on ``user_email`` AND ``classification`` by exact
+  equality. A memory outside the partition reads as "does not exist", with the
+  same message as a missing id, so ids cannot be probed across partitions.
+* The partition keys are written once, on insert, from the caller's partition,
+  and no update path writes them.
+* Cross-partition references are impossible: topics resolve inside the
+  partition, and ``superseded_by`` must name a memory of the same partition.
+* A disabled memory (the user's reversible switch) is invisible to every
+  model-facing read (``for_model=True``).
+* Concurrent edits do not silently overwrite each other: an update applies only
+  if the revision it read is still current.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import List, Optional
+
+from sqlalchemy import func, update
+
+from atlas.modules.chat_history.memory_models import (
+    MemoryRecord,
+    MemoryRevisionRecord,
+    MemoryTopicMemberRecord,
+)
+
+from .memory_partition import MemoryPartition
+from .memory_policy import MemoryPolicyError, as_utc, iso, utcnow
+from .memory_search import score_memory
+from .memory_topics import resolve_topics, topic_names_by_memory
+
+DEFAULT_MAX_PER_PARTITION = 5000
+
+
+def _in_partition(model, partition: MemoryPartition):
+    return (
+        model.user_email == partition.user_email,
+        model.classification == partition.classification,
+    )
+
+
+def status_of(record: MemoryRecord, now) -> str:
+    if record.invalidated_at is not None:
+        return "superseded" if record.superseded_by_id else "invalidated"
+    expires = as_utc(record.expires_at)
+    if expires is not None and expires <= now:
+        return "expired"
+    return "active"
+
+
+class MemoryNotFound(MemoryPolicyError):
+    """No such memory in this partition (also what another partition's id reads as)."""
+
+
+def not_found(memory_id: str) -> MemoryPolicyError:
+    return MemoryNotFound(
+        f"memory {memory_id} does not exist; use atlas_memory_search to find ids"
+    )
+
+
+class MemoryConflict(MemoryPolicyError):
+    """The memory changed after it was read; re-read and retry."""
+
+
+class MemoryRepository:
+    """Memory rows and their revisions for one partition at a time."""
+
+    def __init__(self, session_factory, max_per_partition: int = DEFAULT_MAX_PER_PARTITION):
+        self._session_factory = session_factory
+        self.max_per_partition = max_per_partition
+
+    # -- helpers -------------------------------------------------------------
+
+    def _get(self, session, partition: MemoryPartition, memory_id: str, for_model: bool):
+        if not isinstance(memory_id, str) or not memory_id:
+            raise not_found(str(memory_id))
+        query = session.query(MemoryRecord).filter(
+            *_in_partition(MemoryRecord, partition), MemoryRecord.id == memory_id
+        )
+        if for_model:
+            query = query.filter(MemoryRecord.disabled_at.is_(None))
+        record = query.first()
+        if record is None:
+            raise not_found(memory_id)
+        return record
+
+    @staticmethod
+    def _record_revision(session, record: MemoryRecord, kind: str, actor: str, note, topics, now):
+        session.add(MemoryRevisionRecord(
+            memory_id=record.id,
+            user_email=record.user_email,
+            classification=record.classification,
+            revision=record.revision,
+            change_kind=kind,
+            actor=actor,
+            note=note,
+            summary=record.summary,
+            body=record.body,
+            expires_at=record.expires_at,
+            topics_json=json.dumps(sorted(topics)),
+            changed_at=now,
+        ))
+
+    @staticmethod
+    def _set_topics(session, record: MemoryRecord, topic_rows) -> None:
+        session.query(MemoryTopicMemberRecord).filter(
+            MemoryTopicMemberRecord.memory_id == record.id,
+            MemoryTopicMemberRecord.user_email == record.user_email,
+            MemoryTopicMemberRecord.classification == record.classification,
+        ).delete(synchronize_session=False)
+        for topic in topic_rows:
+            session.add(MemoryTopicMemberRecord(
+                memory_id=record.id,
+                topic_id=topic.id,
+                user_email=record.user_email,
+                classification=record.classification,
+            ))
+
+    @staticmethod
+    def _bump(session, record: MemoryRecord, expected_revision: int, values: dict) -> None:
+        """Apply ``values`` only if the row is still at ``expected_revision``."""
+        values = dict(values, revision=expected_revision + 1)
+        # RETURNING rather than rowcount: DuckDB reports -1 for UPDATE.
+        updated = session.execute(
+            update(MemoryRecord)
+            .where(
+                MemoryRecord.id == record.id,
+                MemoryRecord.user_email == record.user_email,
+                MemoryRecord.classification == record.classification,
+                MemoryRecord.revision == expected_revision,
+            )
+            .values(**values)
+            .returning(MemoryRecord.id)
+        ).fetchall()
+        if len(updated) != 1:
+            raise MemoryConflict(
+                f"memory {record.id} changed since it was read; read it again and retry"
+            )
+        session.flush()
+        session.refresh(record)
+
+    def _to_dict(self, record: MemoryRecord, topics: List[str], now, full: bool) -> dict:
+        out = {
+            "id": record.id,
+            "status": status_of(record, now),
+            "summary": record.summary,
+            "topics": topics,
+            "confidence": record.confidence,
+            "created_at": iso(record.created_at),
+            "updated_at": iso(record.updated_at),
+            "expires_at": iso(record.expires_at),
+            "revision": record.revision,
+            "disabled": record.disabled_at is not None,
+        }
+        if record.invalidated_at is not None:
+            out["invalidated_at"] = iso(record.invalidated_at)
+            out["invalidation_reason"] = record.invalidation_reason
+            out["superseded_by"] = record.superseded_by_id
+        if full:
+            out["body"] = record.body
+        return out
+
+    def _read(self, session, partition, record, now, include_history: bool) -> dict:
+        topics = topic_names_by_memory(session, partition, [record.id])[record.id]
+        out = self._to_dict(record, topics, now, full=True)
+        if include_history:
+            revisions = (
+                session.query(MemoryRevisionRecord)
+                .filter(
+                    *_in_partition(MemoryRevisionRecord, partition),
+                    MemoryRevisionRecord.memory_id == record.id,
+                )
+                .order_by(MemoryRevisionRecord.revision)
+                .all()
+            )
+            out["history"] = [
+                {
+                    "revision": r.revision,
+                    "change_kind": r.change_kind,
+                    "actor": r.actor,
+                    "note": r.note,
+                    "summary": r.summary,
+                    "expires_at": iso(r.expires_at),
+                    "topics": json.loads(r.topics_json or "[]"),
+                    "changed_at": iso(r.changed_at),
+                }
+                for r in revisions
+            ]
+        return out
+
+    # -- reads ---------------------------------------------------------------
+
+    def count(self, partition: MemoryPartition) -> int:
+        with self._session_factory() as session:
+            return int(
+                session.query(func.count(MemoryRecord.id))
+                .filter(*_in_partition(MemoryRecord, partition))
+                .scalar()
+                or 0
+            )
+
+    def read(self, partition, memory_id, *, for_model=True, include_history=False) -> dict:
+        now = utcnow()
+        with self._session_factory() as session:
+            record = self._get(session, partition, memory_id, for_model)
+            return self._read(session, partition, record, now, include_history)
+
+    def search(
+        self,
+        partition: MemoryPartition,
+        query: Optional[str] = None,
+        topics: Optional[List[str]] = None,
+        *,
+        include_expired: bool = False,
+        include_invalidated: bool = False,
+        include_disabled: bool = False,
+        scope: str = "summary",
+        limit: int = 20,
+    ) -> dict:
+        if scope not in ("summary", "full"):
+            raise MemoryPolicyError("scope must be 'summary' or 'full'")
+        limit = max(1, min(int(limit or 20), 200))
+        now = utcnow()
+        wanted_topics = [t.strip().lower() for t in topics or [] if isinstance(t, str) and t.strip()]
+        with self._session_factory() as session:
+            rows = session.query(MemoryRecord).filter(*_in_partition(MemoryRecord, partition))
+            if not include_disabled:
+                rows = rows.filter(MemoryRecord.disabled_at.is_(None))
+            if not include_invalidated:
+                rows = rows.filter(MemoryRecord.invalidated_at.is_(None))
+            if not include_expired:
+                rows = rows.filter(
+                    (MemoryRecord.expires_at.is_(None)) | (MemoryRecord.expires_at > now)
+                )
+            records = rows.order_by(MemoryRecord.updated_at.desc()).all()
+            names = topic_names_by_memory(session, partition, [r.id for r in records])
+            if wanted_topics:
+                records = [r for r in records if set(wanted_topics) & set(names.get(r.id, []))]
+            ranking = "recency"
+            if query and query.strip():
+                ranking = "relevance"
+                scored = []
+                for index, record in enumerate(records):
+                    score = score_memory(
+                        query, record.summary, names.get(record.id, []), record.body, scope
+                    )
+                    if score > 0:
+                        scored.append((-score, index, record))
+                scored.sort(key=lambda item: (item[0], item[1]))
+                records = [item[2] for item in scored]
+            truncated = len(records) > limit
+            results = [
+                self._to_dict(r, names.get(r.id, []), now, full=False) for r in records[:limit]
+            ]
+        return {"query": query or None, "results": results, "truncated": truncated, "ranking": ranking}
+
+    def export(self, partition: MemoryPartition) -> List[dict]:
+        now = utcnow()
+        with self._session_factory() as session:
+            records = (
+                session.query(MemoryRecord)
+                .filter(*_in_partition(MemoryRecord, partition))
+                .order_by(MemoryRecord.created_at)
+                .all()
+            )
+            names = topic_names_by_memory(session, partition, [r.id for r in records])
+            return [self._to_dict(r, names.get(r.id, []), now, full=True) for r in records]
+
+    # -- writes --------------------------------------------------------------
+
+    def write(
+        self,
+        partition: MemoryPartition,
+        *,
+        summary: str,
+        body: str,
+        topics: List[str],
+        expires_at,
+        confidence: str,
+        actor: str,
+        source_conversation_id: Optional[str] = None,
+    ) -> dict:
+        """Insert a validated memory. Callers validate fields first."""
+        now = utcnow()
+        with self._session_factory() as session:
+            existing = (
+                session.query(func.count(MemoryRecord.id))
+                .filter(*_in_partition(MemoryRecord, partition))
+                .scalar()
+                or 0
+            )
+            if existing >= self.max_per_partition:
+                raise MemoryPolicyError(
+                    f"memory is full ({self.max_per_partition} memories at this level); "
+                    "delete or invalidate old memories first"
+                )
+            topic_rows = resolve_topics(session, partition, topics)
+            record = MemoryRecord(
+                user_email=partition.user_email,
+                classification=partition.classification,
+                summary=summary,
+                body=body,
+                confidence=confidence,
+                created_at=now,
+                updated_at=now,
+                expires_at=expires_at,
+                revision=1,
+                source_conversation_id=source_conversation_id,
+            )
+            session.add(record)
+            session.flush()
+            self._set_topics(session, record, topic_rows)
+            self._record_revision(session, record, "create", actor, None, topics, now)
+            session.commit()
+            return self._read(session, partition, record, now, include_history=False)
+
+    def update(
+        self,
+        partition: MemoryPartition,
+        memory_id: str,
+        *,
+        change_kind: str,
+        actor: str,
+        for_model: bool,
+        summary: Optional[str] = None,
+        body: Optional[str] = None,
+        topics: Optional[List[str]] = None,
+        expires_at=None,
+        set_expiry: bool = False,
+        confidence: Optional[str] = None,
+        note: Optional[str] = None,
+        expected_revision: Optional[int] = None,
+    ) -> dict:
+        """Apply already-validated field changes to a writable memory."""
+        now = utcnow()
+        with self._session_factory() as session:
+            record = self._get(session, partition, memory_id, for_model)
+            if record.invalidated_at is not None:
+                raise MemoryPolicyError(
+                    f"memory {memory_id} was invalidated ({record.invalidation_reason}); "
+                    "invalidated memories are frozen. Write a new memory instead."
+                )
+            if expected_revision is not None and expected_revision != record.revision:
+                raise MemoryConflict(
+                    f"memory {memory_id} changed since it was read; read it again and retry"
+                )
+            values = {"updated_at": now}
+            if summary is not None:
+                values["summary"] = summary
+            if body is not None:
+                values["body"] = body
+            if set_expiry:
+                values["expires_at"] = expires_at
+            if confidence is not None:
+                values["confidence"] = confidence
+            topic_rows = resolve_topics(session, partition, topics) if topics is not None else None
+            self._bump(session, record, record.revision, values)
+            if topic_rows is not None:
+                self._set_topics(session, record, topic_rows)
+            current = topics if topics is not None else (
+                topic_names_by_memory(session, partition, [record.id])[record.id]
+            )
+            self._record_revision(session, record, change_kind, actor, note, current, now)
+            session.commit()
+            return self._read(session, partition, record, now, include_history=False)
+
+    def invalidate(
+        self, partition, memory_id, *, reason: str, superseded_by: Optional[str], actor: str,
+        for_model: bool,
+    ) -> dict:
+        now = utcnow()
+        with self._session_factory() as session:
+            record = self._get(session, partition, memory_id, for_model)
+            if record.invalidated_at is not None:
+                raise MemoryPolicyError(
+                    f"memory {memory_id} is already invalidated ({record.invalidation_reason})"
+                )
+            if superseded_by is not None:
+                if superseded_by == memory_id:
+                    raise MemoryPolicyError("a memory cannot supersede itself")
+                successor = self._get(session, partition, superseded_by, for_model)
+                if successor.invalidated_at is not None:
+                    raise MemoryPolicyError(
+                        f"superseded_by memory {superseded_by} is itself invalidated"
+                    )
+            self._bump(session, record, record.revision, {
+                "invalidated_at": now,
+                "invalidation_reason": reason,
+                "superseded_by_id": superseded_by,
+                "updated_at": now,
+            })
+            topics = topic_names_by_memory(session, partition, [record.id])[record.id]
+            self._record_revision(session, record, "invalidate", actor, reason, topics, now)
+            session.commit()
+            return self._read(session, partition, record, now, include_history=False)
+
+    def set_disabled(self, partition, memory_id, disabled: bool) -> dict:
+        """The user's reversible switch; no revision bump (content is unchanged)."""
+        now = utcnow()
+        with self._session_factory() as session:
+            record = self._get(session, partition, memory_id, for_model=False)
+            record.disabled_at = now if disabled else None
+            session.commit()
+            return self._read(session, partition, record, now, include_history=False)
+
+    def delete(self, partition: MemoryPartition, memory_id: str) -> bool:
+        """Hard delete (user only): the memory, its memberships and its revisions.
+
+        Another memory that named this one as its successor keeps its
+        invalidation but loses the dangling pointer.
+        """
+        with self._session_factory() as session:
+            try:
+                record = self._get(session, partition, memory_id, for_model=False)
+            except MemoryPolicyError:
+                return False
+            self._delete_rows(session, partition, [record.id])
+            session.commit()
+        return True
+
+    def delete_partition(self, partition: MemoryPartition) -> int:
+        with self._session_factory() as session:
+            ids = [
+                row[0]
+                for row in session.query(MemoryRecord.id)
+                .filter(*_in_partition(MemoryRecord, partition))
+                .all()
+            ]
+            self._delete_rows(session, partition, ids)
+            session.commit()
+        return len(ids)
+
+    @staticmethod
+    def _delete_rows(session, partition: MemoryPartition, ids: List[str]) -> None:
+        if not ids:
+            return
+        for model, column in (
+            (MemoryTopicMemberRecord, MemoryTopicMemberRecord.memory_id),
+            (MemoryRevisionRecord, MemoryRevisionRecord.memory_id),
+            (MemoryRecord, MemoryRecord.id),
+        ):
+            session.query(model).filter(
+                *_in_partition(model, partition), column.in_(ids)
+            ).delete(synchronize_session=False)
+        session.query(MemoryRecord).filter(
+            *_in_partition(MemoryRecord, partition), MemoryRecord.superseded_by_id.in_(ids)
+        ).update({"superseded_by_id": None}, synchronize_session=False)

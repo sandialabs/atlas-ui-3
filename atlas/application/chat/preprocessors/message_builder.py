@@ -177,6 +177,14 @@ class MessageBuilder:
                 system_prompt = self.prompt_provider.get_system_prompt(
                     user_email=session.user_email
                 )
+            if session.context.get("memory_enabled") is True:
+                # Built-in memory is on for this turn: tell the model to use
+                # it. Fixed text (it changes only when the user flips the
+                # switch), so the system prompt stays cacheable.
+                from atlas.application.chat.utilities.memory_turn import memory_nudge
+
+                nudge = memory_nudge(getattr(self._config_manager, "app_settings", None))
+                system_prompt = f"{system_prompt}\n\n{nudge}" if system_prompt else nudge
             if system_prompt:
                 # The system prompt is sent exactly as selected: no timestamp
                 # or other per-turn text goes in here, so it stays

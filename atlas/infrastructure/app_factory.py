@@ -154,6 +154,7 @@ class AppFactory:
         self.user_prompt_repository = None
         self.workspace_repository = None
         self.prompt_library_service = None
+        self.memory_service = None
         self._init_chat_history()
 
         logger.info("AppFactory initialized")
@@ -188,6 +189,15 @@ class AppFactory:
             self.conversation_repository = ConversationRepository(session_factory)
             self.user_prompt_repository = UserPromptRepository(session_factory)
             self.workspace_repository = WorkspaceRepository(session_factory)
+            # Built-in memory shares the chat-history database; the service
+            # confines every operation to one (user, classification) partition.
+            if app_settings.memory_effective:
+                from atlas.modules.memory.memory_service import MemoryService
+
+                self.memory_service = MemoryService(
+                    session_factory,
+                    max_per_partition=app_settings.memory_max_per_partition,
+                )
             # Team prompt library (issue #1169): shares the chat-history
             # database; authorization lives in the service, not the repository.
             from atlas.modules.prompts.prompt_library_membership import (

@@ -107,7 +107,9 @@ def find_classification_violations(
             if not isinstance(tool, str):
                 continue
             # Built-in ``atlas`` tools run in-process; atlas_search reads only
-            # sources that are checked on their own at query time.
+            # sources that are checked on their own at query time, and the
+            # memory tools confine every read and write to the turn's own
+            # (user, classification) partition (atlas/modules/memory).
             if is_atlas_tool(normalize_tool_name(tool)):
                 continue
             server = _resolve_tool_server(tool, tool_manager, servers.keys())

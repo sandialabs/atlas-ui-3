@@ -968,6 +968,10 @@ async def execute_single_tool(
                     # atlas_launch_subagent refuses to start a sub-conversation from an
                     # incognito turn, since the child would persist one (#925).
                     "incognito": session_context.get("incognito", False),
+                    # The user's "Use memory" switch for this turn, as decided
+                    # server-side (service.py). Memory tools refuse unless it
+                    # is exactly True.
+                    "memory_enabled": session_context.get("memory_enabled") is True,
                     # pass update callback so MCP client can emit progress
                     "update_callback": update_callback,
                     # Per-turn scratchpad (agent mode only) that the built-in

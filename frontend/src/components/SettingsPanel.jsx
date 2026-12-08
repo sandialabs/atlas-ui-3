@@ -1,10 +1,11 @@
-import { X, RotateCcw, LogIn, LogOut, RefreshCw, CheckCircle, AlertCircle, Sparkles, SlidersHorizontal, UserCircle, Wrench, Shield, Sun, Moon, Database } from 'lucide-react'
+import { X, RotateCcw, LogIn, LogOut, RefreshCw, CheckCircle, AlertCircle, Sparkles, SlidersHorizontal, UserCircle, Wrench, Shield, Sun, Moon, Database, Brain } from 'lucide-react'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useTheme } from '../contexts/ThemeContext'
 import { useGlobusAuth } from '../hooks/useGlobusAuth'
 import { useToast } from './ui/toastContext'
 import PromptManager from './PromptManager'
+import MemoryTab from './MemoryTab'
 import ToolsPanel from './ToolsPanel'
 import DataSourcesSelector from './DataSourcesSelector'
 import AdminQuickPanel from './admin/AdminQuickPanel'
@@ -22,6 +23,7 @@ const TABS = [
   { id: 'tools', label: 'Tools & Integrations', icon: Wrench },
   { id: 'dataSources', label: 'Data Sources', icon: Database },
   { id: 'prompts', label: 'Prompts', icon: Sparkles },
+  { id: 'memory', label: 'Memory', icon: Brain },
   { id: 'general', label: 'General', icon: SlidersHorizontal },
   { id: 'userInfo', label: 'User Info', icon: UserCircle },
   { id: 'admin', label: 'Admin', icon: Shield },
@@ -87,13 +89,15 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   const customPromptsEnabled = !!features?.custom_prompts
   const toolsEnabled = !!features?.tools
   const ragEnabled = !!features?.rag
+  const memoryEnabled = !!features?.memory
   const visibleTabs = useMemo(() => TABS.filter(tab => {
     if (tab.id === 'prompts') return customPromptsEnabled
     if (tab.id === 'tools') return toolsEnabled
     if (tab.id === 'dataSources') return ragEnabled
+    if (tab.id === 'memory') return memoryEnabled
     if (tab.id === 'admin') return !!isInAdminGroup
     return true
-  }), [customPromptsEnabled, toolsEnabled, ragEnabled, isInAdminGroup])
+  }), [customPromptsEnabled, toolsEnabled, ragEnabled, memoryEnabled, isInAdminGroup])
 
   // An action to run once the panel has actually been dismissed -- "Full Admin
   // Page" navigates, and navigating before the unsaved-selection dialog is
@@ -526,6 +530,18 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
               onIntentConsumed={onPromptIntentConsumed}
               onDirtyChange={setPromptDirty}
             />
+          </div>
+        )}
+
+        {/* Memory tab: mounted only while active, so it makes no requests otherwise. */}
+        {memoryEnabled && activeTab === 'memory' && (
+          <div
+            role="tabpanel"
+            id="settings-tabpanel-memory"
+            aria-labelledby="settings-tab-memory"
+            className="flex-1 overflow-y-auto custom-scrollbar min-h-0 p-6"
+          >
+            <MemoryTab />
           </div>
         )}
 
