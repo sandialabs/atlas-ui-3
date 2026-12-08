@@ -101,7 +101,10 @@ render with it (Argo CD, Flux post-rendering) would generate new values on every
 sync: set `secrets.generate=false` and supply every credential through
 `secrets.existingSecret`, plus `postgresql.auth.existingSecret` and
 `redis.auth.existingSecret` for the bundled services. A key missing from an
-existing Secret (a feature turned on later) is generated normally; set
+existing Secret is generated normally when the chart never generated it before
+(a feature turned on later); the Secret's `atlas/generated-keys` annotation
+records which keys it did generate, and an upgrade refuses to replace one of
+those that was removed by hand. Set
 `secrets.allowGenerateOnUpgrade=true` only to upgrade a release that never had
 a chart Secret.
 
@@ -115,8 +118,10 @@ The render also fails, with the fix in the message, when:
 - `FEATURE_PROXY_SECRET_ENABLED` (default on) is on with header auth and no
   `PROXY_SECRET` source, or OIDC is on with no `OIDC_SESSION_SECRET` source
   (ATLAS would reject every request, or turn OIDC off). `extraEnv` entries
-  count as sources, and so do `extraEnvFrom` `secretRef`s: their keys are
-  checked when the Secret is readable, and trusted otherwise;
+  count as sources, and so do `extraEnvFrom` `secretRef`s whose Secret the
+  chart can read and that hold the key. When the chart cannot read it
+  (`helm template`, a Secret created later), list the keys it provides in
+  `secrets.extraEnvFromKeys`;
 - `postgresql.auth.password`, `username`, `database` or `redis.auth.password`
   contain characters other than letters, digits and `. _ ~ -` (they are
   embedded unescaped in the connection URLs).

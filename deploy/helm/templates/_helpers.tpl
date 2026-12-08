@@ -173,15 +173,18 @@ Takes {"ctx": $, "key": "NAME", "length": 48}.
 `lookup` needs cluster access. On an upgrade the chart refuses to render when
 the Secret cannot be read or is gone (client-side `--dry-run`, missing RBAC,
 deleted by hand), because a fresh value would replace the stored key and make
-the data it protects unreadable. A key missing from an existing Secret (a
-feature turned on later) is generated. `helm template` cannot tell; GitOps renders must
+the data it protects unreadable. The Secret's atlas/generated-keys annotation
+records which keys the chart generated: one of those missing from the Secret
+(removed by hand) also fails, while a key never generated before (a feature
+turned on later) is generated. `helm template` cannot tell; GitOps renders must
 supply every credential instead (secrets.generate=false, see README).
 */}}
 {{- define "atlas.generatedSecret" -}}
 {{- $root := .ctx -}}
 {{- if not (hasKey $root "atlasSecretCache") -}}
 {{- $existing := lookup "v1" "Secret" $root.Release.Namespace (include "atlas.secretName" $root) -}}
-{{- $_ := set $root "atlasSecretCache" (dict "found" (not (empty $existing)) "data" (dig "data" dict $existing) "values" dict) -}}
+{{- $recorded := splitList "," (dig "metadata" "annotations" "atlas/generated-keys" "" $existing) | compact -}}
+{{- $_ := set $root "atlasSecretCache" (dict "found" (not (empty $existing)) "data" (dig "data" dict $existing) "recorded" $recorded "values" dict) -}}
 {{- end -}}
 {{- $cache := $root.atlasSecretCache -}}
 {{- if not (hasKey $cache.values .key) -}}
@@ -190,6 +193,9 @@ supply every credential instead (secrets.generate=false, see README).
 {{- else -}}
 {{- if and $root.Release.IsUpgrade (not $cache.found) (not $root.Values.secrets.allowGenerateOnUpgrade) -}}
 {{- fail (printf "Cannot read Secret %s/%s to reuse the generated %s: it is missing, or unreadable (client-side --dry-run, no RBAC to get Secrets). A new value would orphan the data it protects. Use --dry-run=server or grant get on Secrets; restore the Secret if it was deleted; or supply the value in secrets.values / secrets.existingSecret. Set secrets.allowGenerateOnUpgrade=true only if this release never had a chart Secret." $root.Release.Namespace (include "atlas.secretName" $root) .key) -}}
+{{- end -}}
+{{- if and (has .key $cache.recorded) (not $root.Values.secrets.allowGenerateOnUpgrade) -}}
+{{- fail (printf "Secret %s/%s no longer holds the generated %s (its atlas/generated-keys annotation says the chart made it). A new value would orphan the data it protects: restore the key, or supply it in secrets.values / secrets.existingSecret. Set secrets.allowGenerateOnUpgrade=true to generate a new one anyway." $root.Release.Namespace (include "atlas.secretName" $root) .key) -}}
 {{- end -}}
 {{- $_ := set $cache.values .key (randAlphaNum (.length | default 48 | int)) -}}
 {{- end -}}
@@ -391,8 +397,9 @@ proxy secret off, turn the header fallback off unless env sets it.
 {{/*
 Whether a secret env var has a source: generated, secrets.values,
 secrets.existingSecretKeys, extraEnv, or an extraEnvFrom secretRef. A
-secretRef's keys are checked with `lookup` when the Secret is readable;
-otherwise (helm template, Secret created later) it is trusted.
+secretRef counts when `lookup` shows it holds the key; when it cannot be read
+(helm template, Secret created later) only keys listed in
+secrets.extraEnvFromKeys count.
 Takes {"ctx": $, "key": "NAME"}.
 */}}
 {{- define "atlas.secretProvided" -}}
@@ -404,7 +411,7 @@ Takes {"ctx": $, "key": "NAME"}.
 {{- range $ctx.Values.extraEnvFrom -}}
 {{- if and .secretRef (hasPrefix (.prefix | default "") $key) -}}
 {{- $s := lookup "v1" "Secret" $ctx.Release.Namespace .secretRef.name -}}
-{{- if or (empty $s) (hasKey (dig "data" dict $s) (trimPrefix (.prefix | default "") $key)) -}}
+{{- if or (and (empty $s) (has $key ($ctx.Values.secrets.extraEnvFromKeys | default list))) (hasKey (dig "data" dict $s) (trimPrefix (.prefix | default "") $key)) -}}
 {{- $found = true -}}
 {{- end -}}
 {{- end -}}

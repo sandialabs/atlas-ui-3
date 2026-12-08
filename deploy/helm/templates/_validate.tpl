@@ -26,11 +26,16 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- if and .Values.secrets.existingSecretKeys (not .Values.secrets.existingSecret) -}}
 {{- fail "secrets.existingSecretKeys is set but secrets.existingSecret is empty." -}}
 {{- end -}}
+{{- $envFromSecrets := 0 -}}
+{{- range .Values.extraEnvFrom -}}{{- if .secretRef -}}{{- $envFromSecrets = add1 $envFromSecrets -}}{{- end -}}{{- end -}}
+{{- if and .Values.secrets.extraEnvFromKeys (eq $envFromSecrets 0) -}}
+{{- fail "secrets.extraEnvFromKeys is set but extraEnvFrom has no secretRef." -}}
+{{- end -}}
 {{- if not (include "atlas.secretProvided" (dict "ctx" . "key" "MCP_TOKEN_ENCRYPTION_KEY")) -}}
 {{- fail "ATLAS refuses to start without MCP_TOKEN_ENCRYPTION_KEY: provide it in secrets.values or secrets.existingSecretKeys, or set secrets.generate=true." -}}
 {{- end -}}
 {{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_PROXY_SECRET_ENABLED")) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_HEADER_AUTH_ENABLED")) (not (include "atlas.secretProvided" (dict "ctx" . "key" "PROXY_SECRET"))) -}}
-{{- fail "FEATURE_PROXY_SECRET_ENABLED is on but no PROXY_SECRET is supplied, so ATLAS would reject every request: provide it in secrets.values or secrets.existingSecretKeys (and configure the proxy to send it), set secrets.generate=true, or set env.FEATURE_PROXY_SECRET_ENABLED=\"false\" when nothing but the trusted proxy can reach the pods." -}}
+{{- fail "FEATURE_PROXY_SECRET_ENABLED is on but no PROXY_SECRET is supplied, so ATLAS would reject every request: provide it in secrets.values, secrets.existingSecretKeys or an extraEnvFrom secretRef and configure the proxy to send it; set secrets.generate=true; or set env.FEATURE_PROXY_SECRET_ENABLED=\"false\" when nothing but the trusted proxy can reach the pods." -}}
 {{- end -}}
 {{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED")) (not (include "atlas.secretProvided" (dict "ctx" . "key" "OIDC_SESSION_SECRET"))) -}}
 {{- fail "FEATURE_OIDC_AUTH_ENABLED is on but no OIDC_SESSION_SECRET is supplied, so ATLAS would turn OIDC login off at startup: provide it in secrets.values or secrets.existingSecretKeys, or set secrets.generate=true." -}}

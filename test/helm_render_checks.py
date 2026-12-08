@@ -404,7 +404,8 @@ def _review_round_2() -> None:
     render_fails({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": ""}, "no PROXY_SECRET is supplied")
     render({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": "false"})
     render({**supplied, "secrets.values.PROXY_SECRET": "p" * 40})
-    render(files=[values_file({**{"secrets": {"generate": False, "values": {"MCP_TOKEN_ENCRYPTION_KEY": "x" * 40}}},
+    render(files=[values_file({**{"secrets": {"generate": False, "values": {"MCP_TOKEN_ENCRYPTION_KEY": "x" * 40},
+                                              "extraEnvFromKeys": ["PROXY_SECRET"]}},
                                "extraEnvFrom": [{"secretRef": {"name": "proxy"}}]})])
     render_fails({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": "false", "env.FEATURE_OIDC_AUTH_ENABLED": "true"},
                  "no OIDC_SESSION_SECRET is supplied")
@@ -436,7 +437,7 @@ def _review_round_2() -> None:
     assert "@sha256:" in nginx["spec"]["template"]["spec"]["containers"][0]["image"]
 
 
-@check("review round 3: URL credentials, extraEnv literals, extraEnvFrom sources, null env, upgrade opt-in")
+@check("review rounds 3-4: URL credentials, extraEnv literals, extraEnvFrom sources, null env, upgrade opt-in, generated-keys record")
 def _review_round_3() -> None:
     render_fails({"env.CHAT_HISTORY_DB_URL": "postgresql://u:p@h/db"}, "env.CHAT_HISTORY_DB_URL is managed by the chart")
     render_fails({"env.REDIS_URL": "redis://h:6379/0"}, "env.REDIS_URL is managed by the chart")
@@ -447,15 +448,28 @@ def _review_round_3() -> None:
     render({"extraEnv[0].name": "OPENAI_API_KEY", "extraEnv[0].valueFrom.secretKeyRef.name": "s",
             "extraEnv[0].valueFrom.secretKeyRef.key": "k"})
     no_generate = {"secrets.generate": False, "env.FEATURE_PROXY_SECRET_ENABLED": "false"}
-    # A configMapRef cannot supply a credential; a secretRef is trusted when it cannot be read.
+    # A configMapRef cannot supply a credential; a secretRef the chart cannot
+    # read counts only for the keys listed in secrets.extraEnvFromKeys.
     render_fails({**no_generate, "extraEnvFrom[0].configMapRef.name": "cm"}, "MCP_TOKEN_ENCRYPTION_KEY")
-    render({**no_generate, "extraEnvFrom[0].secretRef.name": "atlas-keys"})
+    render_fails({**no_generate, "extraEnvFrom[0].secretRef.name": "atlas-keys"}, "MCP_TOKEN_ENCRYPTION_KEY")
+    render({**no_generate, "extraEnvFrom[0].secretRef.name": "atlas-keys",
+            "secrets.extraEnvFromKeys[0]": "MCP_TOKEN_ENCRYPTION_KEY"})
     render_fails({**no_generate, "extraEnvFrom[0].secretRef.name": "atlas-keys",
-                  "extraEnvFrom[0].prefix": "OTHER_"}, "MCP_TOKEN_ENCRYPTION_KEY")
+                  "extraEnvFrom[0].prefix": "OTHER_",
+                  "secrets.extraEnvFromKeys[0]": "MCP_TOKEN_ENCRYPTION_KEY"}, "MCP_TOKEN_ENCRYPTION_KEY")
+    render_fails({"secrets.extraEnvFromKeys[0]": "PROXY_SECRET"}, "extraEnvFrom has no secretRef")
     render(files=[values_file({"env": None})])
     render_fails({}, "Set secrets.allowGenerateOnUpgrade=true only", extra=["--is-upgrade"])
     assert helm(["template", RELEASE, str(CHART), "--is-upgrade",
                  "--set", "secrets.allowGenerateOnUpgrade=true"]).returncode == 0
+
+    # The Secret records which keys the chart generated (the upgrade guard reads it back).
+    secret = next(d for d in render() if d["kind"] == "Secret")
+    recorded = secret["metadata"]["annotations"]["atlas/generated-keys"].split(",")
+    assert recorded == sorted(["CAPABILITY_TOKEN_SECRET", "MCP_TOKEN_ENCRYPTION_KEY", "POSTGRES_PASSWORD",
+                               "PROXY_SECRET", "REDIS_PASSWORD"]), recorded
+    secret = next(d for d in render({"redis.auth.password": "supplied"}) if d["kind"] == "Secret")
+    assert "REDIS_PASSWORD" not in secret["metadata"]["annotations"]["atlas/generated-keys"]
 
 
 def main() -> int:
