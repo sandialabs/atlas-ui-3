@@ -781,3 +781,37 @@ async def test_llm_call_span_records_error(monkeypatch, span_exporter):
     span = _by_name(span_exporter.get_finished_spans(), "llm.call")
     assert span.status.status_code.name == "ERROR"
     assert span.attributes.get("error_type") == "FakeAuthErr"
+
+
+@pytest.mark.asyncio
+async def test_memory_tool_text_stays_out_of_spans_and_sidecars(span_exporter, monkeypatch, tmp_path):
+    """Built-in memory results keep their measurements but never their text."""
+    from atlas.application.chat.utilities.tool_executor import execute_single_tool
+    from atlas.domain.messages.models import ToolResult
+
+    monkeypatch.setenv("APP_LOG_DIR", str(tmp_path))
+    monkeypatch.setenv("ATLAS_LOG_TOOL_OUTPUTS", "true")
+    tool_call = MagicMock()
+    tool_call.id = "call_mem"
+    tool_call.function.name = "atlas_memory_search"
+    tool_call.function.arguments = json.dumps({"query": "codeword"})
+    tool_manager = MagicMock()
+    tool_manager.get_tools_schema.return_value = [
+        {"function": {"name": "atlas_memory_search", "parameters": {"properties": {"query": {}}}}}
+    ]
+    tool_manager.get_server_for_tool.return_value = "atlas"
+    tool_manager.execute_tool = AsyncMock(return_value=ToolResult(
+        tool_call_id="call_mem", content='{"summary": "The codeword is heron."}', success=True,
+    ))
+
+    result = await execute_single_tool(
+        tool_call=tool_call,
+        session_context={"session_id": "s", "user_email": "u@x.com"},
+        tool_manager=tool_manager,
+        skip_approval=True,
+    )
+    assert result.success
+    span = _by_name(span_exporter.get_finished_spans(), "tool.call")
+    assert span.attributes["output_size"] > 0
+    assert "heron" not in json.dumps(dict(span.attributes))
+    assert not (tmp_path / "tool_outputs").exists() or not any((tmp_path / "tool_outputs").iterdir())

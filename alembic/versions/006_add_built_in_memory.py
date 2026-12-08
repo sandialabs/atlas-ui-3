@@ -80,7 +80,7 @@ def upgrade() -> None:
         sa.Column("user_email", sa.String(255), nullable=False),
         sa.Column("classification", sa.String(100), nullable=False),
         sa.Column("revision", sa.Integer, nullable=False),
-        sa.Column("change_kind", sa.String(40), nullable=False),
+        sa.Column("change_kind", sa.String(120), nullable=False),
         sa.Column("actor", sa.String(10), nullable=False),
         sa.Column("note", sa.Text, nullable=True),
         sa.Column("summary", sa.String(300), nullable=False),

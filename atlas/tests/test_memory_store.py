@@ -194,14 +194,16 @@ def test_delete_removes_every_trace(service, factory):
     old = _write(service, p)
     new = _write(service, p, summary="The deploy port moved to 9443 on staging.")
     service.invalidate(p, new["id"], reason="Wrong, reverted the same day.", superseded_by=old["id"])
-    assert service.delete(p, old["id"]) is True
+    deleted = service.delete(p, old["id"])
+    assert deleted is True
     with factory() as s:
         for model, col in ((MemoryRecord, MemoryRecord.id),
                            (MemoryRevisionRecord, MemoryRevisionRecord.memory_id),
                            (MemoryTopicMemberRecord, MemoryTopicMemberRecord.memory_id)):
             assert s.query(model).filter(col == old["id"]).count() == 0
         assert s.query(MemoryRecord).filter(MemoryRecord.superseded_by_id == old["id"]).count() == 0
-    assert service.delete(p, old["id"]) is False
+    deleted = service.delete(p, old["id"])
+    assert deleted is False
 
 
 def test_quota_per_partition(factory):
@@ -264,7 +266,8 @@ def test_isolation_matrix(service):
                 service.set_disabled(p, foreign, True)
             with pytest.raises(MemoryPolicyError):
                 service.user_update(p, foreign, {"body": "x"})
-            assert service.delete(p, foreign) is False
+            deleted = service.delete(p, foreign)
+            assert deleted is False
             # A topic name private to another partition does not resolve here.
             other_only = next(t["name"] for t in service.list_topics(other) if t["name"] != "shared-name")
             with pytest.raises(MemoryPolicyError, match="unknown topic"):

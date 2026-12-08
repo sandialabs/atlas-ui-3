@@ -45,6 +45,9 @@ export function useMemory(enabled = true, level = null) {
   const [filters, setFilters] = useState({ q: '', topic: '', includeInactive: false })
 
   const ctlRef = useRef(null)
+  // Generation of the latest list request: an older search that finishes
+  // late must not overwrite newer results.
+  const listGenRef = useRef(0)
   const filtersRef = useRef(filters)
   filtersRef.current = filters
 
@@ -77,6 +80,7 @@ export function useMemory(enabled = true, level = null) {
 
   const loadList = useCallback(async (next = filtersRef.current) => {
     if (!enabled) return
+    const gen = ++listGenRef.current
     setLoading(true)
     setError(null)
     try {
@@ -84,19 +88,19 @@ export function useMemory(enabled = true, level = null) {
         params: {
           q: next.q,
           topic: next.topic,
-          include_invalidated: next.includeInactive ? 'true' : undefined,
-          include_expired: next.includeInactive ? 'true' : undefined,
+          include_invalidated: next.includeInactive ? 'true' : 'false',
+          include_expired: next.includeInactive ? 'true' : 'false',
           scope: 'full',
           limit: 100,
         },
         fallback: 'Failed to load memories',
       })
-      if (stale) return
+      if (stale || gen !== listGenRef.current) return
       setMemories(Array.isArray(data.results) ? data.results : [])
       setTruncated(!!data.truncated)
       setLoading(false)
     } catch (e) {
-      if (e.name === 'AbortError') return
+      if (e.name === 'AbortError' || gen !== listGenRef.current) return
       setError(e.message)
       setLoading(false)
     }

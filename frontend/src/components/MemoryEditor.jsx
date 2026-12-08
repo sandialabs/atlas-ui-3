@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react'
-import { Check, X, Ban, Archive, Trash2, Power } from 'lucide-react'
+import { Check, X, Archive, Trash2, Power } from 'lucide-react'
 import { useDialog } from './ui/toastContext'
 import { isRetired } from '../hooks/useMemory'
 

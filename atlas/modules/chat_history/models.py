@@ -281,8 +281,3 @@ class ConversationPromptPinMarker(Base):
     conversation_id = Column(String(36), primary_key=True)
     user_email = Column(String(255), nullable=False)
     first_pinned_at = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
-
-
-# Built-in memory tables live in their own module; importing it here registers
-# them on ``Base.metadata`` so ``create_all`` and Alembic see them.
-from . import memory_models  # noqa: E402,F401

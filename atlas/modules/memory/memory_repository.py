@@ -295,8 +295,9 @@ class MemoryRepository:
             )
             if existing >= self.max_per_partition:
                 raise MemoryPolicyError(
-                    f"memory is full ({self.max_per_partition} memories at this level); "
-                    "delete or invalidate old memories first"
+                    f"memory is full ({self.max_per_partition} memories at this level, retired "
+                    "ones included); ask the user to delete memories they no longer need "
+                    "in the Memory tab"
                 )
             topic_rows = resolve_topics(session, partition, topics)
             record = MemoryRecord(
@@ -438,10 +439,15 @@ class MemoryRepository:
     def _delete_rows(session, partition: MemoryPartition, ids: List[str]) -> None:
         if not ids:
             return
+        # The memory rows go first: deleting them takes the row locks an
+        # edit's ``UPDATE ... WHERE revision = :expected`` needs, so a
+        # concurrent edit either commits before (and its new revision row is
+        # removed below) or finds the row gone and conflicts. Deleting
+        # children first would let an edit add a revision that outlives it.
         for model, column in (
+            (MemoryRecord, MemoryRecord.id),
             (MemoryTopicMemberRecord, MemoryTopicMemberRecord.memory_id),
             (MemoryRevisionRecord, MemoryRevisionRecord.memory_id),
-            (MemoryRecord, MemoryRecord.id),
         ):
             session.query(model).filter(
                 *_in_partition(model, partition), column.in_(ids)

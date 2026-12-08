@@ -12,7 +12,7 @@ import difflib
 import re
 from typing import Dict, List, Optional
 
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -70,7 +70,27 @@ def resolve_topics(
             "atlas_memory_list_topics, or atlas_memory_create_topic with a name, description "
             "and justification."
         )
-    return [by_name[n] for n in names]
+    rows = [by_name[n] for n in names]
+    lock_topics(session, partition, [t.id for t in rows])
+    return rows
+
+
+def lock_topics(session: Session, partition: MemoryPartition, topic_ids: List[str]) -> None:
+    """Hold row locks on topics a write is about to file memories under.
+
+    A no-op UPDATE: it waits for, and then conflicts with, a concurrent
+    ``delete_topic`` (which deletes the row before checking it is unused), so
+    a topic cannot vanish between being resolved and gaining memberships.
+    """
+    ids = sorted(set(topic_ids))
+    locked = session.execute(
+        update(MemoryTopicRecord)
+        .where(*_in_partition(MemoryTopicRecord, partition), MemoryTopicRecord.id.in_(ids))
+        .values(description=MemoryTopicRecord.description)
+        .returning(MemoryTopicRecord.id)
+    ).fetchall()
+    if len(locked) != len(ids):
+        raise MemoryPolicyError("a topic was deleted meanwhile; list topics and retry")
 
 
 def topic_names_by_memory(
@@ -258,6 +278,12 @@ class MemoryTopicStore:
             )
             if topic is None:
                 return False
+            # Delete first, then check: the delete holds the row lock that a
+            # concurrent write's lock_topics() waits on, so the check below
+            # sees any memberships that write committed.
+            session.query(MemoryTopicRecord).filter(
+                *_in_partition(MemoryTopicRecord, partition), MemoryTopicRecord.id == topic.id
+            ).delete(synchronize_session=False)
             in_use = (
                 session.query(MemoryTopicMemberRecord.memory_id)
                 .filter(
@@ -267,10 +293,10 @@ class MemoryTopicStore:
                 .first()
             )
             if in_use:
+                session.rollback()
                 raise MemoryPolicyError(
                     f"topic '{slug}' still has memories; move or delete them first"
                 )
-            session.delete(topic)
             session.commit()
         return True
 

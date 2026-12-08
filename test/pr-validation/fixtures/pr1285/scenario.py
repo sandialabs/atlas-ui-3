@@ -139,7 +139,7 @@ async def main():
           "incognito: the user is told why (" + ",".join(json.loads(t).get("type") for t in out.splitlines()) + ")")
 
     mock_reset()
-    out = await turn("memtest=recall word=falcon", level=None, use_memory=True)
+    await turn("memtest=recall word=falcon", level=None, use_memory=True)
     log = mock_log()
     check(not offered(log), "All Levels: no memory tools")
 

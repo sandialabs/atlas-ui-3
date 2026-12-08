@@ -110,7 +110,8 @@ def test_crud_disable_retire_delete(env):
                      json={"reason": "No longer true after the move."})
     assert retired.json()["memory"]["status"] == "invalidated"
 
-    assert c.delete(f"/api/memory/{m['id']}?classification=Internal").status_code == 200
+    r = c.delete(f"/api/memory/{m['id']}?classification=Internal")
+    assert r.status_code == 200
     assert c.get(f"/api/memory/{m['id']}?classification=Internal").status_code == 404
 
 
@@ -123,7 +124,8 @@ def test_levels_and_users_never_mix(env):
 
     assert [r["id"] for r in c.get("/api/memory?classification=Internal").json()["results"]] == [internal["id"]]
     assert c.get(f"/api/memory/{hipaa['id']}?classification=Internal").status_code == 404
-    assert c.delete(f"/api/memory/{hipaa['id']}?classification=Internal").status_code == 404
+    r = c.delete(f"/api/memory/{hipaa['id']}?classification=Internal")
+    assert r.status_code == 404
     assert c.post(f"/api/memory/{hipaa['id']}/disable?classification=Internal").status_code == 404
     export = c.get("/api/memory/export?classification=HIPAA")
     assert export.status_code == 200
@@ -154,8 +156,10 @@ def test_delete_all_requires_confirmation_and_stays_in_partition(env):
     _topics(c, "HIPAA")
     _create(c, "Internal")
     keep = _create(c, "HIPAA")
-    assert c.delete("/api/memory?classification=Internal&confirm=yes").status_code == 400
-    assert c.delete("/api/memory?classification=Internal&confirm=delete-all").json()["deleted"] == 1
+    r = c.delete("/api/memory?classification=Internal&confirm=yes")
+    assert r.status_code == 400
+    r = c.delete("/api/memory?classification=Internal&confirm=delete-all")
+    assert r.json()["deleted"] == 1
     assert [r["id"] for r in c.get("/api/memory?classification=HIPAA").json()["results"]] == [keep["id"]]
 
 
@@ -165,3 +169,16 @@ def test_read_only_limits_the_assistant_not_the_owner(env):
     _topics(env.client, "Internal")
     _create(env.client, "Internal")
     assert env.client.get("/api/memory/status?classification=Internal").json()["read_only"] is True
+
+
+def test_inactive_memories_hidden_when_the_tab_asks(env):
+    """The tab sends include_invalidated/include_expired=false when unchecked."""
+    _topics(env.client, "Internal")
+    m = _create(env.client, "Internal")
+    r = env.client.post(f"/api/memory/{m['id']}/invalidate?classification=Internal",
+                        json={"reason": "No longer true after the move."})
+    assert r.status_code == 200
+    base = "/api/memory?classification=Internal"
+    shown = env.client.get(base).json()["results"]
+    hidden = env.client.get(base + "&include_invalidated=false&include_expired=false").json()["results"]
+    assert [x["id"] for x in shown] == [m["id"]] and hidden == []

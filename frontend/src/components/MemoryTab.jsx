@@ -113,7 +113,8 @@ const MemoryTab = () => {
 
           {api.error && <p role="alert" className="text-sm text-red-300">{api.error}</p>}
 
-          {creating && <MemoryEditor topics={api.topics} api={api} onClose={closeEditor} />}
+          {/* Keyed by level: a draft started at one level never saves into another. */}
+          {creating && <MemoryEditor key={`new:${level}`} topics={api.topics} api={api} onClose={closeEditor} />}
           {selected && <MemoryEditor key={selected.id} memory={selected} topics={api.topics} api={api} onClose={closeEditor} />}
 
           {api.loading && api.memories.length === 0 ? (
@@ -144,7 +145,7 @@ const MemoryTab = () => {
           )}
           {api.truncated && <p className="text-xs text-gray-400">Showing the first results only. Search to narrow the list.</p>}
 
-          <MemoryTopicForm onCreate={api.createTopic} />
+          <MemoryTopicForm key={`topic:${level}`} onCreate={api.createTopic} />
         </>
       )}
     </div>

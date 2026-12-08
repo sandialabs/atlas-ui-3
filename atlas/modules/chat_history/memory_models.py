@@ -83,7 +83,7 @@ class MemoryRevisionRecord(Base):
     user_email = Column(String(255), nullable=False)
     classification = Column(String(100), nullable=False)
     revision = Column(Integer, nullable=False)
-    change_kind = Column(String(40), nullable=False)
+    change_kind = Column(String(120), nullable=False)
     actor = Column(String(10), nullable=False)
     note = Column(Text, nullable=True)
     summary = Column(String(300), nullable=False)
