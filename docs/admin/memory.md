@@ -12,7 +12,7 @@ Memory runs inside ATLAS. There is no MCP server to deploy: memories live in the
 |---|---|---|
 | `FEATURE_MEMORY_ENABLED` | `false` | Turns the feature on. Also requires `FEATURE_CHAT_HISTORY_ENABLED=true`. |
 | `MEMORY_READ_ONLY` | `false` | Offers the model only the read tools (search, read, list and suggest topics). Users can still manage memories in the tab. |
-| `MEMORY_MAX_PER_PARTITION` | `5000` | Maximum memories per user per compliance level. Writes beyond it are refused with a clear message. |
+| `MEMORY_MAX_PER_PARTITION` | `5000` | Maximum memories per user per compliance level, retired ones included. Writes beyond it are refused with a clear message. It is a soft limit: writes running at the same moment can pass it by the number in flight. |
 
 `/api/config` and `/api/config/shell` expose `features.memory`. The tables are created by Alembic revision `006` (`alembic upgrade head`, run by the `migrate` init container in multi-replica deployments) or by `create_all` on DuckDB.
 
