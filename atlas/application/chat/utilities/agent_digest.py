@@ -27,6 +27,7 @@ import logging
 from typing import Any, Dict, List, Optional, Sequence
 
 from atlas.domain.messages.models import MAX_FOLDED_DIGEST_CHARS
+from atlas.modules.mcp_tools.atlas_server import is_memory_tool, normalize_tool_name
 
 logger = logging.getLogger(__name__)
 
@@ -163,6 +164,12 @@ def _digest_line(metadata: Dict[str, Any]) -> Optional[str]:
     tool_name = _quote(metadata.get("tool_name"), _MAX_NAME_CHARS)
     if not tool_name:
         return None
+    if is_memory_tool(normalize_tool_name(metadata.get("tool_name"))):
+        # Built-in memory: record only that the call happened. Its arguments
+        # and result are memory text, and a digest is replayed on later
+        # turns -- after the user may have switched memory off, disabled the
+        # memory or deleted it.
+        return f"- {tool_name}({_RESULT_OPEN}{_RESULT_CLOSE}) -> {_RESULT_OPEN}[memory content omitted]{_RESULT_CLOSE}"
     args = _quote(metadata.get("arguments"), _MAX_ARG_CHARS)
     result = _quote(metadata.get("result"), _MAX_RESULT_CHARS)
     # Only literals reach this field today, so quoting it changes nothing

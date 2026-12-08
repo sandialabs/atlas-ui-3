@@ -28,6 +28,14 @@ const MemoryTab = () => {
   const api = useMemory(!needsLevel, level)
   const [selectedId, setSelectedId] = useState(null)
   const [creating, setCreating] = useState(false)
+  // A level change closes any open editor in the same render: the memory or
+  // draft belongs to the previous level and must not stay on screen.
+  const [editorLevel, setEditorLevel] = useState(level)
+  if (editorLevel !== level) {
+    setEditorLevel(level)
+    setSelectedId(null)
+    setCreating(false)
+  }
   // MEMORY_READ_ONLY limits the assistant to the read tools; the owner can
   // still manage memories here.
   const assistantReadOnly = !!api.status?.read_only

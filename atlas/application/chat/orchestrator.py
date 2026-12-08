@@ -38,7 +38,7 @@ from .utilities.effective_tools import (
     has_search_tool,
     resolve_effective_tools,
 )
-from .utilities.memory_turn import apply_memory_tools
+from .utilities.memory_turn import apply_memory_tools, has_memory_tools
 
 logger = logging.getLogger(__name__)
 
@@ -725,6 +725,14 @@ class ChatOrchestrator:
         # really send. A checkpoint written here is applied by the build
         # below; a failure leaves history untouched and the turn runs as is.
         turn_state["tools"] = list(effective_tools) if model_supports_tools else []
+        if session.context.get("memory_enabled") is True and not (
+            model_supports_tools and has_memory_tools(effective_tools)
+        ):
+            # The turn offers no memory tool (RAG-only, a model without tool
+            # calling, or a hook narrowed them away): memory is off for the
+            # rest of the turn, so the prompt carries no nudge naming tools
+            # the model was never given and execution refuses any call.
+            session.context["memory_enabled"] = False
         await self.turn_context.compact_before_turn(
             session, model, user_email, turn_state["tools"], auto_compact,
             kwargs.get("custom_system_prompt"),

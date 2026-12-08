@@ -74,14 +74,13 @@ def parse_when(value: str, now: datetime) -> datetime:
     match = _RELATIVE_RE.match(text)
     if match:
         count, unit = int(match.group(1)), match.group(2).lower()
-        delta = {
-            "h": timedelta(hours=count),
-            "d": timedelta(days=count),
-            "w": timedelta(weeks=count),
-            "m": timedelta(days=30 * count),
-            "y": timedelta(days=365 * count),
-        }[unit]
-        return now + delta
+        hours = {"h": 1, "d": 24, "w": 24 * 7, "m": 24 * 30, "y": 24 * 365}[unit] * count
+        try:
+            return now + timedelta(hours=hours)
+        except OverflowError as exc:
+            raise MemoryPolicyError(
+                f"time {value!r} is too far in the future; use a date before the year 9999"
+            ) from exc
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError as exc:
@@ -120,11 +119,12 @@ def validate_summary(summary: str) -> str:
         )
     if text[-1] not in ".!?":
         raise MemoryPolicyError("summary must be one complete sentence ending with a period")
-    # A terminator followed by whitespace starts a second sentence, unless the
-    # word before it is a known abbreviation or an initial ("e.g.", "v1.", "J.").
+    # A terminator followed by whitespace starts a second sentence unless the
+    # word before it is one of the listed abbreviations ("e.g.", "etc.").
+    # Nothing else is exempt: "port 8080. It restarts nightly." is two.
     for match in re.finditer(r"(\S+)[.!?]\s+\S", text[:-1]):
         word = match.group(1).lower().rstrip(".!?")
-        if word in _ABBREVIATIONS or len(word) <= 1 or re.search(r"\d$", word):
+        if word in _ABBREVIATIONS:
             continue
         raise MemoryPolicyError("summary must be exactly one sentence; move the rest into body")
     return text

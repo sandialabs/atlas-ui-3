@@ -20,12 +20,14 @@ from __future__ import annotations
 import json
 from typing import List, Optional
 
-from sqlalchemy import func, update
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import defer
 
 from atlas.modules.chat_history.memory_models import (
     MemoryRecord,
     MemoryRevisionRecord,
     MemoryTopicMemberRecord,
+    MemoryTopicRecord,
 )
 
 from .memory_partition import MemoryPartition
@@ -259,12 +261,28 @@ class MemoryRepository:
                 rows = rows.filter(
                     (MemoryRecord.expires_at.is_(None)) | (MemoryRecord.expires_at > now)
                 )
-            records = rows.order_by(MemoryRecord.updated_at.desc()).all()
-            names = topic_names_by_memory(session, partition, [r.id for r in records])
             if wanted_topics:
-                records = [r for r in records if set(wanted_topics) & set(names.get(r.id, []))]
+                rows = rows.filter(MemoryRecord.id.in_(
+                    select(MemoryTopicMemberRecord.memory_id)
+                    .join(MemoryTopicRecord, MemoryTopicRecord.id == MemoryTopicMemberRecord.topic_id)
+                    .where(
+                        *_in_partition(MemoryTopicMemberRecord, partition),
+                        *_in_partition(MemoryTopicRecord, partition),
+                        MemoryTopicRecord.name.in_(wanted_topics),
+                    )
+                ))
+            if scope == "summary":
+                # Results never carry the body, and summary-scope ranking does
+                # not read it: leave the (up to 64 KB) bodies in the database.
+                rows = rows.options(defer(MemoryRecord.body))
+            rows = rows.order_by(MemoryRecord.updated_at.desc(), MemoryRecord.id)
+            ranked = bool(query and query.strip())
+            # Recency needs only one row past the limit (to report truncation);
+            # relevance ranking must score every candidate.
+            records = rows.all() if ranked else rows.limit(limit + 1).all()
+            names = topic_names_by_memory(session, partition, [r.id for r in records])
             ranking = "recency"
-            if query and query.strip():
+            if ranked:
                 ranking = "relevance"
                 scored = []
                 for index, record in enumerate(records):

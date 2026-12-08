@@ -105,7 +105,12 @@ def _run(service, partition, name: str, args: Dict[str, Any], context: Dict[str,
             actor="model",
         )
     if name == MEMORY_LIST_TOPICS_TOOL_NAME:
-        return service.list_topics(partition, args.get("query"))
+        # The model sees only live counts: the all-time total includes
+        # memories the user disabled, which the model must not learn about.
+        return [
+            {k: v for k, v in topic.items() if k != "memory_count"}
+            for topic in service.list_topics(partition, args.get("query"))
+        ]
     if name == MEMORY_SUGGEST_TOPICS_TOOL_NAME:
         return service.suggest_topics(partition, args.get("text") or "", args.get("limit") or 5)
     if name == MEMORY_CREATE_TOPIC_TOOL_NAME:

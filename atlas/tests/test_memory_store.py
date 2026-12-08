@@ -69,14 +69,25 @@ def _write(service, partition, summary="The deploy port is 8443 on staging.", to
     "No terminal punctuation here at all",
     "First sentence is here. Second sentence follows it.",
     "x" * 300 + ".",
+    "The service listens on port 8080. It restarts nightly.",
+    "Use the backup plan B. Then page the on-call engineer.",
+    "Deploys run at 09:00. 2 replicas stay up during them.",
+    "Use v2. for the API and the new client.",
 ])
 def test_summary_must_be_one_sentence(bad):
     with pytest.raises(MemoryPolicyError):
         validate_summary(bad)
 
 
-def test_summary_allows_abbreviations_and_versions():
-    assert validate_summary("Use v2. for the API, e.g. the new client.")
+def test_summary_allows_listed_abbreviations():
+    assert validate_summary("Use the v2 API, e.g. the new client, for exports etc. on staging.")
+    assert validate_summary("Prefer Postgres vs. DuckDB for shared deployments.")
+
+
+@pytest.mark.parametrize("value", ["1000000000d", "99999999y", "9999999999999w"])
+def test_huge_relative_expiry_is_a_policy_error(value):
+    with pytest.raises(MemoryPolicyError):
+        parse_expiry(value, utcnow())
 
 
 def test_expiry_parsing():
@@ -154,6 +165,28 @@ def test_search_ranks_summary_over_body(service):
     assert [r["id"] for r in service.search(p, "kubernetes")["results"]] == [summary_hit["id"]]
     full = [r["id"] for r in service.search(p, "kubernetes", scope="full")["results"]]
     assert full == [summary_hit["id"], body_hit["id"]]
+
+
+def test_search_bounds_and_topic_filter_run_in_the_database(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts", "team-habits")
+    ops = [
+        service.write(p, summary=f"Ops fact number {i} is recorded here.", body="x" * 1000,
+                      topics=["ops-notes", "network-facts"])
+        for i in range(5)
+    ]
+    habit = service.write(p, summary="The team prefers short standups.", body="b",
+                          topics=["team-habits", "network-facts"])
+    newest = service.search(p, limit=3)
+    assert newest["truncated"] is True and len(newest["results"]) == 3
+    assert all("body" not in r for r in newest["results"])
+    exact = service.search(p, limit=6)
+    assert exact["truncated"] is False and len(exact["results"]) == 6
+    only_habits = service.search(p, topics=["team-habits"])
+    assert [r["id"] for r in only_habits["results"]] == [habit["id"]]
+    ops_ids = {r["id"] for r in service.search(p, topics=["ops-notes"], limit=50)["results"]}
+    assert ops_ids == {m["id"] for m in ops}
+    assert service.search(p, topics=["no-such-topic"])["results"] == []
 
 
 def test_concurrent_edit_has_one_winner(service):

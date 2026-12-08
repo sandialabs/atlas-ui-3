@@ -58,6 +58,7 @@ async def _run(orch, context, selected_tools):
         session_id=sid, content="hello", model="test-model",
         selected_tools=selected_tools, files=None,
     )
+    return session
 
 
 @pytest.mark.asyncio
@@ -97,3 +98,31 @@ async def test_requested_but_refused_memory_warns_once():
         "memory_refusal": "Memory is off in incognito.",
     }, None)
     orch.event_publisher.publish_warning.assert_awaited_once_with(message="Memory is off in incognito.")
+
+
+@pytest.mark.asyncio
+async def test_no_nudge_when_the_turn_offers_no_memory_tool():
+    """A model without tool calling gets no memory tools, so no nudge either."""
+    from atlas.application.chat.utilities.memory_turn import MEMORY_NUDGE
+
+    tools_mode = AsyncMock(return_value={"mode": "tools"})
+    plain_mode = AsyncMock(return_value={"mode": "plain"})
+    orch = _orchestrator(tools_mode, plain_mode)
+    orch._model_supports_tools = lambda model: False
+    session = await _run(orch, {"memory_enabled": True, "memory_requested": True}, None)
+    plain_mode.assert_awaited_once()
+    assert session.context["memory_enabled"] is False
+    sent = plain_mode.await_args.kwargs.get("messages") or plain_mode.await_args.args[2]
+    assert all(MEMORY_NUDGE not in str(m.get("content")) for m in sent)
+
+
+@pytest.mark.asyncio
+async def test_nudge_stays_when_memory_tools_are_offered():
+    from atlas.application.chat.utilities.memory_turn import MEMORY_NUDGE
+
+    tools_mode = AsyncMock(return_value={"mode": "tools"})
+    orch = _orchestrator(tools_mode)
+    session = await _run(orch, {"memory_enabled": True, "memory_requested": True}, None)
+    assert session.context["memory_enabled"] is True
+    sent = tools_mode.await_args.kwargs["messages"]
+    assert MEMORY_NUDGE in sent[0]["content"]

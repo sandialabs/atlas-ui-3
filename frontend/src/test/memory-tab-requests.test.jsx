@@ -76,3 +76,74 @@ describe('MemoryTab requests', () => {
     expect(screen.getByText('New level row.')).toBeInTheDocument()
   })
 })
+
+describe('useMemory level binding', () => {
+  beforeEach(() => { vi.restoreAllMocks() })
+
+  it('never renders the previous level rows, topics or status after a level change', async () => {
+    const { renderHook } = await import('@testing-library/react')
+    const { useMemory } = await import('../hooks/useMemory')
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+      const u = String(url)
+      if (u.includes('classification=New')) return new Promise(() => {})
+      if (u.includes('/topics')) return json({ topics: [{ name: 'old-topic' }] })
+      if (u.includes('/status')) return json({ count: 1, max: 5, read_only: false })
+      return json({ results: [row('o', 'Old level row.')] })
+    })
+    const seen = []
+    const { rerender } = renderHook(({ level }) => {
+      const api = useMemory(true, level)
+      seen.push({ level, ids: api.memories.map((m) => m.id), topics: api.topics.length, status: api.status })
+      return api
+    }, { initialProps: { level: 'Old' } })
+    await waitFor(() => expect(seen.at(-1).ids).toEqual(['o']))
+    expect(seen.at(-1).topics).toBe(1)
+
+    seen.length = 0
+    rerender({ level: 'New' })
+    expect(seen.length).toBeGreaterThan(0)
+    seen.forEach((s) => {
+      expect(s.level).toBe('New')
+      expect(s.ids).toEqual([])
+      expect(s.topics).toBe(0)
+      expect(s.status).toBeNull()
+    })
+  })
+
+  it('closes an open editor when the level changes', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+      const u = String(url)
+      if (u.includes('/topics') || u.includes('/status')) return json({ topics: [], count: 1, max: 5, read_only: false })
+      if (u.includes('/api/memory/o')) return json({ memory: { ...row('o', 'Old level row.'), body: 'b', confidence: 'medium' } })
+      if (u.includes('classification=New')) return json({ results: [] })
+      return json({ results: [{ ...row('o', 'Old level row.'), body: 'b' }] })
+    })
+    useChat.mockReturnValue(ctx({ complianceEnabled: true, memoryLevel: 'Old' }))
+    const { rerender } = render(<MemoryTab />)
+    const { fireEvent } = await import('@testing-library/react')
+    fireEvent.click(await screen.findByText('Old level row.'))
+    expect(await screen.findByRole('region', { name: 'Memory details' })).toBeInTheDocument()
+
+    useChat.mockReturnValue(ctx({ complianceEnabled: true, memoryLevel: 'New' }))
+    rerender(<MemoryTab />)
+    expect(screen.queryByRole('region', { name: 'Memory details' })).toBeNull()
+  })
+})
+
+describe('MemoryEditor before the record loads', () => {
+  it('keeps Save disabled until the full record (and its revision) arrives', async () => {
+    const { default: MemoryEditor } = await import('../components/MemoryEditor')
+    let resolveRead
+    const api = {
+      read: vi.fn(() => new Promise((resolve) => { resolveRead = resolve })),
+      update: vi.fn(),
+    }
+    const memory = { ...row('m1', 'A durable fact here.'), body: 'b', confidence: 'medium' }
+    render(<MemoryEditor memory={memory} topics={[]} api={api} onClose={() => {}} />)
+    const save = screen.getByRole('button', { name: /Save/ })
+    expect(save).toBeDisabled()
+    await act(async () => { resolveRead({ ...memory, revision: 4 }) })
+    expect(screen.getByRole('button', { name: /Save/ })).not.toBeDisabled()
+    expect(api.update).not.toHaveBeenCalled()
+  })
+})

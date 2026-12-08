@@ -82,6 +82,9 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
       onClose()
       return
     }
+    // Edits are checked against the loaded revision; Save stays disabled
+    // until it arrives, and this guards a call that slips through.
+    if (!full) return
     const base = draftFrom(full)
     const patch = {}
     if (draft.summary !== base.summary) patch.summary = draft.summary
@@ -123,7 +126,7 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
     onClose()
   })
 
-  const canSave = !busy && draft.summary.trim() && draft.body.trim() && draft.topics.length >= 2
+  const canSave = !busy && (!id || !!full) && draft.summary.trim() && draft.body.trim() && draft.topics.length >= 2
 
   return (
     <section aria-label={id ? 'Memory details' : 'New memory'} className="bg-gray-700 rounded-lg p-4 space-y-3 border border-gray-600">

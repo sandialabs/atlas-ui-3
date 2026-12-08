@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from 'react'
 
 const BASE = '/api/memory'
+const EMPTY = Object.freeze([])
 
 // A memory the assistant can no longer use and that the user cannot edit.
 export const isRetired = (m) => m?.status === 'invalidated' || m?.status === 'superseded'
@@ -43,6 +44,12 @@ export function useMemory(enabled = true, level = null) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
   const [filters, setFilters] = useState({ q: '', topic: '', includeInactive: false })
+  // The level the stored rows belong to. Rows are shown only while it matches
+  // the level being rendered, so a level change never paints the previous
+  // level's rows, topics or status, even for the one render before the reset
+  // effect below runs.
+  const scopeKey = enabled ? `level:${level ?? ''}` : null
+  const [dataKey, setDataKey] = useState(null)
 
   const ctlRef = useRef(null)
   // Generation of the latest list request: an older search that finishes
@@ -131,6 +138,7 @@ export function useMemory(enabled = true, level = null) {
   useEffect(() => {
     const ctl = new AbortController()
     ctlRef.current = ctl
+    setDataKey(scopeKey)
     setMemories([])
     setTruncated(false)
     setTopics([])
@@ -171,8 +179,15 @@ export function useMemory(enabled = true, level = null) {
   const createTopic = useCallback(async (fields) => (await act('/topics', { method: 'POST', body: fields, fallback: 'Failed to create topic' })).topic, [act])
   const deleteTopic = useCallback(async (name) => { await act(`/topics/${encodeURIComponent(name)}`, { method: 'DELETE', fallback: 'Failed to delete topic' }); return true }, [act])
 
+  const current = dataKey !== null && dataKey === scopeKey
   return {
-    memories, truncated, topics, status, loading, error, filters, exportUrl,
+    memories: current ? memories : EMPTY,
+    truncated: current && truncated,
+    topics: current ? topics : EMPTY,
+    status: current ? status : null,
+    loading: current ? loading : enabled,
+    error: current ? error : null,
+    filters, exportUrl,
     search, refresh, read, create, update, disable, enable, invalidate, remove, createTopic, deleteTopic,
   }
 }

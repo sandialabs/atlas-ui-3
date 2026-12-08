@@ -50,7 +50,8 @@ Memory content reaches the model only through tool results in a turn whose model
 ## Data management
 
 - Users export one level at a time from the Memory tab (`GET /api/memory/export?classification=<level>`); there is no all-levels export.
-- Users can delete one memory or every memory of a level. Delete is permanent and removes revisions and topic memberships too. The model cannot delete; it can only retire a memory with a reason.
+- Users delete memories one at a time in the Memory tab. Every memory of one level can be deleted at once through the API only (`DELETE /api/memory?confirm=delete-all`); the tab has no control for it. Delete is permanent and removes revisions and topic memberships too. The model cannot delete; it can only retire a memory with a reason.
+- Every change keeps a snapshot of the previous version in `memory_revisions`, so the history view can show it. Revisions are not pruned: they go only when their memory is deleted. A memory edited very often grows its history; deleting the memory (or every memory of the level) is the way to reclaim it.
 - Backups follow the chat-history database.
 
 ## REST API

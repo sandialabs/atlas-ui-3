@@ -258,3 +258,46 @@ async def test_nudge_only_when_memory_is_on(enabled):
     assert system["role"] == "system"
     assert (MEMORY_NUDGE in system["content"]) is enabled
     assert system["content"].startswith("Base prompt.")
+
+
+# -- what persists past the turn --------------------------------------------------
+
+
+def test_tool_digest_keeps_memory_text_out_of_later_turns():
+    """Digests replay on later turns, after memory may be off or deleted."""
+    from atlas.application.chat.utilities.agent_digest import build_tool_digest
+
+    rows = [
+        SimpleNamespace(metadata={
+            "message_type": "tool_call",
+            "tool_name": "atlas_memory_search",
+            "arguments": {"query": "rack secret"},
+            "result": "rack 7 holds the payroll database",
+        }),
+        SimpleNamespace(metadata={
+            "message_type": "tool_call",
+            "tool_name": "calc",
+            "arguments": {"expr": "2+2"},
+            "result": "4",
+        }),
+    ]
+    digest = build_tool_digest(rows)
+    assert "atlas_memory_search" in digest and "[memory content omitted]" in digest
+    assert "rack secret" not in digest and "payroll" not in digest
+    assert "2+2" in digest and "4" in digest
+
+
+@pytest.mark.asyncio
+async def test_model_topic_list_counts_only_live_memories():
+    class _Topics(_RecordingService):
+        def list_topics(self, partition, query=None):
+            return [{"name": "ops-notes", "description": "d", "created_at": None,
+                     "active_count": 0, "memory_count": 3}]
+
+    result = await execute_memory_tool(
+        _call(name="atlas_memory_list_topics"), "atlas_memory_list_topics",
+        _context(_Topics()), _settings(),
+    )
+    assert result.success, result.error
+    (topic,) = json.loads(result.content)
+    assert topic["active_count"] == 0 and "memory_count" not in topic
