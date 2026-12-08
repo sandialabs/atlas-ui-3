@@ -143,6 +143,29 @@ class MemoryRepository:
         session.flush()
         session.refresh(record)
 
+    @staticmethod
+    def _lock_successor(session, partition: MemoryPartition, successor_id: str) -> None:
+        """Row-lock the successor until commit, refusing if it is gone or retired.
+
+        A concurrent hard delete removes the memory row before clearing inbound
+        ``superseded_by_id`` references, so either it waits for this commit and
+        then clears the new reference, or it wins and this lock finds no row.
+        """
+        locked = session.execute(
+            update(MemoryRecord)
+            .where(
+                *_in_partition(MemoryRecord, partition),
+                MemoryRecord.id == successor_id,
+                MemoryRecord.invalidated_at.is_(None),
+            )
+            .values(revision=MemoryRecord.revision)
+            .returning(MemoryRecord.id)
+        ).fetchall()
+        if len(locked) != 1:
+            raise MemoryNotFound(
+                f"superseded_by memory {successor_id} was deleted or retired meanwhile"
+            )
+
     def _to_dict(self, record: MemoryRecord, topics: List[str], now, full: bool) -> dict:
         out = {
             "id": record.id,
@@ -388,6 +411,7 @@ class MemoryRepository:
                     raise MemoryPolicyError(
                         f"superseded_by memory {superseded_by} is itself invalidated"
                     )
+                self._lock_successor(session, partition, successor.id)
             self._bump(session, record, record.revision, {
                 "invalidated_at": now,
                 "invalidation_reason": reason,
