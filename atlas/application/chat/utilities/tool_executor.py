@@ -1215,10 +1215,17 @@ def prepare_tool_arguments(tool_call, session_context: Dict[str, Any], tool_mana
                     # execute_single_tool turns this into a failed ToolResult, so
                     # the model is told and can reissue.
                     name = getattr(tool_call.function, "name", "<unknown>")
-                    logger.warning(
-                        "Failed to parse tool arguments as JSON for %s. Raw: %r",
-                        name, raw_args,
-                    )
+                    if is_memory_tool(name):
+                        # Memory arguments carry memory text, which is never logged.
+                        logger.warning(
+                            "Failed to parse tool arguments as JSON for %s (%d chars, not logged)",
+                            name, len(str(raw_args)),
+                        )
+                    else:
+                        logger.warning(
+                            "Failed to parse tool arguments as JSON for %s. Raw: %r",
+                            name, raw_args,
+                        )
                     raise ToolError(
                         f"The arguments for '{name}' were not valid JSON, so the "
                         "tool was not run."

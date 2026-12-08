@@ -815,3 +815,17 @@ async def test_memory_tool_text_stays_out_of_spans_and_sidecars(span_exporter, m
     assert span.attributes["output_size"] > 0
     assert "heron" not in json.dumps(dict(span.attributes))
     assert not (tmp_path / "tool_outputs").exists() or not any((tmp_path / "tool_outputs").iterdir())
+
+
+def test_unparseable_memory_arguments_are_not_logged(caplog):
+    """A memory write whose arguments fail to parse logs the size, never the text."""
+    from atlas.application.chat.utilities.tool_executor import prepare_tool_arguments
+    from atlas.domain.errors import ToolError
+
+    tool_call = MagicMock()
+    tool_call.function.name = "atlas_memory_write"
+    tool_call.function.arguments = '{"summary": "The codeword is heron." "body": '
+    with caplog.at_level("WARNING"), pytest.raises(ToolError):
+        prepare_tool_arguments(tool_call, {"user_email": "u@x.com"})
+    assert "heron" not in caplog.text
+    assert "atlas_memory_write" in caplog.text
