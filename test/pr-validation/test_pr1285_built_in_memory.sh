@@ -1,5 +1,5 @@
 #!/bin/bash
-# Test script for PR #MEM: built-in memory partitioned by compliance level.
+# Test script for PR #1285: built-in memory partitioned by compliance level.
 #
 # Starts a real backend (compliance levels and memory enabled, DuckDB chat
 # history) with a scripted OpenAI-compatible mock model that calls the
@@ -14,7 +14,7 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-FIXTURES="$SCRIPT_DIR/fixtures/prMEM"
+FIXTURES="$SCRIPT_DIR/fixtures/pr1285"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
