@@ -195,9 +195,10 @@ What is shared, and how:
   so the cookie stops working everywhere at once, and open chat sockets on
   other replicas close with 4401 on their next message. Delegated credentials
   are cached per replica; logout (and `DELETE /api/auth/oidc/delegated-tokens`)
-  bumps a per-user revocation counter that every replica checks before it next
-  uses or mints a delegated credential for that user (a counter, so replica
-  clock skew cannot hide a logout).
+  writes a new per-user revocation generation (a random value, so it can never
+  repeat) that every replica checks before it next uses or mints a delegated
+  credential for that user, and again after a token exchange, so an exchange
+  in flight on another replica during the logout is discarded.
 
 **Encryption.** Stored sessions are encrypted with Fernet (AES-128-CBC with an
 HMAC-SHA256 tag). Redis keys name sessions and users by an HMAC-SHA256 of the

@@ -150,6 +150,14 @@ async def mint_delegated_token_for_server(
         )
         return None
 
+    # Read before the exchange and checked after it: a logout on another
+    # replica while the IdP answers must not let the late result be cached
+    # or used (this replica's own logouts fence it in the manager).
+    try:
+        generation = await revocation_generation(user_email)
+    except OIDCSessionStoreUnavailable:
+        return None
+
     subject_token = await resolve_subject_token(user_email)
     if not subject_token:
         logger.debug(
@@ -170,7 +178,15 @@ async def mint_delegated_token_for_server(
     )
 
     try:
-        return await manager.get_token(request)
+        token = await manager.get_token(request)
+        if not await exchange_still_valid(user_email, generation):
+            logger.info(
+                "Discarded a delegated token for MCP server '%s': the user's"
+                " credentials were revoked during the exchange",
+                loggable_server_name(server_name),
+            )
+            return None
+        return token
     except DelegationError as exc:
         logger.error(
             "Delegated token exchange failed for MCP server '%s': %s",
@@ -188,8 +204,8 @@ async def mint_delegated_token_for_server(
         return None
 
 
-# Revocation counters this replica has already acted on, by normalized user id.
-_applied_revocations: Dict[str, float] = {}
+# Revocation generations this replica has already acted on, by normalized user id.
+_applied_revocations: Dict[str, str] = {}
 _applied_revocations_guard = threading.Lock()
 
 
@@ -208,9 +224,41 @@ def _revocation_ttl_seconds() -> int:
         return 28800
 
 
-def _record_applied(user_email: str, revoked_at: float) -> None:
+def _record_applied(user_email: str, revoked_at: str) -> None:
     with _applied_revocations_guard:
         _applied_revocations[normalize_user_id(user_email)] = revoked_at
+
+
+async def revocation_generation(user_email: str) -> Optional[str]:
+    """The user's current revocation generation (None without a shared store).
+
+    Raises ``OIDCSessionStoreUnavailable`` when it cannot be read.
+    """
+    repo = get_session_repository()
+    if not repo.shared or not normalize_user_id(user_email):
+        return None
+    return await repo.user_revoked_at(user_email)
+
+
+async def exchange_still_valid(user_email: str, generation: Optional[str]) -> bool:
+    """Whether no revocation happened since ``generation`` was read.
+
+    When one did (on any replica), this replica's copies are dropped -- the
+    exchange that just finished may already sit in the delegation cache --
+    and False is returned so the caller discards its result. Fails closed
+    when the store cannot be read.
+    """
+    repo = get_session_repository()
+    if not repo.shared or not normalize_user_id(user_email):
+        return True
+    try:
+        current = await repo.user_revoked_at(user_email)
+    except OIDCSessionStoreUnavailable:
+        return False
+    if current == generation:
+        return True
+    await apply_pending_revocation(user_email)
+    return False
 
 
 async def apply_pending_revocation(user_email: str) -> bool:
@@ -237,8 +285,8 @@ async def apply_pending_revocation(user_email: str) -> bool:
         return True
     with _applied_revocations_guard:
         applied = _applied_revocations.get(normalize_user_id(user_email))
-    # Any change, not only an increase: the counter restarts if its key
-    # expired, and a revocation must never be skipped because of that.
+    # Generations are random, so any difference is a revocation not yet
+    # applied here.
     if revoked_at == applied:
         return True
     await _revoke_local_delegated_credentials(user_email)

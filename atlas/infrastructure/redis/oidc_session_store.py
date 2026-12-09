@@ -14,9 +14,12 @@ cookie's session id and the user's email never appear in Redis.
   its holder).
 - ``<p>:oidc:refresh-cooldown:<sid>`` -- set after a transient refresh failure
   so no replica retries the IdP for a few seconds.
-- ``<p>:oidc:revoked:<uid>`` -- a counter bumped by every logout or
-  credential revocation of the user. Replicas compare it with the value they
-  last applied and drop their own cached delegated credentials when it differs.
+- ``<p>:oidc:revoked:<uid>`` -- a random generation token, replaced by every
+  logout or credential revocation of the user. Replicas compare it with the
+  generation they last applied and drop their own cached delegated
+  credentials when it differs. Random rather than a counter or a time, so it
+  can never repeat -- not across replica clocks, and not after the key
+  expired and was created again.
 
 Token updates are compare-and-set on ``v`` (a Lua script), so a replica
 holding a stale copy cannot overwrite a newer refresh. Every Redis failure --
@@ -63,16 +66,6 @@ end
 return 0
 """
 
-# KEYS[1] revocation counter. ARGV[1] ttl seconds. A counter, not a time:
-# replicas' clocks may disagree, and a marker that could move backwards (or
-# stand still) would let a second logout go unnoticed.
-REVOKE_SCRIPT = """
-local n = redis.call('INCR', KEYS[1])
-redis.call('EXPIRE', KEYS[1], ARGV[1])
-return n
-"""
-
-
 def _store_errors() -> tuple:
     from redis.exceptions import RedisError
 
@@ -95,7 +88,6 @@ class RedisOIDCSessionRepository:
         client = redis.client
         self._update = client.register_script(UPDATE_SCRIPT)
         self._release = client.register_script(RELEASE_SCRIPT)
-        self._revoke = client.register_script(REVOKE_SCRIPT)
 
     # -- naming ------------------------------------------------------------
 
@@ -332,19 +324,20 @@ class RedisOIDCSessionRepository:
 
     # -- cross-replica revocation ---------------------------------------------
 
-    async def mark_user_revoked(self, user_id: str, ttl_seconds: int) -> float:
+    async def mark_user_revoked(self, user_id: str, ttl_seconds: int) -> str:
+        generation = secrets.token_hex(16)
         try:
-            stored = await self._revoke(
-                keys=[self._revoked_key(self._uid(user_id))],
-                args=[str(max(1, int(ttl_seconds)))],
+            await self._redis.client.set(
+                self._revoked_key(self._uid(user_id)), generation,
+                ex=max(1, int(ttl_seconds)),
             )
         except _store_errors() as exc:
             raise self._unavailable(exc, "revoke") from exc
-        return float(_text(stored))
+        return generation
 
-    async def user_revoked_at(self, user_id: str) -> Optional[float]:
+    async def user_revoked_at(self, user_id: str) -> Optional[str]:
         try:
             value = await self._redis.client.get(self._revoked_key(self._uid(user_id)))
         except _store_errors() as exc:
             raise self._unavailable(exc, "revoked_at") from exc
-        return float(_text(value)) if value else None
+        return _text(value) if value else None

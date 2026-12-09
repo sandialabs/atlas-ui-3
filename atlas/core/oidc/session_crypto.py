@@ -61,10 +61,11 @@ def _fernet_for(key_text: str) -> Fernet:
     """A Fernet instance for one configured key or passphrase."""
     raw = key_text.strip().encode()
     try:
-        if len(base64.urlsafe_b64decode(raw)) == 32:
-            return Fernet(raw)
+        is_fernet_key = len(base64.urlsafe_b64decode(raw)) == 32
     except (binascii.Error, ValueError):
-        pass
+        is_fernet_key = False  # not base64: a random string to derive from
+    if is_fernet_key:
+        return Fernet(raw)
     return Fernet(base64.urlsafe_b64encode(_hkdf(raw, _ENCRYPTION_LABEL)))
 
 

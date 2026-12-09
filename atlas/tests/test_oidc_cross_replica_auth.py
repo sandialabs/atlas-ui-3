@@ -360,8 +360,8 @@ async def test_subject_token_comes_from_a_session_made_on_another_replica(replic
 
 
 async def test_every_logout_is_applied_on_other_replicas(replicas):
-    """The marker is a counter, not a timestamp, so a second logout is never
-    mistaken for the first (replica clocks may disagree)."""
+    """The marker is a random generation, not a timestamp or counter, so a
+    second logout is never mistaken for the first."""
     a, b = replicas
     local = AsyncMock(return_value=0)
     with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", local):
@@ -369,7 +369,7 @@ async def test_every_logout_is_applied_on_other_replicas(replicas):
             set_session_repository(b)
             applied_on_a = dict(mcp_delegation._applied_revocations)
             await mcp_delegation.revoke_delegated_credentials(USER)
-            assert await b.user_revoked_at(USER) == logouts
+            assert await b.user_revoked_at(USER) not in (None, applied_on_a.get(USER))
             # Replica A has its own applied state.
             mcp_delegation._applied_revocations.clear()
             mcp_delegation._applied_revocations.update(applied_on_a)
@@ -395,7 +395,7 @@ async def test_revocation_marker_write_is_retried(replicas, monkeypatch):
     with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock(return_value=0)):
         await mcp_delegation.revoke_delegated_credentials(USER)
     assert len(calls) == 2
-    assert await a.user_revoked_at(USER) == 1
+    assert await a.user_revoked_at(USER) is not None
 
 
 async def test_refreshed_tokens_are_written_despite_a_store_blip(replicas, refresh, monkeypatch):
@@ -439,3 +439,50 @@ async def test_one_unreadable_record_does_not_hide_a_users_other_sessions(replic
     assert [s.session_id for s in await a.list_user_sessions(USER)] == [good.session_id]
     with pytest.raises(OIDCSessionStoreUnavailable):
         await a.get(bad.session_id)
+
+
+async def test_logout_after_the_marker_expired_is_still_applied(replicas, server):
+    """Replica B applied a logout, the marker expired, the user signed in
+    again: the next logout elsewhere must still reach B."""
+    a, b = replicas
+    local = AsyncMock(return_value=0)
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", local):
+        set_session_repository(a)
+        await mcp_delegation.revoke_delegated_credentials(USER)
+        applied_on_b = await a.user_revoked_at(USER)
+        await fakeredis.FakeAsyncRedis(server=server).delete(a._revoked_key(a._uid(USER)))
+        await mcp_delegation.revoke_delegated_credentials(USER)  # next logout, on A
+        mcp_delegation._applied_revocations.clear()
+        mcp_delegation._applied_revocations[USER] = applied_on_b  # B's memory
+        set_session_repository(b)
+        before = local.await_count
+        await mcp_delegation.apply_pending_revocation(USER)
+        assert local.await_count == before + 1
+
+
+async def test_exchange_in_flight_during_a_remote_logout_is_discarded(replicas):
+    from atlas.core.oidc.delegation import DelegatedToken
+
+    a, b = replicas
+    await a.create(
+        user_id=USER, access_token="subject", refresh_token="r",
+        access_token_expires_at=time.time() + 3600, max_age_seconds=3600,
+    )
+
+    async def exchange_while_b_logs_out(request):
+        # Replica B handles a logout while this replica waits on the IdP.
+        await b.mark_user_revoked(USER, 3600)
+        return DelegatedToken(access_token="late-downstream", expires_at=time.time() + 300)
+
+    manager = SimpleNamespace(
+        get_token=AsyncMock(side_effect=exchange_while_b_logs_out),
+        invalidate_user=lambda user: 0,
+    )
+    server_config = {"auth_type": "delegated", "url": "https://tools.example.gov/mcp"}
+    local = AsyncMock(return_value=0)
+    with patch("atlas.core.oidc.mcp_delegation.get_delegation_manager_async",
+               AsyncMock(return_value=manager)), \
+            patch.object(mcp_delegation, "_revoke_local_delegated_credentials", local):
+        token = await mcp_delegation.mint_delegated_token_for_server(USER, "tools", server_config)
+    assert token is None
+    local.assert_awaited_once_with(USER)  # this replica's cache dropped too

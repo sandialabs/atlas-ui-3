@@ -158,7 +158,8 @@ async def test_update_of_a_removed_session_does_not_resurrect_it(server):
     _, a = _replica(server)
     _, b = _replica(server)
     session = await _login(a)
-    assert await b.remove(session.session_id) is True
+    removed = await b.remove(session.session_id)
+    assert removed is True
     assert await a.update_tokens(session.session_id, access_token="x") is None
     assert await a.get(session.session_id) is None
 
@@ -185,11 +186,14 @@ async def test_refresh_lock_is_exclusive_across_replicas_and_released_by_owner(s
 
     token = await a.acquire_refresh_lock(session.session_id, 30)
     assert token is not None
-    assert await b.acquire_refresh_lock(session.session_id, 30) is None
+    result = await b.acquire_refresh_lock(session.session_id, 30)
+    assert result is None
     await b.release_refresh_lock(session.session_id, "not-the-holder")
-    assert await b.acquire_refresh_lock(session.session_id, 30) is None
+    result = await b.acquire_refresh_lock(session.session_id, 30)
+    assert result is None
     await a.release_refresh_lock(session.session_id, token)
-    assert await b.acquire_refresh_lock(session.session_id, 30) is not None
+    result = await b.acquire_refresh_lock(session.session_id, 30)
+    assert result is not None
 
 
 async def test_refresh_cooldown_is_shared(server):
@@ -202,15 +206,18 @@ async def test_refresh_cooldown_is_shared(server):
     assert not await a.refresh_cooldown_active(session.session_id)
 
 
-async def test_revocation_marker_is_shared_and_never_moves_backwards(server):
-    _, a = _replica(server)
+async def test_revocation_generation_is_shared_and_never_repeats(server):
+    manager, a = _replica(server)
     _, b = _replica(server)
     assert await b.user_revoked_at(USER) is None
     first = await a.mark_user_revoked(USER, 3600)
-    assert await b.user_revoked_at("alice@example.gov") == pytest.approx(first)
-    # A replica with a slower clock cannot pull the marker back.
-    later = await b.mark_user_revoked(USER, 3600)
-    assert later >= first
+    assert await b.user_revoked_at("alice@example.gov") == first
+    second = await b.mark_user_revoked(USER, 3600)
+    assert second != first
+    # Even after the key expires and is created again, the value is new.
+    await manager.client.delete(a._revoked_key(a._uid(USER)))
+    third = await a.mark_user_revoked(USER, 3600)
+    assert third not in (first, second)
 
 
 async def test_outage_raises_store_unavailable_everywhere(server):
@@ -325,9 +332,12 @@ async def test_in_memory_repository_honours_the_same_contract():
     assert (await repo.update_tokens(session.session_id, access_token="n", expected_version=0)).version == 1
     assert [s.session_id for s in await repo.list_user_sessions("alice@example.gov")] == [session.session_id]
     token = await repo.acquire_refresh_lock(session.session_id, 30)
-    assert token and await repo.acquire_refresh_lock(session.session_id, 30) is None
+    second = await repo.acquire_refresh_lock(session.session_id, 30)
+    assert token and second is None
     await repo.release_refresh_lock(session.session_id, token)
-    assert await repo.acquire_refresh_lock(session.session_id, 30)
-    assert await repo.remove(session.session_id)
+    result = await repo.acquire_refresh_lock(session.session_id, 30)
+    assert result
+    result = await repo.remove(session.session_id)
+    assert result
     assert await repo.get(session.session_id) is None
     repo.reset()

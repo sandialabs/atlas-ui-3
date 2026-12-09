@@ -62,11 +62,14 @@ class OIDCSessionRepository(Protocol):
         access_token_expires_at: Optional[float] = None,
         scope: str = "",
         max_age_seconds: Optional[int] = None,
-    ) -> OIDCSession: ...
+    ) -> OIDCSession:
+        """See the module docstring."""
 
-    async def get(self, session_id: Optional[str]) -> Optional[OIDCSession]: ...
+    async def get(self, session_id: Optional[str]) -> Optional[OIDCSession]:
+        """See the module docstring."""
 
-    async def remove(self, session_id: Optional[str]) -> bool: ...
+    async def remove(self, session_id: Optional[str]) -> bool:
+        """See the module docstring."""
 
     async def update_tokens(
         self,
@@ -77,23 +80,32 @@ class OIDCSessionRepository(Protocol):
         access_token_expires_at: Optional[float] = None,
         scope: Optional[str] = None,
         expected_version: Optional[int] = None,
-    ) -> Optional[OIDCSession]: ...
+    ) -> Optional[OIDCSession]:
+        """See the module docstring."""
 
-    async def list_user_sessions(self, user_id: str) -> List[OIDCSession]: ...
+    async def list_user_sessions(self, user_id: str) -> List[OIDCSession]:
+        """See the module docstring."""
 
-    async def acquire_refresh_lock(self, session_id: str, ttl_seconds: float) -> Optional[str]: ...
+    async def acquire_refresh_lock(self, session_id: str, ttl_seconds: float) -> Optional[str]:
+        """See the module docstring."""
 
-    async def release_refresh_lock(self, session_id: str, token: str) -> None: ...
+    async def release_refresh_lock(self, session_id: str, token: str) -> None:
+        """See the module docstring."""
 
-    async def refresh_cooldown_active(self, session_id: str) -> bool: ...
+    async def refresh_cooldown_active(self, session_id: str) -> bool:
+        """See the module docstring."""
 
-    async def set_refresh_cooldown(self, session_id: str, seconds: float) -> None: ...
+    async def set_refresh_cooldown(self, session_id: str, seconds: float) -> None:
+        """See the module docstring."""
 
-    async def clear_refresh_cooldown(self, session_id: str) -> None: ...
+    async def clear_refresh_cooldown(self, session_id: str) -> None:
+        """See the module docstring."""
 
-    async def mark_user_revoked(self, user_id: str, ttl_seconds: int) -> float: ...
+    async def mark_user_revoked(self, user_id: str, ttl_seconds: int) -> str:
+        """Start a new revocation generation for the user; returns it."""
 
-    async def user_revoked_at(self, user_id: str) -> Optional[float]: ...
+    async def user_revoked_at(self, user_id: str) -> Optional[str]:
+        """The user's current revocation generation, or None."""
 
 
 class InMemoryOIDCSessionRepository:
@@ -109,8 +121,8 @@ class InMemoryOIDCSessionRepository:
         self._refresh_locks: Dict[str, tuple] = {}
         # session id -> monotonic deadline
         self._cooldowns: Dict[str, float] = {}
-        # normalized user id -> revocation counter
-        self._revocations: Dict[str, float] = {}
+        # normalized user id -> revocation generation
+        self._revocations: Dict[str, str] = {}
 
     @property
     def store(self) -> OIDCSessionStore:
@@ -173,13 +185,13 @@ class InMemoryOIDCSessionRepository:
         with self._guard:
             self._cooldowns.pop(session_id, None)
 
-    async def mark_user_revoked(self, user_id: str, ttl_seconds: int) -> float:
-        key = normalize_user_id(user_id)
+    async def mark_user_revoked(self, user_id: str, ttl_seconds: int) -> str:
+        generation = secrets.token_hex(16)
         with self._guard:
-            self._revocations[key] = self._revocations.get(key, 0) + 1
-            return self._revocations[key]
+            self._revocations[normalize_user_id(user_id)] = generation
+        return generation
 
-    async def user_revoked_at(self, user_id: str) -> Optional[float]:
+    async def user_revoked_at(self, user_id: str) -> Optional[str]:
         with self._guard:
             return self._revocations.get(normalize_user_id(user_id))
 

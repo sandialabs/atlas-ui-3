@@ -102,6 +102,12 @@ async def mint_delegated_llm_token(
     if manager is None:
         logger.error("%s uses delegated auth but OIDC delegation is not configured", log_endpoint)
         raise LLMAuthenticationError(f"{endpoint} requires delegated sign-in, which is not configured.")
+    try:
+        generation = await mcp_delegation.revocation_generation(user_email)
+    except mcp_delegation.OIDCSessionStoreUnavailable:
+        raise LLMAuthenticationError(
+            f"{endpoint} is temporarily unavailable: sign-in could not be checked. Please retry."
+        ) from None
     subject_token = await mcp_delegation.resolve_subject_token(user_email)
     if not subject_token:
         raise LLMAuthenticationError(
@@ -123,6 +129,12 @@ async def mint_delegated_llm_token(
             "Delegated token exchange failed for %s: %s", log_endpoint, sanitize_for_logging(str(exc))
         )
         raise LLMAuthenticationError(f"Could not obtain a token for {endpoint}. Please sign in again.") from None
+    # A logout on another replica during the exchange invalidates its result.
+    if not await mcp_delegation.exchange_still_valid(user_email, generation):
+        raise LLMAuthenticationError(
+            f"Your sign-in for {endpoint} was revoked. Please sign in again.",
+            code=SIGN_IN_REQUIRED,
+        )
     return token.access_token
 
 
