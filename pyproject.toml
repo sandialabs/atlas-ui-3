@@ -26,7 +26,7 @@ classifiers = [
 requires-python = ">=3.11.5"
 dependencies = [
     "boto3>=1.43.40,<2.0.0",
-    "cryptography>=44.0.0,<51.0.0",
+    "cryptography>=44.0.0,<52.0.0",
     "duckdb-engine>=0.17.0,<1.0.0",
     "fastapi>=0.115.0,<1.0.0",
     # Pinned below 4.0: FastMCP 4 implements MCP 2026-07-28, which removed
