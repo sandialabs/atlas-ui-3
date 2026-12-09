@@ -162,7 +162,7 @@ const ElicitationDialog = ({ elicitation }) => {
         </div>
 
         {sendFailed && (
-          <p role="alert" className="px-6 pb-4 text-sm text-red-400">
+          <p role="alert" className="px-6 pb-4 text-sm atlas-fg-danger">
             Your answer was not sent because the connection is down. Try again once it is back.
           </p>
         )}

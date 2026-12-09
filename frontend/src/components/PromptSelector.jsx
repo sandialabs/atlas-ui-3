@@ -156,7 +156,7 @@ const PromptSelector = () => {
         onClick={() => setIsOpen(!isOpen)}
         aria-expanded={isOpen}
         aria-haspopup="true"
-        className={`flex items-center gap-1 text-xs ${activeLibraryUnavailable ? 'text-amber-400' : 'text-gray-400'} hover:text-gray-100 transition-colors max-sm:h-8 max-sm:px-2 max-sm:rounded max-sm:bg-gray-700/70 flex-shrink-0`}
+        className={`flex items-center gap-1 text-xs ${activeLibraryUnavailable ? 'atlas-fg-warning' : 'text-gray-400'} hover:text-gray-100 transition-colors max-sm:h-8 max-sm:px-2 max-sm:rounded max-sm:bg-gray-700/70 flex-shrink-0`}
         title={`Select custom prompts (active: ${getButtonText()})`}
       >
         <Sparkles className="w-3 h-3" />
@@ -328,8 +328,8 @@ const PromptSelector = () => {
             <>
               <div className="p-2 border-b border-t border-gray-700 bg-gray-750">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500 flex items-center gap-2">
-                    <Users className="w-3 h-3 text-sky-400" />
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-400 flex items-center gap-2">
+                    <Users className="w-3 h-3 atlas-fg-info" />
                     Team Library
                   </div>
                   <button
@@ -352,7 +352,7 @@ const PromptSelector = () => {
                   )
                 )}
                 {libraryError && (
-                  <div role="alert" className="text-xs text-red-300 mt-1 flex items-center justify-between gap-2">
+                  <div role="alert" className="text-xs atlas-fg-danger mt-1 flex items-center justify-between gap-2">
                     <span>Team prompts could not be loaded{usableLibraryPrompts.length > 0 ? ' (showing the last list)' : ''}.</span>
                     <button
                       type="button"
@@ -365,7 +365,7 @@ const PromptSelector = () => {
                   </div>
                 )}
                 {activeLibraryUnavailable && (
-                  <div role="alert" className="text-xs text-amber-400 mt-1">
+                  <div role="alert" className="text-xs atlas-fg-warning mt-1">
                     The selected team prompt is no longer available. Choose another prompt.
                   </div>
                 )}
@@ -377,14 +377,14 @@ const PromptSelector = () => {
                     key={`lib-${p.id}`}
                     onClick={() => handlePromptSelect(libraryPromptKey(p.id))}
                     className={`w-full px-3 py-2 text-left hover:bg-gray-700 transition-colors border-b border-gray-700 last:border-b-0 ${
-                      isActive ? 'bg-blue-900/30' : ''
+                      isActive ? 'atlas-notice-info' : ''
                     }`}
                   >
                     <div className="font-medium text-gray-200 flex items-center gap-2">
-                      {isActive && <span className="text-blue-400">✓</span>}
+                      {isActive && <span className="atlas-fg-info">✓</span>}
                       <span className="truncate">{p.title}</span>
-                      <span className="text-xs text-gray-500 flex-shrink-0">v{p.latest_version.version_number}</span>
-                      {isActive && <span className="text-xs text-blue-400">(active)</span>}
+                      <span className="text-xs text-gray-400 flex-shrink-0">v{p.latest_version.version_number}</span>
+                      {isActive && <span className="text-xs atlas-fg-info">(active)</span>}
                     </div>
                     <div className="text-xs text-gray-400 mt-1 line-clamp-2">
                       {p.description || (p.is_owner ? 'Yours' : (p.owner_email ? `Shared by ${p.owner_email}` : 'Shared with you'))}

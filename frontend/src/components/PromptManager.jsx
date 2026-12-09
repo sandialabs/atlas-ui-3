@@ -218,7 +218,7 @@ const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange =
       </div>
 
       {libraryNotice && (
-        <div role="status" className={`p-3 rounded-lg text-sm border ${libraryNotice.ok ? 'bg-emerald-900/30 border-emerald-700 text-emerald-300' : 'bg-red-900/30 border-red-700 text-red-300'}`}>
+        <div role="status" className={`p-3 rounded-lg text-sm border ${libraryNotice.ok ? 'atlas-notice-success' : 'atlas-notice-danger'}`}>
           {libraryNotice.text}
         </div>
       )}

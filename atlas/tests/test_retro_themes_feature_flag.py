@@ -75,6 +75,7 @@ def test_backend_theme_catalog_matches_generated_frontend(tmp_path):
     import json
     import re
     from pathlib import Path
+
     from atlas.core.theme_policy import RETRO_THEME_IDS
 
     source = Path(__file__).parents[2] / "frontend/src/themes/retroThemeModes.generated.js"
