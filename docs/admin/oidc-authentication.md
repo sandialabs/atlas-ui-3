@@ -184,7 +184,9 @@ What is shared, and how:
 
 - **Sessions.** Every replica can authenticate every session. Restarting or
   replacing a replica signs nobody out. Sessions expire in Redis at
-  `OIDC_SESSION_MAX_AGE_SECONDS`.
+  `OIDC_SESSION_MAX_AGE_SECONDS`, and one user holds at most 25 live sessions
+  (a newer login ends the oldest), so repeated logins cannot grow Redis
+  without bound.
 - **Refresh.** One replica at a time refreshes a session's access token, under
   a lock held in Redis. Others keep using the still-valid token or wait briefly
   for the new one, so a provider that rotates refresh tokens never sees the
@@ -216,12 +218,20 @@ Rotating `OIDC_SESSION_SECRET` itself signs everyone out.
 decrypt (replicas with different secrets or keys), a request carrying a login
 cookie is refused with `503` and `Retry-After` -- not authenticated, not
 answered with 401, and not redirected to the IdP -- and the cookie is kept, so
-the same session works again as soon as the store answers. WebSocket
+the same session works again as soon as the store answers. A page load gets a
+small self-contained page that reloads itself every 10 seconds (against
+Atlas, never the IdP); API calls get JSON. A stored record that is incomplete
+or malformed is treated the same way, never as "signed out". WebSocket
 handshakes and open sockets close with code 1013 ("try again later"), which
 the chat UI treats as a dropped connection and retries with backoff, not as a
 sign-out. The log line is `[AUTH] OIDC session store unavailable`.
 
-Logout fails closed the other way: if the shared session cannot be removed,
+Logout ends the session and replaces the revocation generation in one atomic
+Redis step, so a delegated-token exchange on another replica can never see
+the logout while the session still exists. A logout request a browser marks
+as cross-site (`Sec-Fetch-Site: cross-site`, for example a link or image on
+another site) is not honoured: it gets a confirmation page with a sign-out
+link instead. Logout fails closed the other way: if the shared session cannot be removed,
 or the other replicas cannot be told to drop the user's delegated
 credentials, the browser keeps its cookie and gets a *Sign-out not completed*
 page (503) with a retry link, instead of a logout that other replicas never

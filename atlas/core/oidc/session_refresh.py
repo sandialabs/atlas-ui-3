@@ -198,7 +198,12 @@ async def _refresh_under_lock(session_id: str, settings) -> Optional[str]:
                     " keeping the session"
                 )
                 return latest.access_token if _still_valid(latest) else None
-            await _end_session_after_refused_grant(current)
+            if not await _end_session_after_refused_grant(current):
+                # The session changed after it was read (another holder whose
+                # lock lapsed committed rotated tokens): keep it.
+                latest = await repo.get(session_id)
+                if latest is not None and _still_valid(latest):
+                    return latest.access_token
             return None
         await repo.set_refresh_cooldown(session_id, REFRESH_FAILURE_COOLDOWN_SECONDS)
         _log_refresh_failure(exc)
@@ -250,15 +255,21 @@ async def _refresh_under_lock(session_id: str, settings) -> Optional[str]:
     return updated.access_token
 
 
-async def _end_session_after_refused_grant(session: OIDCSession) -> None:
+async def _end_session_after_refused_grant(session: OIDCSession) -> bool:
     """The IdP no longer accepts this grant: end the session and, when no
-    other session can still discover the refusal, the delegated credentials."""
+    other session can still discover the refusal, the delegated credentials.
+
+    Returns False, changing nothing, when the session is no longer at the
+    version the refused refresh read: a replica whose lock lapsed may have
+    committed rotated tokens in between, and that refresh succeeded.
+    """
     from atlas.core.oidc.mcp_delegation import revoke_delegated_credentials
 
     repo = get_session_repository()
     # Remove first: cleanup must never leave an authenticatable session
     # behind, even if a credential store is unavailable.
-    await repo.remove(session.session_id)
+    if not await repo.remove(session.session_id, expected_version=session.version):
+        return False
     forget_refresh_state(session.session_id)
     # A session with a refresh token and a known access-token expiry refreshes
     # on use and would be refused the same way. A session that cannot refresh
@@ -284,7 +295,7 @@ async def _end_session_after_refused_grant(session: OIDCSession) -> None:
             " %d other live session(s) keep the user's delegated credentials",
             len(others),
         )
-        return
+        return True
     try:
         await revoke_delegated_credentials(session.user_id)
     except Exception:
@@ -293,6 +304,7 @@ async def _end_session_after_refused_grant(session: OIDCSession) -> None:
         "OIDC session ended because the IdP refused its refresh grant;"
         " delegated credentials revoked"
     )
+    return True
 
 
 def _log_refresh_failure(exc: Exception) -> None:

@@ -95,7 +95,7 @@ async def _find_sessions(user_email: str) -> list:
     return sorted(sessions, key=lambda session: session.created_at, reverse=True)
 
 
-async def resolve_subject_token(user_email: str) -> Optional[str]:
+async def resolve_subject_token(user_email: str, *, raise_unavailable: bool = False) -> Optional[str]:
     """The access token to exchange, refreshed first if it is at or past expiry.
 
     An Atlas session outlives the IdP's access token by hours, so exchanging
@@ -105,13 +105,18 @@ async def resolve_subject_token(user_email: str) -> Optional[str]:
     session ended) is passed over, so it can't block a newer sign-in.
 
     Fails closed: when the session store cannot be reached there is no
-    subject token, so no delegated credential is minted.
+    subject token, so no delegated credential is minted. With
+    ``raise_unavailable`` that case raises ``OIDCSessionStoreUnavailable``
+    instead of returning None, so a caller can tell "retry later" from
+    "sign in again".
     """
     from atlas.core.oidc.session_refresh import ensure_fresh_access_token
 
     # A logout on another replica must retire this replica's cached exchange
     # results before a subject token for a new exchange is handed out.
     if not await apply_pending_revocation(user_email):
+        if raise_unavailable:
+            raise OIDCSessionStoreUnavailable("revocation state unavailable")
         return None
     try:
         for session in await _find_sessions(user_email):
@@ -122,6 +127,8 @@ async def resolve_subject_token(user_email: str) -> Optional[str]:
                 return token
     except OIDCSessionStoreUnavailable:
         logger.warning("OIDC session store unavailable; no delegated credential minted")
+        if raise_unavailable:
+            raise
     return None
 
 
@@ -227,9 +234,19 @@ def _revocation_ttl_seconds() -> int:
     return max(max_age, REVOCATION_MARKER_MIN_TTL_SECONDS)
 
 
+# Users whose applied generation this replica remembers. Forgetting one only
+# means its next marker is applied once more (a harmless re-drop of local
+# copies), so the map is bounded by evicting the oldest entries.
+MAX_APPLIED_REVOCATIONS = 10000
+
+
 def _record_applied(user_email: str, revoked_at: str) -> None:
+    key = normalize_user_id(user_email)
     with _applied_revocations_guard:
-        _applied_revocations[normalize_user_id(user_email)] = revoked_at
+        _applied_revocations.pop(key, None)
+        _applied_revocations[key] = revoked_at
+        while len(_applied_revocations) > MAX_APPLIED_REVOCATIONS:
+            del _applied_revocations[next(iter(_applied_revocations))]
 
 
 async def revocation_generation(user_email: str) -> Optional[str]:
@@ -347,6 +364,27 @@ async def _publish_revocation(repo, user_email: str) -> None:
         " replicas: the OIDC session store is unavailable"
     )
     raise OIDCSessionStoreUnavailable("revocation could not be published")
+
+
+async def end_session_and_revoke(session_id: Optional[str], user_email: str) -> None:
+    """Logout: drop this replica's delegated credentials, then end the session
+    and start a new revocation generation in one atomic store step.
+
+    Atomic so that no delegated exchange on another replica can observe the
+    new generation while the session still exists (and so mint from it), and
+    so that a failure leaves the session in place for a retry. Raises
+    ``OIDCSessionStoreUnavailable`` when the store step fails.
+    """
+    try:
+        await _revoke_local_delegated_credentials(user_email)
+    except Exception:
+        # A local credential store failing must not keep the login alive.
+        logger.exception("OIDC logout: dropping this replica's delegated credentials failed")
+    repo = get_session_repository()
+    generation = await repo.end_session_and_revoke(
+        session_id, user_email, _revocation_ttl_seconds()
+    )
+    _record_applied(user_email, generation)
 
 
 async def _revoke_local_delegated_credentials(user_email: str) -> int:

@@ -5,7 +5,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from fastapi import Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
@@ -62,14 +62,41 @@ def _without_query(url: str) -> str:
 AUTH_STORE_RETRY_AFTER_SECONDS = 5
 
 
-def auth_store_unavailable_response() -> JSONResponse:
+_AUTH_STORE_UNAVAILABLE_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Temporarily unavailable</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="10"></head>
+<body style="font-family: sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem;">
+<h1>Temporarily unavailable</h1>
+<p>Atlas cannot check your sign-in right now. You are still signed in; this
+page will retry on its own in a few seconds.</p>
+<p><a href="">Retry now</a></p>
+</body>
+</html>
+"""
+
+
+def auth_store_unavailable_response(request: Optional[Request] = None) -> Response:
     """503 for a request whose OIDC session cannot be checked right now.
 
     Fail closed, but never as a 401 or a sign-in redirect: the session may be
     perfectly valid, and sending the browser to the identity provider on every
     store hiccup is the login loop issue #1292 describes. The cookie is left
-    alone so the session works again as soon as the store answers.
+    alone so the session works again as soon as the store answers. A page
+    navigation gets a small self-contained page that retries itself (against
+    Atlas, never the identity provider); everything else gets JSON.
     """
+    headers = {
+        "Cache-Control": "no-store",
+        "Retry-After": str(AUTH_STORE_RETRY_AFTER_SECONDS),
+    }
+    if (
+        request is not None
+        and not request.url.path.startswith("/api/")
+        and is_document_navigation(request)
+    ):
+        return HTMLResponse(_AUTH_STORE_UNAVAILABLE_PAGE, status_code=503, headers=headers)
     return JSONResponse(
         status_code=503,
         content={"detail": "Authentication service temporarily unavailable. Please retry shortly."},
@@ -252,7 +279,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 "[AUTH] OIDC session store unavailable; refusing %s with 503",
                 sanitize_for_logging(request.url.path),
             )
-            return auth_store_unavailable_response()
+            return auth_store_unavailable_response(request)
         if oidc_user:
             request.state.user_email = oidc_user
             request.state.auth_source = "oidc"

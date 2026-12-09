@@ -108,7 +108,14 @@ async def mint_delegated_llm_token(
         raise LLMAuthenticationError(
             f"{endpoint} is temporarily unavailable: sign-in could not be checked. Please retry."
         ) from None
-    subject_token = await mcp_delegation.resolve_subject_token(user_email)
+    try:
+        subject_token = await mcp_delegation.resolve_subject_token(
+            user_email, raise_unavailable=True
+        )
+    except mcp_delegation.OIDCSessionStoreUnavailable:
+        raise LLMAuthenticationError(
+            f"{endpoint} is temporarily unavailable: sign-in could not be checked. Please retry."
+        ) from None
     if not subject_token:
         raise LLMAuthenticationError(
             f"Your sign-in session has no token to present to {endpoint}. Please sign in again.",

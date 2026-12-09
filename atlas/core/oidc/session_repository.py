@@ -68,8 +68,15 @@ class OIDCSessionRepository(Protocol):
     async def get(self, session_id: Optional[str]) -> Optional[OIDCSession]:
         """See the module docstring."""
 
-    async def remove(self, session_id: Optional[str]) -> bool:
-        """See the module docstring."""
+    async def remove(
+        self, session_id: Optional[str], *, expected_version: Optional[int] = None
+    ) -> bool:
+        """Delete a session; with ``expected_version`` only while still at it."""
+
+    async def end_session_and_revoke(
+        self, session_id: Optional[str], user_id: str, ttl_seconds: int
+    ) -> str:
+        """Delete the session and start a new revocation generation, atomically."""
 
     async def update_tokens(
         self,
@@ -137,10 +144,22 @@ class InMemoryOIDCSessionRepository:
             self._forget(session_id)
         return session
 
-    async def remove(self, session_id: Optional[str]) -> bool:
+    async def remove(
+        self, session_id: Optional[str], *, expected_version: Optional[int] = None
+    ) -> bool:
+        if expected_version is not None:
+            current = self._store.get(session_id)
+            if current is None or current.version != expected_version:
+                return False
         if session_id:
             self._forget(session_id)
         return self._store.remove(session_id)
+
+    async def end_session_and_revoke(
+        self, session_id: Optional[str], user_id: str, ttl_seconds: int
+    ) -> str:
+        await self.remove(session_id)
+        return await self.mark_user_revoked(user_id, ttl_seconds)
 
     async def update_tokens(self, session_id: str, **kwargs: Any) -> Optional[OIDCSession]:
         return self._store.update_tokens(session_id, **kwargs)

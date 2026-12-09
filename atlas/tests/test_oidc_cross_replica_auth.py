@@ -244,6 +244,12 @@ def test_http_fails_closed_with_503_and_keeps_the_cookie(server, path, headers):
                 assert refused.headers["retry-after"]
                 assert refused.headers["cache-control"] == "no-store"
                 assert "location" not in refused.headers
+                if headers.get("sec-fetch-mode") == "navigate":
+                    # A page load gets a self-retrying page, not bare JSON.
+                    assert refused.headers["content-type"].startswith("text/html")
+                    assert "identity" not in refused.text.lower()
+                else:
+                    assert refused.headers["content-type"].startswith("application/json")
                 # The cookie was neither cleared nor rewritten.
                 assert client.cookies.get("session") == cookie
 
@@ -516,3 +522,74 @@ def test_admin_config_view_masks_the_session_encryption_key():
     source = inspect.getsource(admin_routes.get_all_configs)
     assert "'encryption_key'" in source
     assert any(s in "oidc_session_encryption_key" for s in ["encryption_key"])
+
+
+async def test_refused_grant_does_not_end_a_session_another_replica_just_updated(replicas, refresh):
+    """The delete is conditional on the version the refused refresh read."""
+    a, b = replicas
+    session = await _expired_session(a)
+
+    async def updated_elsewhere(**kwargs):
+        # B (whose lock lapsed) commits new tokens without rotating the refresh token.
+        await b.update_tokens(
+            session.session_id, access_token="b-access",
+            access_token_expires_at=time.time() + 300,
+        )
+        raise OIDCFlowError("refused", error_code="invalid_grant", status_code=400)
+
+    refresh.side_effect = updated_elsewhere
+    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+        assert await session_refresh.ensure_fresh_access_token(session, SETTINGS) == "b-access"
+    revoke.assert_not_awaited()
+    assert await b.get(session.session_id) is not None
+
+
+async def test_logout_ends_the_session_and_revokes_in_one_step(replicas):
+    a, b = replicas
+    session = await a.create(user_id=USER, access_token="t", max_age_seconds=3600)
+    before = await b.user_revoked_at(USER)
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock(return_value=0)):
+        await mcp_delegation.end_session_and_revoke(session.session_id, USER)
+    assert await b.get(session.session_id) is None
+    after = await b.user_revoked_at(USER)
+    assert after is not None and after != before
+    assert await b.list_user_sessions(USER) == []
+
+
+async def test_logout_store_failure_leaves_the_session_for_a_retry(replicas, server):
+    a, _ = replicas
+    session = await a.create(user_id=USER, access_token="t", max_age_seconds=3600)
+    server.connected = False
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock(return_value=0)):
+        with pytest.raises(OIDCSessionStoreUnavailable):
+            await mcp_delegation.end_session_and_revoke(session.session_id, USER)
+    server.connected = True
+    assert await a.get(session.session_id) is not None
+
+
+async def test_llm_gateway_reports_a_store_outage_as_retry_not_sign_in(replicas, server):
+    from atlas.modules.llm import litellm_gateway_client as gateway
+
+    manager = SimpleNamespace(get_token=AsyncMock())
+    await replicas[0].create(
+        user_id=USER, access_token="subject", refresh_token="r",
+        access_token_expires_at=time.time() + 3600, max_age_seconds=3600,
+    )
+    real_get = replicas[0].get
+
+    async def get_fails(session_id):
+        raise OIDCSessionStoreUnavailable("down")
+
+    replicas[0].get = get_fails  # the outage starts after the generation read
+    try:
+        with patch("atlas.core.oidc.delegation.get_delegation_manager_async",
+                   AsyncMock(return_value=manager)):
+            with pytest.raises(gateway.LLMAuthenticationError) as raised:
+                await gateway.mint_delegated_llm_token(
+                    USER, None, endpoint="LiteLLM gateway 'teams'", actor="test",
+                )
+    finally:
+        replicas[0].get = real_get
+    assert getattr(raised.value, "code", None) != gateway.SIGN_IN_REQUIRED
+    manager.get_token.assert_not_awaited()
+

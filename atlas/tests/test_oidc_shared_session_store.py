@@ -341,3 +341,53 @@ async def test_in_memory_repository_honours_the_same_contract():
     assert result
     assert await repo.get(session.session_id) is None
     repo.reset()
+
+
+async def test_a_user_cannot_grow_the_keyspace_without_bound(server, monkeypatch):
+    from atlas.infrastructure.redis import oidc_session_store
+
+    monkeypatch.setattr(oidc_session_store, "MAX_SESSIONS_PER_USER", 3)
+    manager, a = _replica(server)
+    sessions = [await _login(a) for _ in range(5)]
+    live = [s.session_id for s in await a.list_user_sessions(USER)]
+    assert live == [s.session_id for s in sessions[2:]]
+    assert await a.get(sessions[0].session_id) is None
+    assert await manager.client.zcard(a._user_key(a._uid(USER))) == 3
+
+
+@pytest.mark.parametrize("record", [
+    {"v": "0", "u": "x"},                      # payload missing
+    {"d": b"placeholder", "v": "not-a-number"},  # version malformed (blob replaced below)
+])
+async def test_damaged_records_fail_closed_instead_of_signing_out(server, record):
+    manager, a = _replica(server)
+    session = await _login(a)
+    key = a._session_key(a._sid(session.session_id))
+    if "d" in record:
+        record = dict(record, d=await manager.client.hget(key, "d"))
+    await manager.client.delete(key)
+    await manager.client.hset(key, mapping=record)
+    with pytest.raises(OIDCSessionStoreUnavailable):
+        await a.get(session.session_id)
+
+
+def test_only_a_canonical_fernet_key_is_used_as_is():
+    import secrets as _secrets
+
+    from cryptography.fernet import Fernet
+
+    from atlas.core.oidc.session_crypto import _fernet_for
+
+    key = Fernet.generate_key().decode()
+    assert Fernet(key.encode()).decrypt(_fernet_for(key).encrypt(b"x")) == b"x"
+    # 43-character url-safe tokens decode leniently to 32 bytes but are
+    # derived from, never used as raw keys.
+    token = _secrets.token_urlsafe(32)
+    assert len(token) == 43
+    from cryptography.fernet import InvalidToken
+    with pytest.raises((InvalidToken, ValueError)):
+        Fernet(base64_pad(token)).decrypt(_fernet_for(token).encrypt(b"x"))
+
+
+def base64_pad(token: str) -> bytes:
+    return (token + "=").encode()

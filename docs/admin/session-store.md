@@ -102,7 +102,7 @@ readable in Redis. Keys:
 | Key | Holds | Expires |
 |-----|-------|---------|
 | `<prefix>:oidc:session:<hmac>` | encrypted session, version | `OIDC_SESSION_MAX_AGE_SECONDS` |
-| `<prefix>:oidc:user:<hmac>` | the user's session names | with the newest session |
+| `<prefix>:oidc:user:<hmac>` | the user's session names, by creation time (at most 25) | with the newest session |
 | `<prefix>:oidc:refresh-lock:<hmac>` | the replica refreshing the access token | about 55 s |
 | `<prefix>:oidc:refresh-cooldown:<hmac>` | pause after a failed refresh | 10 s |
 | `<prefix>:oidc:revoked:<hmac>` | random generation replaced by each logout of the user | 7 days, or `OIDC_SESSION_MAX_AGE_SECONDS` if longer |

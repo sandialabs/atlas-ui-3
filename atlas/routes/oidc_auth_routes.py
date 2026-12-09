@@ -30,7 +30,10 @@ from atlas.core.oidc.client_authentication import (
     build_client_credentials_from_settings,
 )
 from atlas.core.oidc.discovery import OIDCDiscoveryError, get_provider_metadata
-from atlas.core.oidc.mcp_delegation import revoke_delegated_credentials
+from atlas.core.oidc.mcp_delegation import (
+    end_session_and_revoke,
+    revoke_delegated_credentials,
+)
 from atlas.core.oidc.oidc_client import (
     OIDCFlowError,
     build_authorize_url,
@@ -288,11 +291,34 @@ ended. You are still signed in. Please try again in a moment.</p>
     )
 
 
+def _logout_confirm_response() -> HTMLResponse:
+    """Asks the user to confirm a logout that did not come from Atlas itself."""
+    body = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign out?</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="font-family: sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem;">
+<h1>Sign out?</h1>
+<p>Another site sent you here. You are still signed in.</p>
+<p><a href="/auth/oidc/logout">Sign out</a> &middot; <a href="/">Return to Atlas</a></p>
+</body>
+</html>
+"""
+    return HTMLResponse(body, status_code=403, headers={"Cache-Control": "no-store"})
+
+
 @browser_router.get("/logout")
 async def oidc_logout(request: Request):
     """Drop the Atlas session and, when supported, the IdP session too."""
     if not _oidc_enabled():
         return RedirectResponse("/?oidc_auth=logged_out", status_code=302)
+
+    # Logout is a GET (the SPA links to it). A cross-site request -- another
+    # site's link, image or form -- must not sign the user out and revoke
+    # their delegated credentials on every replica.
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        logger.warning("[AUTH] Refused a cross-site OIDC logout request")
+        return _logout_confirm_response()
 
     repo = get_session_repository()
     session_id = request.session.get(SESSION_COOKIE_KEY)
@@ -302,19 +328,11 @@ async def oidc_logout(request: Request):
             # Reaches the delegation cache, the encrypted token store, and any
             # MCP client already built around a delegated credential -- on
             # this replica now, and on every other one through the shared
-            # revocation marker -- since clearing only the first would leave
-            # the credential usable after logout. Done before the session is
-            # removed, so a failure leaves the session (and this cookie) in
-            # place for the retry that completes the revocation.
-            try:
-                await revoke_delegated_credentials(existing.user_id)
-            except OIDCSessionStoreUnavailable:
-                raise
-            except Exception:
-                # A local credential store failing must not keep the login
-                # alive; the session is still ended below.
-                logger.exception("OIDC logout: revoking delegated credentials failed")
-        await repo.remove(session_id)
+            # revocation generation, which is replaced in the same atomic step
+            # that deletes the session.
+            await end_session_and_revoke(session_id, existing.user_id)
+        else:
+            await repo.remove(session_id)
     except OIDCSessionStoreUnavailable:
         # Not signed out anywhere yet: keep the cookie so the user can retry,
         # rather than report a logout that other replicas never saw.

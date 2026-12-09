@@ -821,6 +821,21 @@ class TestOIDCRoutes:
             client.get("/auth/oidc/test-read")
         assert captured["sid"] == "sid-1"
 
+    def test_cross_site_logout_is_not_honoured(self, oidc_app, monkeypatch):
+        from atlas.core.oidc.session import OIDCSessionStore
+        from atlas.core.oidc.session_repository import InMemoryOIDCSessionRepository
+
+        repo = InMemoryOIDCSessionRepository(OIDCSessionStore())
+        monkeypatch.setattr("atlas.core.oidc.session_repository._repository", repo)
+        with _patch_settings(_Settings()):
+            response = TestClient(oidc_app).get(
+                "/auth/oidc/logout", headers={"Sec-Fetch-Site": "cross-site"},
+                follow_redirects=False,
+            )
+        assert response.status_code == 403
+        assert "location" not in response.headers
+        assert 'href="/auth/oidc/logout"' in response.text
+
     def test_login_with_malformed_issuer_redirects_instead_of_500(self, oidc_app):
         clear_metadata_cache()
         with _patch_settings(_Settings(oidc_issuer="http://[::1")):

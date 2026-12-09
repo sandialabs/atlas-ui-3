@@ -60,10 +60,17 @@ def _hkdf(secret: bytes, label: bytes) -> bytes:
 def _fernet_for(key_text: str) -> Fernet:
     """A Fernet instance for one configured key or passphrase."""
     raw = key_text.strip().encode()
-    try:
-        is_fernet_key = len(base64.urlsafe_b64decode(raw)) == 32
-    except (binascii.Error, ValueError):
-        is_fernet_key = False  # not base64: a random string to derive from
+    # Only the exact form Fernet.generate_key() produces counts as a key:
+    # 44 characters of url-safe base64, padded, decoding to 32 bytes. Anything
+    # else (a 43-character token_urlsafe(32), say) is material to derive from,
+    # so the scheme never depends on how leniently a string happens to decode.
+    is_fernet_key = False
+    if len(raw) == 44 and raw.endswith(b"="):
+        try:
+            decoded = base64.b64decode(raw, altchars=b"-_", validate=True)
+            is_fernet_key = len(decoded) == 32
+        except (binascii.Error, ValueError):
+            is_fernet_key = False  # not base64: material to derive from
     if is_fernet_key:
         return Fernet(raw)
     return Fernet(base64.urlsafe_b64encode(_hkdf(raw, _ENCRYPTION_LABEL)))

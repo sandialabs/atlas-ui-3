@@ -6,9 +6,12 @@ cookie's session id and the user's email never appear in Redis.
 
 - ``<p>:oidc:session:<sid>`` -- hash ``{d: encrypted session, v: version,
   u: <uid>}``. Expires with the login session (``OIDC_SESSION_MAX_AGE_SECONDS``).
-- ``<p>:oidc:user:<uid>`` -- set of that user's ``<sid>`` names, so delegation
-  and the refused-grant cleanup can find a user's other sessions without a
-  scan. Members whose session expired are pruned when read.
+- ``<p>:oidc:user:<uid>`` -- sorted set of that user's ``<sid>`` names,
+  scored by creation time, so delegation and the refused-grant cleanup can
+  find a user's other sessions without a scan. Members whose session expired
+  are pruned when read, and a user holds at most ``MAX_SESSIONS_PER_USER``
+  sessions (the oldest are ended), so repeated logins cannot grow the
+  keyspace without bound.
 - ``<p>:oidc:refresh-lock:<sid>`` -- the one replica refreshing this session's
   access token right now (``SET NX PX`` with a random token; released only by
   its holder).
@@ -45,6 +48,35 @@ logger = logging.getLogger(__name__)
 
 # Fallback lifetime for a session created without a maximum age.
 DEFAULT_SESSION_TTL_SECONDS = 28800
+
+# Live sessions one user may hold (browsers, devices); a new login past this
+# ends the user's oldest sessions. The in-process store's global cap does not
+# apply to a shared store: every session here required a completed IdP login
+# and expires on its own, so the per-user bound is what limits growth.
+MAX_SESSIONS_PER_USER = 25
+
+# KEYS[1] session hash, KEYS[2] refresh lock, KEYS[3] refresh cooldown,
+# KEYS[4] the user's session index, KEYS[5] the user's revocation marker.
+# ARGV[1] expected version or "", ARGV[2] the session's index member,
+# ARGV[3] new revocation generation or "", ARGV[4] marker TTL seconds.
+# Returns 1 when the session was removed, 0 when it was already gone, -2 on
+# a version conflict (nothing changed). With a generation, the removal and
+# the new revocation generation are one atomic step: no exchange can see the
+# new generation while the session still exists.
+REMOVE_SCRIPT = """
+local v = redis.call('HGET', KEYS[1], 'v')
+if v and ARGV[1] ~= '' and v ~= ARGV[1] then return -2 end
+local removed = 0
+if v then
+  redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+  removed = 1
+end
+redis.call('ZREM', KEYS[4], ARGV[2])
+if ARGV[3] ~= '' then
+  redis.call('SET', KEYS[5], ARGV[3], 'EX', ARGV[4])
+end
+return removed
+"""
 
 # KEYS[1] session hash. ARGV[1] new blob, ARGV[2] expected version or "".
 # Returns the new version, -1 when the session is gone, -2 on a version
@@ -88,6 +120,7 @@ class RedisOIDCSessionRepository:
         client = redis.client
         self._update = client.register_script(UPDATE_SCRIPT)
         self._release = client.register_script(RELEASE_SCRIPT)
+        self._remove = client.register_script(REMOVE_SCRIPT)
 
     # -- naming ------------------------------------------------------------
 
@@ -125,7 +158,10 @@ class RedisOIDCSessionRepository:
     def _decode(self, sid: str, record: Dict[Any, Any]) -> Optional[OIDCSession]:
         blob = record.get(b"d") or record.get("d")
         if not blob:
-            return None
+            # A record without a payload is damage, not an absent session:
+            # treating it as "signed out" would clear the browser's cookie.
+            logger.error("[AUTH] A stored OIDC session record is incomplete; refusing it")
+            raise OIDCSessionStoreUnavailable("stored OIDC session is incomplete")
         try:
             data = self._cipher.decrypt(blob if isinstance(blob, bytes) else blob.encode())
         except OIDCSessionCipherError as exc:
@@ -137,7 +173,11 @@ class RedisOIDCSessionRepository:
             logger.error("[AUTH] A stored OIDC session does not match its key; refusing it")
             raise OIDCSessionStoreUnavailable("stored OIDC session does not match its key")
         version_raw = record.get(b"v") or record.get("v") or b"0"
-        session = OIDCSession.from_storage_dict(data, version=int(_text(version_raw)))
+        try:
+            session = OIDCSession.from_storage_dict(data, version=int(_text(version_raw)))
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.error("[AUTH] A stored OIDC session record is malformed; refusing it")
+            raise OIDCSessionStoreUnavailable("stored OIDC session is malformed") from exc
         if session.is_expired():
             return None
         return session
@@ -174,11 +214,18 @@ class RedisOIDCSessionRepository:
             pipe = self._redis.client.pipeline(transaction=True)
             pipe.hset(self._session_key(sid), mapping={"d": blob, "v": "0", "u": uid})
             pipe.expire(self._session_key(sid), ttl)
-            pipe.sadd(self._user_key(uid), sid)
+            pipe.zadd(self._user_key(uid), {sid: session.created_at})
             # Every session gets the same maximum age, so the newest member
             # always expires last; stale members are pruned on read.
             pipe.expire(self._user_key(uid), ttl)
-            await pipe.execute()
+            pipe.zcard(self._user_key(uid))
+            results = await pipe.execute()
+            excess = int(results[-1]) - MAX_SESSIONS_PER_USER
+            if excess > 0:
+                oldest = await self._redis.client.zrange(self._user_key(uid), 0, excess - 1)
+                for member in oldest:
+                    await self._remove_by_sid(_text(member), uid)
+                logger.info("[AUTH] A user exceeded %d OIDC sessions; ended the oldest", MAX_SESSIONS_PER_USER)
         except _store_errors() as exc:
             raise self._unavailable(exc, "create") from exc
         return session
@@ -195,21 +242,56 @@ class RedisOIDCSessionRepository:
             return None
         return self._decode(sid, record)
 
-    async def remove(self, session_id: Optional[str]) -> bool:
+    async def _remove_by_sid(
+        self,
+        sid: str,
+        uid: Optional[str],
+        *,
+        expected_version: Optional[int] = None,
+        generation: str = "",
+        revoke_ttl: int = 0,
+    ) -> int:
+        if uid is None:
+            raw = await self._redis.client.hget(self._session_key(sid), "u")
+            uid = _text(raw) if raw else ""
+        return int(await self._remove(
+            keys=[
+                self._session_key(sid), self._lock_key(sid), self._cooldown_key(sid),
+                self._user_key(uid), self._revoked_key(uid),
+            ],
+            args=[
+                "" if expected_version is None else str(expected_version),
+                sid, generation, str(max(1, int(revoke_ttl or 1))),
+            ],
+        ))
+
+    async def remove(
+        self, session_id: Optional[str], *, expected_version: Optional[int] = None
+    ) -> bool:
+        """Delete a session; with ``expected_version`` only while still at it."""
         if not session_id:
             return False
-        sid = self._sid(session_id)
         try:
-            uid = await self._redis.client.hget(self._session_key(sid), "u")
-            pipe = self._redis.client.pipeline(transaction=True)
-            pipe.delete(self._session_key(sid))
-            pipe.delete(self._lock_key(sid), self._cooldown_key(sid))
-            if uid:
-                pipe.srem(self._user_key(_text(uid)), sid)
-            results = await pipe.execute()
+            result = await self._remove_by_sid(
+                self._sid(session_id), None, expected_version=expected_version
+            )
         except _store_errors() as exc:
             raise self._unavailable(exc, "remove") from exc
-        return bool(results and results[0])
+        return result == 1
+
+    async def end_session_and_revoke(
+        self, session_id: Optional[str], user_id: str, ttl_seconds: int
+    ) -> str:
+        """Delete the session and start a new revocation generation, atomically."""
+        generation = secrets.token_hex(16)
+        sid = self._sid(session_id) if session_id else self._sid(secrets.token_hex(8))
+        try:
+            await self._remove_by_sid(
+                sid, self._uid(user_id), generation=generation, revoke_ttl=ttl_seconds
+            )
+        except _store_errors() as exc:
+            raise self._unavailable(exc, "logout") from exc
+        return generation
 
     async def update_tokens(
         self,
@@ -251,8 +333,8 @@ class RedisOIDCSessionRepository:
             return []
         uid = self._uid(user_id)
         try:
-            members = await self._redis.client.smembers(self._user_key(uid))
-            sids = sorted(_text(m) for m in members)
+            members = await self._redis.client.zrange(self._user_key(uid), 0, -1)
+            sids = [_text(m) for m in members]
             records = []
             if sids:
                 pipe = self._redis.client.pipeline(transaction=False)
@@ -276,7 +358,7 @@ class RedisOIDCSessionRepository:
                 sessions.append(session)
         if gone:
             try:
-                await self._redis.client.srem(self._user_key(uid), *gone)
+                await self._redis.client.zrem(self._user_key(uid), *gone)
             except _store_errors():  # pruning is housekeeping only
                 logger.debug("Could not prune expired OIDC session index entries", exc_info=True)
         return sessions
