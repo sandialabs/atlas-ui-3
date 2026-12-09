@@ -606,7 +606,7 @@ async def test_refused_grant_cleanup_is_never_half_done(replicas, refresh, monke
     async def down(*args, **kwargs):
         raise OIDCSessionStoreUnavailable("down")
 
-    monkeypatch.setattr(a, "end_session_and_revoke", down)
+    monkeypatch.setattr(a, "end_refused_session", down)
     with pytest.raises(OIDCSessionStoreUnavailable):
         await session_refresh.ensure_fresh_access_token(session, SETTINGS)
     assert await b.get(session.session_id) is not None
@@ -619,3 +619,26 @@ async def test_refused_grant_cleanup_is_never_half_done(replicas, refresh, monke
     local.assert_awaited_once_with(USER)
     assert await b.get(session.session_id) is None
     assert await b.user_revoked_at(USER) is not None
+
+
+async def test_two_sessions_refused_at_once_still_revoke(replicas):
+    """Two of a user's sessions refused simultaneously on different replicas:
+    exactly one sees no remaining session and revokes, never neither."""
+    a, b = replicas
+    one = await _expired_session(a)
+    two = await _expired_session(b)
+    outcomes = await asyncio.gather(
+        a.end_refused_session(one.session_id, USER, 3600, expected_version=0),
+        b.end_refused_session(two.session_id, USER, 3600, expected_version=0),
+    )
+    assert sorted(bool(o) for o in outcomes) == [False, True]
+    assert await a.user_revoked_at(USER) is not None
+    assert await a.list_user_sessions(USER) == []
+
+
+async def test_a_session_that_cannot_refresh_does_not_hold_back_revocation(replicas):
+    a, b = replicas
+    refused = await _expired_session(a)
+    await b.create(user_id=USER, access_token="no-refresh", max_age_seconds=3600)
+    generation = await a.end_refused_session(refused.session_id, USER, 3600, expected_version=0)
+    assert generation  # revoked: the remaining session can never observe the refusal

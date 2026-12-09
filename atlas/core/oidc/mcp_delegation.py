@@ -396,6 +396,39 @@ async def end_session_and_revoke(
     return True
 
 
+async def end_refused_session(
+    session_id: str, user_email: str, *, expected_version: int
+) -> Optional[bool]:
+    """End a session whose refresh grant the IdP refused.
+
+    The user's delegated credentials are revoked (everywhere) only when this
+    was their last session that refreshes on use -- a stale tab must not tear
+    down credentials a healthy session is using, and a session that cannot
+    refresh never keeps the cleanup waiting. The decision, the deletion and
+    the revocation are one atomic store step per user, so two sessions
+    refused at once on different replicas cannot both skip it.
+
+    Returns None when the session changed since it was read (nothing done),
+    False when it ended and another session keeps the credentials, True when
+    it ended and the credentials were revoked. Raises
+    ``OIDCSessionStoreUnavailable`` (nothing done) when the store fails.
+    """
+    repo = get_session_repository()
+    generation = await repo.end_refused_session(
+        session_id, user_email, _revocation_ttl_seconds(), expected_version=expected_version
+    )
+    if generation is None:
+        return None
+    if not generation:
+        return False
+    _record_applied(user_email, generation)
+    try:
+        await _revoke_local_delegated_credentials(user_email)
+    except Exception:
+        logger.exception("Could not revoke delegated credentials after OIDC session ended")
+    return True
+
+
 async def _revoke_local_delegated_credentials(user_email: str) -> int:
     """Drop this replica's delegated credentials for one user."""
     from atlas.core.oidc.delegation import get_delegation_manager

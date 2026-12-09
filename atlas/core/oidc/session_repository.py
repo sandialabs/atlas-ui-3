@@ -98,6 +98,14 @@ class OIDCSessionRepository(Protocol):
     ) -> Optional[OIDCSession]:
         """See the module docstring."""
 
+    async def end_refused_session(
+        self, session_id: str, user_id: str, ttl_seconds: int, *, expected_version: int
+    ) -> Optional[str]:
+        """End a refused-grant session, revoking when it was the user's last
+        refresh-capable one -- atomically per user. None on a version
+        conflict, "" when another refresh-capable session remains, else the
+        new revocation generation."""
+
     async def list_user_sessions(self, user_id: str) -> List[OIDCSession]:
         """See the module docstring."""
 
@@ -181,6 +189,25 @@ class InMemoryOIDCSessionRepository:
 
     async def update_tokens(self, session_id: str, **kwargs: Any) -> Optional[OIDCSession]:
         return self._store.update_tokens(session_id, **kwargs)
+
+    async def end_refused_session(
+        self, session_id: str, user_id: str, ttl_seconds: int, *, expected_version: int
+    ) -> Optional[str]:
+        # No awaits between the check and the decision: atomic on this loop.
+        current = self._store.get(session_id)
+        if current is not None and current.version != expected_version:
+            return None
+        self._forget(session_id)
+        self._store.remove(session_id)
+        wanted = normalize_user_id(user_id)
+        if any(
+            normalize_user_id(s.user_id) == wanted
+            and s.refresh_token
+            and s.access_token_expires_at is not None
+            for s in self._store.iter_sessions()
+        ):
+            return ""
+        return await self.mark_user_revoked(user_id, ttl_seconds)
 
     async def list_user_sessions(self, user_id: str) -> List[OIDCSession]:
         wanted = normalize_user_id(user_id)

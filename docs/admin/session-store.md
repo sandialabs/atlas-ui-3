@@ -101,7 +101,7 @@ readable in Redis. Keys:
 
 | Key | Holds | Expires |
 |-----|-------|---------|
-| `<prefix>:oidc:session:<hmac>` | encrypted session, version | `OIDC_SESSION_MAX_AGE_SECONDS` |
+| `<prefix>:oidc:session:<hmac>` | encrypted session, version, owner (HMAC) and a refresh-capable flag | `OIDC_SESSION_MAX_AGE_SECONDS` |
 | `<prefix>:oidc:user:<hmac>` | the user's session names, by creation time (at most 25) | with the newest session |
 | `<prefix>:oidc:refresh-lock:<hmac>` | the replica refreshing the access token | about 55 s |
 | `<prefix>:oidc:refresh-cooldown:<hmac>` | pause after a failed refresh | 10 s |

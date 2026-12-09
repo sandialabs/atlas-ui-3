@@ -41,7 +41,7 @@ from atlas.core.oidc.oidc_client import (
     OIDCFlowError,
     refresh_access_token,
 )
-from atlas.core.oidc.session import OIDCSession, normalize_user_id
+from atlas.core.oidc.session import OIDCSession
 from atlas.core.oidc.session_repository import (
     OIDCSessionStoreUnavailable,
     get_default_memory_repository,
@@ -263,52 +263,31 @@ async def _end_session_after_refused_grant(session: OIDCSession) -> bool:
     version the refused refresh read: a replica whose lock lapsed may have
     committed rotated tokens in between, and that refresh succeeded.
 
-    When the user's credentials are revoked, the session is deleted and the
-    revocation generation replaced in one atomic store step, so the
-    revocation can never be lost between them (the deleted session could not
-    trigger the cleanup again). If that step fails the session stays, and
-    its next use retries the whole cleanup.
+    A session with a refresh token and a known access-token expiry refreshes
+    on use and would be refused the same way, so while one remains the
+    credentials are kept; a session that cannot refresh never keeps the
+    cleanup waiting. The decision, the deletion and the revocation are one
+    atomic store step per user; if it fails the session stays and its next
+    use retries the whole cleanup.
     """
-    from atlas.core.oidc.mcp_delegation import end_session_and_revoke
+    from atlas.core.oidc.mcp_delegation import end_refused_session
 
-    repo = get_session_repository()
-    # A session with a refresh token and a known access-token expiry refreshes
-    # on use and would be refused the same way. A session that cannot refresh
-    # can never observe the refusal, so it must not keep the cleanup waiting --
-    # otherwise a disabled user's delegated credentials would stay alive.
-    wanted = normalize_user_id(session.user_id)
-    try:
-        candidates = await repo.list_user_sessions(session.user_id)
-    except OIDCSessionStoreUnavailable:
-        # Unknown whether another session survives: revoke (fail safe).
-        candidates = []
-    others = [
-        other
-        for other in candidates
-        if normalize_user_id(other.user_id) == wanted
-        and other.session_id != session.session_id
-        and other.refresh_token
-        and other.access_token_expires_at is not None
-    ]
-    if others:
-        if not await repo.remove(session.session_id, expected_version=session.version):
-            return False
-        forget_refresh_state(session.session_id)
-        logger.info(
-            "OIDC session ended because the IdP refused its refresh grant;"
-            " %d other live session(s) keep the user's delegated credentials",
-            len(others),
-        )
-        return True
-    if not await end_session_and_revoke(
+    outcome = await end_refused_session(
         session.session_id, session.user_id, expected_version=session.version
-    ):
+    )
+    if outcome is None:
         return False
     forget_refresh_state(session.session_id)
-    logger.info(
-        "OIDC session ended because the IdP refused its refresh grant;"
-        " delegated credentials revoked"
-    )
+    if outcome:
+        logger.info(
+            "OIDC session ended because the IdP refused its refresh grant;"
+            " delegated credentials revoked"
+        )
+    else:
+        logger.info(
+            "OIDC session ended because the IdP refused its refresh grant;"
+            " another live session keeps the user's delegated credentials"
+        )
     return True
 
 

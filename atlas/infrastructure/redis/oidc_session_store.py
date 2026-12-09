@@ -55,6 +55,30 @@ DEFAULT_SESSION_TTL_SECONDS = 28800
 # and expires on its own, so the per-user bound is what limits growth.
 MAX_SESSIONS_PER_USER = 25
 
+# A refused refresh grant: end this session and, when the user has no other
+# session that refreshes on use (and so would discover the refusal itself),
+# replace the revocation generation -- all in one step, so two of the user's
+# sessions refused at once on different replicas cannot each see the other
+# and both skip the revocation. KEYS as REMOVE_SCRIPT. ARGV[1] expected
+# version, ARGV[2] index member, ARGV[3] generation, ARGV[4] marker TTL,
+# ARGV[5] the session key prefix. Reads the other sessions' hashes by name
+# (not declared in KEYS): fine on the single logical primary Atlas requires
+# (Redis Cluster is not supported, see docs/admin/session-store.md).
+# Returns -2 on a version conflict (nothing changed), 2 when the session
+# ended and another refresh-capable one remains, 1 when it ended and the
+# user's credentials were revoked.
+REFUSED_GRANT_SCRIPT = """
+local v = redis.call('HGET', KEYS[1], 'v')
+if v and v ~= ARGV[1] then return -2 end
+if v then redis.call('DEL', KEYS[1], KEYS[2], KEYS[3]) end
+redis.call('ZREM', KEYS[4], ARGV[2])
+for _, m in ipairs(redis.call('ZRANGE', KEYS[4], 0, -1)) do
+  if redis.call('HGET', ARGV[5] .. m, 'r') == '1' then return 2 end
+end
+redis.call('SET', KEYS[5], ARGV[3], 'EX', ARGV[4])
+return 1
+"""
+
 # KEYS[1] session hash, KEYS[2] refresh lock, KEYS[3] refresh cooldown,
 # KEYS[4] the user's session index, KEYS[5] the user's revocation marker.
 # ARGV[1] expected version or "", ARGV[2] the session's index member,
@@ -78,7 +102,8 @@ end
 return removed
 """
 
-# KEYS[1] session hash. ARGV[1] new blob, ARGV[2] expected version or "".
+# KEYS[1] session hash. ARGV[1] new blob, ARGV[2] expected version or "",
+# ARGV[3] the refresh-capable flag ("1"/"0").
 # Returns the new version, -1 when the session is gone, -2 on a version
 # conflict. HSET keeps the key's TTL.
 UPDATE_SCRIPT = """
@@ -86,7 +111,7 @@ local v = redis.call('HGET', KEYS[1], 'v')
 if not v then return -1 end
 if ARGV[2] ~= '' and v ~= ARGV[2] then return -2 end
 local nv = tonumber(v) + 1
-redis.call('HSET', KEYS[1], 'd', ARGV[1], 'v', tostring(nv))
+redis.call('HSET', KEYS[1], 'd', ARGV[1], 'v', tostring(nv), 'r', ARGV[3])
 return nv
 """
 
@@ -102,6 +127,13 @@ def _store_errors() -> tuple:
     from redis.exceptions import RedisError
 
     return (RedisError, OSError, asyncio.TimeoutError)
+
+
+def _refresh_flag(session: OIDCSession) -> str:
+    """Whether the session refreshes on use (and so can discover a refused
+    grant itself). Stored in clear as ``r``: a boolean, not token material,
+    so the refused-grant script can count a user's remaining sessions."""
+    return "1" if session.refresh_token and session.access_token_expires_at is not None else "0"
 
 
 def _text(value: Any) -> str:
@@ -121,6 +153,7 @@ class RedisOIDCSessionRepository:
         self._update = client.register_script(UPDATE_SCRIPT)
         self._release = client.register_script(RELEASE_SCRIPT)
         self._remove = client.register_script(REMOVE_SCRIPT)
+        self._refused = client.register_script(REFUSED_GRANT_SCRIPT)
 
     # -- naming ------------------------------------------------------------
 
@@ -212,7 +245,10 @@ class RedisOIDCSessionRepository:
         blob = self._cipher.encrypt(session.to_storage_dict())
         try:
             pipe = self._redis.client.pipeline(transaction=True)
-            pipe.hset(self._session_key(sid), mapping={"d": blob, "v": "0", "u": uid})
+            pipe.hset(
+                self._session_key(sid),
+                mapping={"d": blob, "v": "0", "u": uid, "r": _refresh_flag(session)},
+            )
             pipe.expire(self._session_key(sid), ttl)
             pipe.zadd(self._user_key(uid), {sid: session.created_at})
             # Every session gets the same maximum age, so the newest member
@@ -302,6 +338,34 @@ class RedisOIDCSessionRepository:
             raise self._unavailable(exc, "logout") from exc
         return None if result == -2 else generation
 
+    async def end_refused_session(
+        self, session_id: str, user_id: str, ttl_seconds: int, *, expected_version: int
+    ) -> Optional[str]:
+        """End a session whose refresh grant the IdP refused (atomic per user).
+
+        Returns None on a version conflict (nothing changed), ``""`` when the
+        session ended and another refresh-capable session of the user
+        remains, or the new revocation generation when it was the last one.
+        """
+        sid, uid = self._sid(session_id), self._uid(user_id)
+        generation = secrets.token_hex(16)
+        try:
+            result = int(await self._refused(
+                keys=[
+                    self._session_key(sid), self._lock_key(sid), self._cooldown_key(sid),
+                    self._user_key(uid), self._revoked_key(uid),
+                ],
+                args=[
+                    str(expected_version), sid, generation, str(max(1, int(ttl_seconds))),
+                    self._redis.key("oidc", "session", ""),
+                ],
+            ))
+        except _store_errors() as exc:
+            raise self._unavailable(exc, "refused_grant") from exc
+        if result == -2:
+            return None
+        return generation if result == 1 else ""
+
     async def update_tokens(
         self,
         session_id: str,
@@ -328,7 +392,7 @@ class RedisOIDCSessionRepository:
         try:
             result = await self._update(
                 keys=[self._session_key(self._sid(session_id))],
-                args=[blob, str(current.version)],
+                args=[blob, str(current.version), _refresh_flag(current)],
             )
         except _store_errors() as exc:
             raise self._unavailable(exc, "update") from exc
