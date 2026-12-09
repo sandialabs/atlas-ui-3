@@ -22,7 +22,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from atlas.core.log_sanitizer import get_current_user
 from atlas.core.oidc.client_authentication import (
@@ -269,6 +269,25 @@ async def oidc_callback(
     return RedirectResponse(return_to, status_code=302)
 
 
+def _logout_unavailable_response() -> HTMLResponse:
+    """A self-contained page: sign-out did not complete and can be retried."""
+    body = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Sign-out not completed</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="font-family: sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem;">
+<h1>Sign-out not completed</h1>
+<p>The sign-in service is temporarily unavailable, so your session could not be
+ended. You are still signed in. Please try again in a moment.</p>
+<p><a href="/auth/oidc/logout">Try signing out again</a></p>
+</body>
+</html>
+"""
+    return HTMLResponse(
+        body, status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "5"}
+    )
+
+
 @browser_router.get("/logout")
 async def oidc_logout(request: Request):
     """Drop the Atlas session and, when supported, the IdP session too."""
@@ -276,27 +295,32 @@ async def oidc_logout(request: Request):
         return RedirectResponse("/?oidc_auth=logged_out", status_code=302)
 
     repo = get_session_repository()
-    session_id = request.session.pop(SESSION_COOKIE_KEY, None)
+    session_id = request.session.get(SESSION_COOKIE_KEY)
     try:
         existing = await repo.get(session_id)
-        # Remove first, so no replica can authenticate the session again even
-        # if revoking the delegated credentials below fails part way.
-        await repo.remove(session_id)
         if existing:
             # Reaches the delegation cache, the encrypted token store, and any
             # MCP client already built around a delegated credential -- on
             # this replica now, and on every other one through the shared
             # revocation marker -- since clearing only the first would leave
-            # the credential usable after logout.
-            await revoke_delegated_credentials(existing.user_id)
+            # the credential usable after logout. Done before the session is
+            # removed, so a failure leaves the session (and this cookie) in
+            # place for the retry that completes the revocation.
+            try:
+                await revoke_delegated_credentials(existing.user_id)
+            except OIDCSessionStoreUnavailable:
+                raise
+            except Exception:
+                # A local credential store failing must not keep the login
+                # alive; the session is still ended below.
+                logger.exception("OIDC logout: revoking delegated credentials failed")
+        await repo.remove(session_id)
     except OIDCSessionStoreUnavailable:
-        # The cookie is already cleared, so this browser is signed out; the
-        # stored session lapses at its maximum age. Say so loudly: the
-        # session could not be revoked for other holders of the cookie.
-        logger.error(
-            "[AUTH] OIDC logout could not remove the stored session: the session"
-            " store is unavailable; it expires at its maximum age"
-        )
+        # Not signed out anywhere yet: keep the cookie so the user can retry,
+        # rather than report a logout that other replicas never saw.
+        logger.error("[AUTH] OIDC logout could not complete: the session store is unavailable")
+        return _logout_unavailable_response()
+    request.session.pop(SESSION_COOKIE_KEY, None)
     forget_refresh_state(session_id)
 
     settings = app_factory.get_config_manager().app_settings
@@ -362,5 +386,13 @@ async def oidc_status(request: Request):
 @api_router.delete("/delegated-tokens")
 async def drop_delegated_tokens(current_user: str = Depends(get_current_user)):
     """Discard every cached delegated credential for the current user."""
-    removed = await revoke_delegated_credentials(current_user)
+    try:
+        removed = await revoke_delegated_credentials(current_user)
+    except OIDCSessionStoreUnavailable:
+        raise HTTPException(
+            status_code=503,
+            detail="Delegated tokens were removed here but other servers could not be"
+                   " notified; please retry.",
+            headers={"Retry-After": "5", "Cache-Control": "no-store"},
+        )
     return {"removed_count": removed, "message": f"Removed {removed} delegated tokens"}

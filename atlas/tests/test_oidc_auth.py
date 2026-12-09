@@ -780,6 +780,47 @@ class TestOIDCRoutes:
         assert response.status_code == 503
         assert response.headers["retry-after"]
 
+    def test_logout_keeps_the_cookie_when_the_store_cannot_revoke(self, oidc_app, monkeypatch):
+        """A logout other replicas never saw must not be reported as done (#1292)."""
+        from fastapi import Request
+
+        from atlas.core.oidc.session import SESSION_COOKIE_KEY
+        from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+        class _Down:
+            backend = "redis"
+            shared = True
+
+            async def get(self, session_id):
+                raise OIDCSessionStoreUnavailable("down")
+
+            async def remove(self, session_id):
+                raise OIDCSessionStoreUnavailable("down")
+
+        captured = {}
+        app = oidc_app
+
+        @app.get("/auth/oidc/test-establish")
+        async def establish(request: Request):
+            request.session[SESSION_COOKIE_KEY] = "sid-1"
+            return {}
+
+        @app.get("/auth/oidc/test-read")
+        async def read(request: Request):
+            captured["sid"] = request.session.get(SESSION_COOKIE_KEY)
+            return {}
+
+        monkeypatch.setattr("atlas.core.oidc.session_repository._repository", _Down())
+        with _patch_settings(_Settings()):
+            client = TestClient(app)
+            client.get("/auth/oidc/test-establish")
+            response = client.get("/auth/oidc/logout", follow_redirects=False)
+            assert response.status_code == 503
+            assert "location" not in response.headers
+            assert "/auth/oidc/logout" in response.text
+            client.get("/auth/oidc/test-read")
+        assert captured["sid"] == "sid-1"
+
     def test_login_with_malformed_issuer_redirects_instead_of_500(self, oidc_app):
         clear_metadata_cache()
         with _patch_settings(_Settings(oidc_issuer="http://[::1")):

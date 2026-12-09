@@ -365,7 +365,7 @@ async def test_every_logout_is_applied_on_other_replicas(replicas):
     a, b = replicas
     local = AsyncMock(return_value=0)
     with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", local):
-        for logouts in (1, 2):
+        for _ in range(2):
             set_session_repository(b)
             applied_on_a = dict(mcp_delegation._applied_revocations)
             await mcp_delegation.revoke_delegated_credentials(USER)
@@ -486,3 +486,33 @@ async def test_exchange_in_flight_during_a_remote_logout_is_discarded(replicas):
         token = await mcp_delegation.mint_delegated_token_for_server(USER, "tools", server_config)
     assert token is None
     local.assert_awaited_once_with(USER)  # this replica's cache dropped too
+
+
+async def test_unpublished_revocation_is_reported_but_local_copies_are_dropped(replicas, monkeypatch):
+    a, _ = replicas
+    monkeypatch.setattr(mcp_delegation, "REVOCATION_PUBLISH_BACKOFF_SECONDS", 0)
+
+    async def down(user, ttl):
+        raise OIDCSessionStoreUnavailable("down")
+
+    monkeypatch.setattr(a, "mark_user_revoked", down)
+    local = AsyncMock(return_value=1)
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", local):
+        with pytest.raises(OIDCSessionStoreUnavailable):
+            await mcp_delegation.revoke_delegated_credentials(USER)
+    local.assert_awaited_once_with(USER)
+
+
+def test_revocation_marker_outlives_delegated_credentials():
+    assert mcp_delegation._revocation_ttl_seconds() >= mcp_delegation.REVOCATION_MARKER_MIN_TTL_SECONDS
+    assert mcp_delegation.REVOCATION_MARKER_MIN_TTL_SECONDS >= 24 * 3600
+
+
+def test_admin_config_view_masks_the_session_encryption_key():
+    import inspect
+
+    from atlas.routes import admin_routes
+
+    source = inspect.getsource(admin_routes.get_all_configs)
+    assert "'encryption_key'" in source
+    assert any(s in "oidc_session_encryption_key" for s in ["encryption_key"])

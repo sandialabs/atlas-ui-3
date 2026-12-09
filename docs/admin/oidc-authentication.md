@@ -221,6 +221,16 @@ handshakes and open sockets close with code 1013 ("try again later"), which
 the chat UI treats as a dropped connection and retries with backoff, not as a
 sign-out. The log line is `[AUTH] OIDC session store unavailable`.
 
+Logout fails closed the other way: if the shared session cannot be removed,
+or the other replicas cannot be told to drop the user's delegated
+credentials, the browser keeps its cookie and gets a *Sign-out not completed*
+page (503) with a retry link, instead of a logout that other replicas never
+saw. `DELETE /api/auth/oidc/delegated-tokens` likewise answers 503. Revocation
+markers stay in Redis for at least seven days (or
+`OIDC_SESSION_MAX_AGE_SECONDS`, if longer), longer than delegated credentials
+live, so a replica that is idle through a logout still applies it before any
+delegated credential minted earlier can be reused.
+
 **Sign-in loop guard.** If a browser starts six sign-ins within two minutes
 without completing one (whatever keeps failing after the IdP), the next
 `/auth/oidc/login` answers with a *Sign-in paused* page (HTTP 429) instead of

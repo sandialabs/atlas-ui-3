@@ -209,19 +209,22 @@ _applied_revocations: Dict[str, str] = {}
 _applied_revocations_guard = threading.Lock()
 
 
-def _revocation_ttl_seconds() -> int:
-    """How long a logout marker must stay visible to other replicas.
+# Floor for how long a revocation marker stays readable. A replica that did
+# not handle the user since the logout may hold delegated credentials minted
+# before it, and those carry the provider's lifetime, not the login's, so
+# the marker must outlive any delegated credential, not just the session.
+REVOCATION_MARKER_MIN_TTL_SECONDS = 7 * 24 * 3600
 
-    A replica that has not handled the user since the logout can still hold
-    delegated credentials minted from that login, and none of them outlives
-    the login session it came from.
-    """
+
+def _revocation_ttl_seconds() -> int:
+    """How long a logout marker must stay visible to other replicas."""
     try:
         from atlas.infrastructure.app_factory import app_factory
 
-        return int(app_factory.get_config_manager().app_settings.oidc_session_max_age_seconds)
+        max_age = int(app_factory.get_config_manager().app_settings.oidc_session_max_age_seconds)
     except Exception:  # pragma: no cover - settings unavailable
-        return 28800
+        max_age = 0
+    return max(max_age, REVOCATION_MARKER_MIN_TTL_SECONDS)
 
 
 def _record_applied(user_email: str, revoked_at: str) -> None:
@@ -310,12 +313,16 @@ async def revoke_delegated_credentials(user_email: str) -> int:
     (:func:`apply_pending_revocation`) before it next uses a delegated
     credential for this user.
 
-    Returns the number of stored delegated tokens removed here.
+    Returns the number of stored delegated tokens removed here. Raises
+    ``OIDCSessionStoreUnavailable`` when the other replicas could not be told
+    (after retries): this replica's copies are gone, but the caller must not
+    report the revocation as complete.
     """
+    removed = await _revoke_local_delegated_credentials(user_email)
     repo = get_session_repository()
     if repo.shared and normalize_user_id(user_email):
         await _publish_revocation(repo, user_email)
-    return await _revoke_local_delegated_credentials(user_email)
+    return removed
 
 
 # A logout's revocation marker is retried briefly: a short store blip must not
@@ -337,9 +344,9 @@ async def _publish_revocation(repo, user_email: str) -> None:
                 await asyncio.sleep(REVOCATION_PUBLISH_BACKOFF_SECONDS * (attempt + 1))
     logger.error(
         "[AUTH] Could not publish a delegated-credential revocation to other"
-        " replicas: the OIDC session store is unavailable; their delegated"
-        " credentials for this user remain until they expire"
+        " replicas: the OIDC session store is unavailable"
     )
+    raise OIDCSessionStoreUnavailable("revocation could not be published")
 
 
 async def _revoke_local_delegated_credentials(user_email: str) -> int:
