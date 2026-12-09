@@ -33,9 +33,12 @@ del _Path, _dotenv_values, _dotenv_loading_disabled, _env_path, _env_values, _su
 # Standard imports follow - must come after LiteLLM logging suppression above
 # ruff: noqa: E402
 import asyncio
+import contextvars
 import json
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -992,6 +995,44 @@ RESUME_SESSION_PARAM = "resume_session"
 # conversation a session carries is stored. A store that does not answer counts
 # as "stored" (fail closed).
 _STORE_LOOKUP_TIMEOUT_SECONDS = 5.0
+# The lookup runs on its own small pool, not the loop's default executor: a
+# lookup that outlives its wait keeps its thread (and pooled connection), so a
+# store that hangs parks at most this many per process and does not stall other
+# ``to_thread`` work. The pool lives as long as the process and is deliberately
+# never shut down.
+_STORE_LOOKUP_MAX_THREADS = 4
+_STORE_LOOKUP_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_STORE_LOOKUP_MAX_THREADS, thread_name_prefix="atlas-resume-lookup"
+)
+# Lookups running or queued. A lookup past this limit is not submitted and is
+# answered fail closed, so reconnects against a hung store cannot pile up work.
+_STORE_LOOKUP_MAX_PENDING = 64
+_store_lookups_pending = 0
+_store_lookups_pending_lock = threading.Lock()
+
+
+def _admit_store_lookup() -> bool:
+    global _store_lookups_pending
+    with _store_lookups_pending_lock:
+        if _store_lookups_pending >= _STORE_LOOKUP_MAX_PENDING:
+            return False
+        _store_lookups_pending += 1
+        return True
+
+
+def _run_admitted_store_lookup(lookup, conversation_id, deadline) -> bool:
+    global _store_lookups_pending
+    try:
+        if time.monotonic() >= deadline:
+            # Its caller stopped waiting while it was queued: skip the query.
+            return True
+        return lookup(conversation_id) is not None
+    except Exception:
+        logger.warning("Could not check whether a resumed conversation is stored", exc_info=True)
+        return True
+    finally:
+        with _store_lookups_pending_lock:
+            _store_lookups_pending -= 1
 
 
 async def _conversation_may_be_stored(chat_service, conversation_id) -> bool:
@@ -1010,18 +1051,31 @@ async def _conversation_may_be_stored(chat_service, conversation_id) -> bool:
     lookup = getattr(repository, "get_conversation_owner", None)
     if not callable(lookup):
         return True
+    if not _admit_store_lookup():
+        logger.warning("Too many resumed-conversation checks are waiting on the store; assuming it is stored")
+        return True
     try:
         # Synchronous store query: keep it off the event loop, and do not let a
         # hung store hold the handshake (the thread itself cannot be cancelled).
-        found = await asyncio.wait_for(
-            asyncio.to_thread(lookup, str(conversation_id)), _STORE_LOOKUP_TIMEOUT_SECONDS
+        # Shielded so a lookup whose caller timed out keeps its place in the
+        # pending count until it leaves the pool.
+        lookup_done = asyncio.get_running_loop().run_in_executor(
+            _STORE_LOOKUP_EXECUTOR,
+            contextvars.copy_context().run,
+            _run_admitted_store_lookup,
+            lookup,
+            str(conversation_id),
+            time.monotonic() + _STORE_LOOKUP_TIMEOUT_SECONDS,
         )
-        return found is not None
+        return await asyncio.wait_for(asyncio.shield(lookup_done), _STORE_LOOKUP_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         logger.warning("Checking whether a resumed conversation is stored timed out; assuming it is")
         return True
     except Exception:
-        logger.warning("Could not check whether a resumed conversation is stored", exc_info=True)
+        # The place is not given back here: a submission can fail after the
+        # lookup is queued, and the worker that takes it gives the place back.
+        # One that fails before queuing (pool shut down, at process exit) keeps it.
+        logger.warning("Could not start checking whether a resumed conversation is stored", exc_info=True)
         return True
 
 
