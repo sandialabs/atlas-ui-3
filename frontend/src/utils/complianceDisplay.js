@@ -40,12 +40,26 @@ export const complianceDisplayName = (levels, name) => {
   return (level && levelDisplayLabel(level)) || name
 }
 
+/** Badge text for a resource permitted under every classification. */
+export const ALL_CLASSIFICATIONS_LABEL = 'All classifications'
+
+/**
+ * Whether the resource is permitted under every data classification. Only
+ * the built-in `atlas` server says so (`all_data_classifications`, issue
+ * #1261): it runs in-process and the classification policy exempts it.
+ */
+export const permitsAllClassifications = resource =>
+  !!resource && typeof resource === 'object' && resource.all_data_classifications === true
+
 /**
  * Badge text for a resource's classifications, each resolved to its friendly
  * label ("CUI (Restricted), ITAR"), or null when it declares none. The
- * resource's declared values stay canonical; only the rendering changes.
+ * resource's declared values stay canonical; only the rendering changes. A
+ * resource permitted under every classification reads "All classifications"
+ * rather than an enumeration of the whole level list.
  */
 export const classificationsDisplayLabel = (resource, levels) => {
+  if (permitsAllClassifications(resource)) return ALL_CLASSIFICATIONS_LABEL
   const list = classificationsOf(resource)
   if (!list || list.length === 0) return null
   return list.map(name => complianceDisplayName(levels, name)).join(', ')

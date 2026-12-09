@@ -484,7 +484,10 @@ class AppSettings(BaseSettings):
     )
     mcp_discovery_timeout: int = Field(
         default=30,
-        description="Timeout in seconds for MCP discovery calls (list_tools, list_prompts)",
+        description=(
+            "Timeout in seconds for MCP discovery: the startup connection attempt "
+            "and each list_tools / list_prompts call"
+        ),
         validation_alias="MCP_DISCOVERY_TIMEOUT"
     )
     mcp_call_timeout: int = Field(
@@ -950,6 +953,41 @@ class AppSettings(BaseSettings):
         description="Enable the per-user custom prompt library UI and API",
         validation_alias=AliasChoices("FEATURE_CUSTOM_PROMPTS_ENABLED"),
     )
+    # Team prompt library (issue #1169): shared, versioned prompts with group
+    # access control. Off by default and independent of private custom
+    # prompts, so enabling custom prompts never turns on cross-user sharing.
+    # Effective only together with custom prompts and chat history (see
+    # ``prompt_library_effective``).
+    feature_prompt_library_enabled: bool = Field(
+        False,
+        description="Enable the team-shared prompt library (requires custom prompts and chat history)",
+        validation_alias=AliasChoices("FEATURE_PROMPT_LIBRARY_ENABLED"),
+    )
+    # How long a group-membership answer may be reused by the prompt library
+    # (seconds). Bounds both the authorizer load and the revocation latency of
+    # a group change made in the authorization service: a removed member keeps
+    # group-derived *use* access for at most this long. 0 disables caching.
+    # Only definite answers are cached; failures never are.
+    prompt_library_membership_cache_seconds: int = Field(
+        30,
+        ge=0,
+        le=300,
+        description="Seconds a prompt-library group-membership answer is reused (0 disables)",
+        validation_alias=AliasChoices("PROMPT_LIBRARY_MEMBERSHIP_CACHE_SECONDS"),
+    )
+    # Storage bounds for the team prompt library. 0 means unlimited.
+    prompt_library_max_prompts_per_owner: int = Field(
+        1000,
+        ge=0,
+        description="Most library entries one user may own, archived included (0: unlimited)",
+        validation_alias=AliasChoices("PROMPT_LIBRARY_MAX_PROMPTS_PER_OWNER"),
+    )
+    prompt_library_max_versions_per_prompt: int = Field(
+        1000,
+        ge=0,
+        description="Most published versions one library entry may have (0: unlimited)",
+        validation_alias=AliasChoices("PROMPT_LIBRARY_MAX_VERSIONS_PER_PROMPT"),
+    )
 
     # Parallel conversation runs (issue #884). A "run" is one history-mutating
     # execution of a conversation; these caps bound how many a single user may
@@ -971,13 +1009,13 @@ class AppSettings(BaseSettings):
                     "cancelled, which means the user stopped it). 0 disables the limit.",
         validation_alias=AliasChoices("MAX_RUN_WALL_CLOCK_SECONDS"),
     )
-    # Sub-conversations launched by the built-in ``atlas_launch`` tool (#925).
+    # Sub-conversations launched by the built-in ``atlas_launch_subagent`` tool (#925).
     # Off by default: a conversation that can start other conversations is a
     # real spend and concurrency multiplier, so a deployment opts into it.
     feature_atlas_launch_enabled: bool = Field(
         False,
         description=(
-            "Expose the built-in atlas_launch tool, which lets a conversation "
+            "Expose the built-in atlas_launch_subagent tool, which lets a conversation "
             "start sub-conversations (Atlas's subagents). Requires chat history "
             "and agent mode, since a launched run is a background run."
         ),
@@ -987,7 +1025,7 @@ class AppSettings(BaseSettings):
         2,
         ge=1,
         description=(
-            "How deep atlas_launch may nest. A run started by the user is depth "
+            "How deep atlas_launch_subagent may nest. A run started by the user is depth "
             "0, the sub-conversation it launches is depth 1; a launch that "
             "would exceed this depth is refused. Bounds runaway recursion."
         ),
@@ -1044,6 +1082,17 @@ class AppSettings(BaseSettings):
         return bool(
             self.feature_custom_prompts_enabled and self.feature_chat_history_enabled
         )
+
+    @property
+    def prompt_library_effective(self) -> bool:
+        """Whether the team prompt library is usable (issue #1169).
+
+        Its own flag, on top of custom prompts and chat history: the authoritative
+        gate for the /api/prompts library routes, the config payload and library
+        references on chat turns. The owner's pin-clear route is deliberately not
+        gated on it (a pinned conversation must stay recoverable with it off).
+        """
+        return bool(self.feature_prompt_library_enabled and self.custom_prompts_effective)
 
     @property
     def compliance_level_required_effective(self) -> bool:
@@ -1196,6 +1245,180 @@ class AppSettings(BaseSettings):
     def allowed_theme_ids(self) -> tuple[str, ...]:
         return parse_allowed_themes(self.atlas_allowed_themes)
 
+    # Speech-to-text and text-to-speech (issue #1251). Each capability talks
+    # to its own audio service, configured independently of the chat models
+    # and of each other. ``AUDIO_*_PROVIDER`` (issue #1255) picks the adapter;
+    # the default ``openai_compatible`` speaks ``/audio/transcriptions`` and
+    # ``/audio/speech``. Both are off by default. The resolved view, including the
+    # "enabled but incompletely configured" case, is
+    # ``atlas.modules.audio.audio_config``.
+    feature_audio_stt_enabled: bool = Field(
+        False,
+        description="Enable dictation: transcribe recorded audio through AUDIO_STT_BASE_URL",
+        validation_alias=AliasChoices("FEATURE_AUDIO_STT_ENABLED"),
+    )
+    audio_stt_show_button_by_default: bool = Field(
+        True,
+        description="Show the microphone button to users who have not chosen for themselves",
+        validation_alias=AliasChoices("AUDIO_STT_SHOW_BUTTON_BY_DEFAULT"),
+    )
+    audio_stt_provider: str = Field(
+        "openai_compatible",
+        description=(
+            "Speech-to-text adapter: openai_compatible, litellm, gemini, elevenlabs "
+            "or openai_chat_audio"
+        ),
+        validation_alias=AliasChoices("AUDIO_STT_PROVIDER"),
+    )
+    audio_stt_base_url: str = Field(
+        "",
+        description="OpenAI-compatible base URL for transcription, e.g. http://speaches:8000/v1",
+        validation_alias=AliasChoices("AUDIO_STT_BASE_URL"),
+    )
+    audio_stt_model: str = Field(
+        "",
+        description="Transcription model identifier sent to the audio server",
+        validation_alias=AliasChoices("AUDIO_STT_MODEL"),
+    )
+    audio_stt_api_key: Optional[str] = Field(
+        default=None,
+        description="Optional bearer credential for the transcription endpoint",
+        validation_alias=AliasChoices("AUDIO_STT_API_KEY"),
+    )
+    audio_stt_groups: str = Field(
+        "",
+        description="Comma-separated groups allowed to use dictation; empty allows every user",
+        validation_alias=AliasChoices("AUDIO_STT_GROUPS"),
+    )
+    audio_stt_allowed_data_classifications: str = Field(
+        "",
+        description=(
+            "Comma-separated compliance levels the transcription endpoint is approved "
+            "for. Only read when compliance levels are enabled; empty then denies "
+            "every classified conversation."
+        ),
+        validation_alias=AliasChoices("AUDIO_STT_ALLOWED_DATA_CLASSIFICATIONS"),
+    )
+    audio_stt_timeout_seconds: float = Field(
+        60.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Overall deadline for one transcription request",
+        validation_alias=AliasChoices("AUDIO_STT_TIMEOUT_SECONDS"),
+    )
+    audio_stt_max_audio_bytes: int = Field(
+        25 * 1024 * 1024,
+        gt=0,
+        description="Largest audio upload accepted for transcription",
+        validation_alias=AliasChoices("AUDIO_STT_MAX_AUDIO_BYTES"),
+    )
+    audio_stt_max_duration_seconds: int = Field(
+        300,
+        gt=0,
+        description="Longest recording the microphone button makes; also checked against the duration the client reports",
+        validation_alias=AliasChoices("AUDIO_STT_MAX_DURATION_SECONDS"),
+    )
+    audio_max_concurrent_requests: int = Field(
+        8,
+        gt=0,
+        description=(
+            "Audio requests (dictation and read-aloud together) one backend process "
+            "relays at a time; each holds a clip in memory. Further requests get 503."
+        ),
+        validation_alias=AliasChoices("AUDIO_MAX_CONCURRENT_REQUESTS"),
+    )
+    feature_audio_tts_enabled: bool = Field(
+        False,
+        description="Enable read-aloud: synthesize speech through AUDIO_TTS_BASE_URL",
+        validation_alias=AliasChoices("FEATURE_AUDIO_TTS_ENABLED"),
+    )
+    audio_tts_show_button_by_default: bool = Field(
+        True,
+        description="Show the read-aloud button to users who have not chosen for themselves",
+        validation_alias=AliasChoices("AUDIO_TTS_SHOW_BUTTON_BY_DEFAULT"),
+    )
+    audio_tts_provider: str = Field(
+        "openai_compatible",
+        description=(
+            "Text-to-speech adapter: openai_compatible, litellm, gemini, elevenlabs "
+            "or openai_chat_audio"
+        ),
+        validation_alias=AliasChoices("AUDIO_TTS_PROVIDER"),
+    )
+    audio_tts_base_url: str = Field(
+        "",
+        description="OpenAI-compatible base URL for speech synthesis, e.g. http://speaches:8000/v1",
+        validation_alias=AliasChoices("AUDIO_TTS_BASE_URL"),
+    )
+    audio_tts_model: str = Field(
+        "",
+        description="Speech model identifier sent to the audio server",
+        validation_alias=AliasChoices("AUDIO_TTS_MODEL"),
+    )
+    audio_tts_voice: str = Field(
+        "",
+        description="Voice identifier sent to the audio server",
+        validation_alias=AliasChoices("AUDIO_TTS_VOICE"),
+    )
+    audio_tts_api_key: Optional[str] = Field(
+        default=None,
+        description="Optional bearer credential for the speech endpoint",
+        validation_alias=AliasChoices("AUDIO_TTS_API_KEY"),
+    )
+    audio_tts_groups: str = Field(
+        "",
+        description="Comma-separated groups allowed to use read-aloud; empty allows every user",
+        validation_alias=AliasChoices("AUDIO_TTS_GROUPS"),
+    )
+    audio_tts_allowed_data_classifications: str = Field(
+        "",
+        description=(
+            "Comma-separated compliance levels the speech endpoint is approved for. "
+            "Only read when compliance levels are enabled; empty then denies every "
+            "classified conversation."
+        ),
+        validation_alias=AliasChoices("AUDIO_TTS_ALLOWED_DATA_CLASSIFICATIONS"),
+    )
+    audio_tts_response_format: str = Field(
+        "mp3",
+        description="Audio format requested from the speech endpoint (mp3, wav, opus, aac or flac)",
+        validation_alias=AliasChoices("AUDIO_TTS_RESPONSE_FORMAT"),
+    )
+    audio_tts_instructions: str = Field(
+        "",
+        description=(
+            "Optional delivery direction (tone, pace, accent) sent with every speech "
+            "request where the provider supports it"
+        ),
+        validation_alias=AliasChoices("AUDIO_TTS_INSTRUCTIONS"),
+    )
+    # A string, parsed in audio_config: an empty or mistyped value must leave
+    # the setting unset or switch read-aloud off, not stop Atlas starting.
+    audio_tts_speed: str = Field(
+        "",
+        description="Optional speaking speed (0.25 to 4.0) sent where the provider supports it",
+        validation_alias=AliasChoices("AUDIO_TTS_SPEED"),
+    )
+    audio_tts_timeout_seconds: float = Field(
+        60.0,
+        gt=0,
+        allow_inf_nan=False,
+        description="Overall deadline for one speech request",
+        validation_alias=AliasChoices("AUDIO_TTS_TIMEOUT_SECONDS"),
+    )
+    audio_tts_max_input_chars: int = Field(
+        4096,
+        gt=0,
+        description="Longest text accepted for one speech request",
+        validation_alias=AliasChoices("AUDIO_TTS_MAX_INPUT_CHARS"),
+    )
+    audio_tts_max_audio_bytes: int = Field(
+        25 * 1024 * 1024,
+        gt=0,
+        description="Largest synthesized audio response relayed to the browser",
+        validation_alias=AliasChoices("AUDIO_TTS_MAX_AUDIO_BYTES"),
+    )
+
     # Origin validation for the main chat WebSocket at /ws. A WS upgrade skips
     # the CORS preflight, so without this check any page the user visits can
     # open an authenticated socket on their behalf (cross-site WebSocket
@@ -1272,18 +1495,27 @@ class AppSettings(BaseSettings):
     agent_reason_prompt_filename: str = "agent_reason_prompt.md"  # Filename for agent reason phase
     agent_observe_prompt_filename: str = "agent_observe_prompt.md"  # Filename for agent observe phase
 
-    # System prompt time injection (issue #823). The current date/time is
-    # appended to the rendered system prompt every turn so the model knows what
-    # "now" is. When the gap between turns exceeds the threshold below, an
-    # explicit elapsed-time note is appended too, so the model can reason about
-    # long pauses (a status may have resolved, a deadline may have passed).
+    # Time injection (issues #823, #1275). Each user message sent to the model
+    # is tagged with the time it was sent, so the latest one tells the model
+    # what "now" is. When the gap since the previous user message meets the
+    # threshold below, the tag also notes the elapsed time, so the model can
+    # reason about long pauses. The system prompt is never touched, so it stays
+    # cacheable. The SYSTEM_PROMPT_* names predate #1275 and are kept as is.
+    time_injection_enabled: bool = Field(
+        default=True,
+        description=(
+            "Tag each user message sent to the model with the date/time it was "
+            "sent (and the elapsed time after a long pause). False sends no "
+            "time information at all."
+        ),
+        validation_alias=AliasChoices("TIME_INJECTION_ENABLED"),
+    )
     system_prompt_timezone: str = Field(
         default="UTC",
         description=(
-            "IANA timezone name (e.g. UTC, America/Denver) used for the current "
-            "date/time injected into the system prompt. Unknown names fall back "
-            "to UTC. Defaults to server UTC; no per-user timezone plumbing is "
-            "required."
+            "IANA timezone name (e.g. UTC, America/Denver) used for the date/time "
+            "tag on user messages. Unknown names fall back to UTC. Defaults to "
+            "server UTC; no per-user timezone plumbing is required."
         ),
         validation_alias=AliasChoices("SYSTEM_PROMPT_TIMEZONE"),
     )
@@ -1291,10 +1523,9 @@ class AppSettings(BaseSettings):
         default=5,
         ge=0,
         description=(
-            "Append an explicit 'time since your previous prompt' note to the system "
-            "prompt when the gap between this turn and the previous user message "
-            "meets or exceeds this many minutes. 0 disables the note (the current "
-            "date/time is still injected)."
+            "Add an elapsed-time note to a user message's time tag when the gap "
+            "since the previous user message meets or exceeds this many minutes. "
+            "0 disables the note (the date/time is still injected)."
         ),
         validation_alias=AliasChoices("SYSTEM_PROMPT_TIME_REFRESH_MINUTES"),
     )

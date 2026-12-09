@@ -12,9 +12,58 @@ from starlette.responses import Response
 from atlas.core.agent_runs_paths import is_agent_runs_path
 from atlas.core.auth import resolve_user_from_auth_header_async
 from atlas.core.capabilities import verify_file_token
+from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.infrastructure.app_factory import app_factory
 
 logger = logging.getLogger(__name__)
+
+
+def is_document_navigation(request: Request) -> bool:
+    """Whether the browser is loading a page, as opposed to a sub-resource.
+
+    Only a top-level page load may be answered with a redirect to sign in.
+    A stylesheet, script, image or ``fetch()`` that is redirected ends up at
+    the identity provider, where the browser blocks it (the CSP violation
+    reported in issue #1266) -- and with OIDC login enabled every such
+    redirect also starts a login flow of its own, overwriting the state of
+    the one the page navigation started, so that login then fails its state
+    check. Those requests get a 401 instead; the page decides how to sign in.
+
+    Decided from the Fetch Metadata headers every current browser sends. A
+    client that sends none (an older browser, curl) keeps the redirect it
+    always got.
+
+    A frame load (``Sec-Fetch-Dest: iframe``/``frame``) is not a document
+    navigation either, so an unauthenticated Atlas page embedded in an iframe
+    gets a 401 rather than the sign-in redirect. Deliberate: identity
+    providers generally refuse to be framed, and a login started in a frame
+    would overwrite the state of one running in the top-level window. See
+    "Embedding Atlas in an iframe" in docs/admin/authentication.md.
+    """
+    mode = request.headers.get("sec-fetch-mode")
+    if mode is None:
+        return True
+    if mode != "navigate":
+        return False
+    return request.headers.get("sec-fetch-dest") in (None, "document")
+
+
+def _without_query(url: str) -> str:
+    """The URL for a log line, without its query string or fragment.
+
+    A redirect target carries the original page URL (``next=...``), whose
+    query may hold tokens or personal data that do not belong in a log.
+    """
+    return url.split("?", 1)[0].split("#", 1)[0]
+
+
+def unauthorized_json(detail: str) -> JSONResponse:
+    """A 401 that no cache may keep: a stale one would outlive a fresh login."""
+    return JSONResponse(
+        status_code=401,
+        content={"detail": detail},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -189,17 +238,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
             proxy_secret_value = request.headers.get(self.proxy_secret_header)
 
             if not proxy_secret_value or proxy_secret_value != self.proxy_secret:
-                logger.warning(f"Invalid or missing proxy secret for {request.url.path}")
-                # Distinguish between API endpoints (return 401) and browser endpoints (redirect)
-                if request.url.path.startswith('/api/'):
-                    return JSONResponse(
-                        status_code=401,
-                        content={"detail": "Unauthorized: Invalid proxy secret"}
-                    )
-                else:
-                    return RedirectResponse(
-                        url=self._unauthenticated_redirect_url(request), status_code=302
-                    )
+                logger.warning("[AUTH] Invalid or missing proxy secret for %s", sanitize_for_logging(request.url.path))
+                # API endpoints and sub-resources get a 401; only a page
+                # navigation is redirected to sign in.
+                if request.url.path.startswith('/api/') or not is_document_navigation(request):
+                    return unauthorized_json("Unauthorized: Invalid proxy secret")
+                return RedirectResponse(
+                    url=self._unauthenticated_redirect_url(request), status_code=302
+                )
 
         # Check for capability token in /api/files/download/ (backward compatibility).
         # Browser requests normally authenticate via X-User-Email from nginx, but
@@ -259,17 +305,27 @@ class AuthMiddleware(BaseHTTPMiddleware):
         """401 for API callers, a redirect to sign in for browser navigation."""
         # /mcp/ paths are handled above (token-only auth), but included here
         # defensively for any future /mcp/ endpoints that reach this point.
+        # [AUTH] marks an authentication failure in the logs, so it is not
+        # mistaken for a connectivity problem ([CONN]) -- issue #1266.
         if request.url.path.startswith('/api/') or request.url.path.startswith('/mcp/'):
-            logger.warning(f"Missing authentication for API endpoint: {request.url.path}")
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Unauthorized"}
+            logger.warning("[AUTH] Missing authentication for API endpoint: %s", sanitize_for_logging(request.url.path))
+            return unauthorized_json("Unauthorized")
+        if not is_document_navigation(request):
+            # A sub-resource is never sent to the identity provider (see
+            # is_document_navigation); the page itself handles sign-in.
+            logger.warning(
+                "[AUTH] Missing authentication for sub-resource request: %s", sanitize_for_logging(request.url.path)
             )
+            return unauthorized_json("Unauthorized")
         redirect_target = self._unauthenticated_redirect_url(request)
         if self.header_auth_enabled:
-            logger.warning(f"Missing {self.auth_header_name}, redirecting to {redirect_target}")
+            logger.warning(
+                "[AUTH] Missing %s, redirecting to %s",
+                sanitize_for_logging(self.auth_header_name),
+                sanitize_for_logging(_without_query(redirect_target)),
+            )
         else:
-            logger.warning(f"No OIDC login session, redirecting to {redirect_target}")
+            logger.warning("[AUTH] No OIDC login session, redirecting to %s", sanitize_for_logging(_without_query(redirect_target)))
         return RedirectResponse(url=redirect_target, status_code=302)
 
     async def _finish(self, request: Request, call_next, user_email: str) -> Response:

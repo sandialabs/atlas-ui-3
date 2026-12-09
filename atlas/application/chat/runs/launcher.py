@@ -1,4 +1,4 @@
-"""The ``atlas_launch`` built-in tool: a conversation starting conversations (#925).
+"""The ``atlas_launch_subagent`` built-in tool: a conversation starting conversations (#925).
 
 ATLAS already had the two hard halves of subagents. Issue #884 gave it a run
 registry that owns several concurrent runs on one connection, and #915 made
@@ -12,7 +12,7 @@ The contract, decided on the issue:
   child's whole capability surface -- its tools *and* its data sources -- so
   the thing that decides what a sub-conversation may touch is something the
   user already configures and can audit, not a list the model assembles.
-* **A handle, not an answer.** ``atlas_launch`` returns the child's ``run_id``
+* **A handle, not an answer.** ``atlas_launch_subagent`` returns the child's ``run_id``
   and ``conversation_id`` as soon as the run is admitted, and never blocks.
   Blocking would pin the parent's agent loop (and its model context) open for
   the length of the child, which is exactly the cost fanning out is meant to
@@ -43,8 +43,13 @@ from atlas.application.chat.runs.admission_errors import (
     ConversationBusyError,
     RunRegistryError,
 )
-from atlas.application.chat.runs.context import set_current_run, tag_event
-from atlas.application.chat.runs.coordination import RunCoordinationUnavailableError
+from atlas.application.chat.runs.context import (
+    is_foreign_run_frame,
+    set_current_run,
+    tag_event,
+)
+from atlas.application.chat.runs.coordination import RunCoordinationUnavailableError, get_run_coordinator
+from atlas.application.chat.runs.launch_models import list_launchable_models
 from atlas.application.chat.runs.leases import ensure_current_run_may_act
 from atlas.application.chat.runs.registry import (
     RunStatus,
@@ -55,8 +60,8 @@ from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.model_access import (
     ModelAccessDecision,
     check_model_access,
-    filter_authorized_models,
 )
+from atlas.domain.conversation_origin import ORIGIN_AGENT_RUNS_API, origin_for_run_source
 from atlas.domain.messages.models import ToolResult
 from atlas.modules.mcp_tools.atlas_server import (
     GET_RUNS_TOOL_NAME,
@@ -147,7 +152,7 @@ def resolve_workspace(repository: Any, workspace: str, user_email: str) -> Dict[
     try:
         available = repository.list_workspaces(user_email) or []
     except Exception:  # pragma: no cover - defensive
-        logger.warning("Workspace listing failed during atlas_launch", exc_info=True)
+        logger.warning("Workspace listing failed during atlas_launch_subagent", exc_info=True)
         available = []
 
     wanted = workspace.casefold()
@@ -168,10 +173,10 @@ async def resolve_model(config_manager: Any, model: str, user_email: str) -> str
 
     ``UNKNOWN`` and ``DENIED`` deliberately produce the same message: telling
     the model that a name it guessed exists but is off-limits would make
-    ``atlas_launch`` a probe for the deployment's restricted model list.
+    ``atlas_launch_subagent`` a probe for the deployment's restricted model list.
     """
     decision = await check_model_access(
-        getattr(config_manager, "llm_config", None), model, user_email, context="atlas_launch"
+        getattr(config_manager, "llm_config", None), model, user_email, context="atlas_launch_subagent"
     )
     if decision is ModelAccessDecision.ALLOWED:
         return model
@@ -182,12 +187,17 @@ async def resolve_model(config_manager: Any, model: str, user_email: str) -> str
     )
 
 
-async def list_launch_options(factory: Any, user_email: str) -> Dict[str, Any]:
+async def list_launch_options(
+    factory: Any, user_email: str, *, compliance_level: Any = None
+) -> Dict[str, Any]:
     """The workspaces and models ``user_email`` may launch with right now.
 
     The ungated core of launch discovery: the feature check and the per-turn
     bookkeeping belong to the caller (the discovery tool, or the agent-runs
     REST API), so both read the same lists through the same ACL filters.
+    Models are the ones the main chat model picker offers, LiteLLM gateway
+    team models included (issue #1227); ``compliance_level`` is the launching
+    turn's level, and models not approved for it are left out.
     """
     config_manager = factory.get_config_manager()
     repository = getattr(factory, "workspace_repository", None)
@@ -212,38 +222,17 @@ async def list_launch_options(factory: Any, user_email: str) -> Dict[str, Any]:
         return allowed
 
     try:
-        models = await filter_authorized_models(
-            getattr(getattr(config_manager, "llm_config", None), "models", None) or {},
+        models = await list_launchable_models(
+            config_manager,
             user_email,
-            auth_check_func=_cached_group_auth,
+            _cached_group_auth,
+            compliance_level=compliance_level if isinstance(compliance_level, str) else None,
         )
     except Exception as exc:
         logger.warning("Launch option discovery failed for models", exc_info=True)
         raise LaunchRefused(
             "Launch discovery failed while loading models. Try again.", code="unavailable"
         ) from exc
-    if not models:
-        llm_config = getattr(config_manager, "llm_config", None)
-        configured_models = getattr(llm_config, "models", None) or {}
-        gateways = getattr(llm_config, "litellm_gateways", None) or {}
-        if not configured_models and gateways:
-            # Gateway models are picked per team in the model picker, so
-            # discovery cannot enumerate what this user may call without a
-            # round trip to the proxy; child runs need a statically configured
-            # model (issue #1134). A clear refusal rather than a generic "no
-            # models" that reads as a broken deployment. The decision reads
-            # the *configured* models -- a user merely unauthorized for every
-            # static model of a mixed deployment gets the generic refusal
-            # below instead -- and names no gateway, whose groups this user
-            # may not pass.
-            raise LaunchRefused(
-                "Launch discovery found no statically configured LLM models: this "
-                "deployment serves its models through LiteLLM gateway(s), whose "
-                "team-scoped models are not launchable as child-run models. Ask "
-                "the operator to configure at least one static model under "
-                "'models' in llmconfig.yml.",
-                code="no_static_model_source",
-            )
     return {
         "workspaces": [
             {"id": str(item.get("id")), "name": str(item.get("name"))}
@@ -277,7 +266,9 @@ async def discover_launch_options(
         _mark_discovery_failed(context)
         raise LaunchRefused("Launch discovery requires an authenticated user.")
     try:
-        options = await list_launch_options(factory, user_email)
+        options = await list_launch_options(
+            factory, user_email, compliance_level=(context or {}).get("compliance_level")
+        )
     except LaunchRefused:
         _mark_discovery_failed(context)
         raise
@@ -309,7 +300,7 @@ def _require_discovered_option(options: Optional[Dict[str, Any]], workspace: str
     if isinstance(options, dict) and options.get("_failed"):
         raise LaunchRefused(
             "Launch discovery previously failed in this turn. "
-            "Run atlas_discover_launch_options again after fixing the underlying issue."
+            "Run atlas_discover_subagent_options again after fixing the underlying issue."
         )
     if not _has_discovered_launch_options(options):
         raise LaunchRefused(
@@ -323,12 +314,12 @@ def _require_discovered_option(options: Optional[Dict[str, Any]], workspace: str
     if workspace.casefold() not in workspace_names and workspace not in workspace_ids:
         raise LaunchRefused(
             f"Workspace '{workspace}' was not returned by the latest launch discovery. "
-            "Run atlas_discover_launch_options again and use a returned workspace."
+            "Run atlas_discover_subagent_options again and use a returned workspace."
         )
     if model not in model_names:
         raise LaunchRefused(
             f"Model '{model}' was not returned by the latest launch discovery. "
-            "Run atlas_discover_launch_options again and use a returned model."
+            "Run atlas_discover_subagent_options again and use a returned model."
         )
 
 
@@ -468,7 +459,11 @@ class _ChildConnection:
     async def send_json(self, data: Dict[str, Any]) -> None:
         try:
             tagged = tag_event(data, self._run_id, self._conversation_id)
-            get_run_registry().note_event(self._run_id, tagged)
+            # Only this run's own frames describe this run. A deeper
+            # descendant's frames pass through here too (depth 2), and its
+            # approval request must not mark this run as waiting.
+            if not is_foreign_run_frame(tagged, self._run_id):
+                get_run_registry().note_event(self._run_id, tagged)
             if self._update_callback is not None:
                 await self._update_callback(tagged)
         except Exception:
@@ -497,17 +492,9 @@ def _preapprove_child_tools(chat_service: Any) -> bool:
 
 def _admin_gated_tools(tools: List[str], config_manager: Any) -> List[str]:
     """Which of the child's tools an admin has made non-auto-approvable."""
-    from atlas.application.chat.utilities.tool_executor import requires_approval
+    from atlas.application.chat.utilities.tool_executor import is_admin_gated
 
-    gated: List[str] = []
-    for tool in tools:
-        try:
-            _needs, _edit, admin_required = requires_approval(tool, config_manager)
-        except Exception:  # pragma: no cover - defensive: unknown tool name
-            admin_required = True
-        if admin_required:
-            gated.append(tool)
-    return gated
+    return [tool for tool in tools if is_admin_gated(tool, config_manager)]
 
 
 async def resolve_child_data_sources(
@@ -609,6 +596,52 @@ async def _final_reply(chat_service: Any, session_id: Any) -> Optional[str]:
     return ""
 
 
+async def _confirm_api_activation(record: Any, claim: Any) -> None:
+    """Retry unknown replies, never start work without confirmed ownership."""
+    coordinator = get_run_coordinator()
+    for attempt in range(3):
+        if record.is_terminal or record.claim is not claim or record.lost_claim is not None:
+            break
+        held = await coordinator.activate_api(claim)
+        if held is True and not record.is_terminal and record.claim is claim and record.lost_claim is None:
+            return
+        if held is not None:
+            break
+        if attempt < 2:
+            await asyncio.sleep(0.1)
+    raise RunCoordinationUnavailableError("API execution admission unavailable")
+
+
+async def _record_outcome(chat_service: Any, record: Any, outcome: RunStatus) -> None:
+    """Store how the run ended, and its depth, on the child's conversation.
+
+    Best effort: the child may never have been saved, and a failure here must
+    not change the run's own outcome. Readers without a live run record
+    (another replica, after retention) report this status.
+    """
+    from atlas.application.chat.runs.leases import current_run_is_fenced
+
+    if current_run_is_fenced():
+        # A run that lost its claim may be unwinding after another replica
+        # saved a newer turn; its stale outcome must not overwrite theirs.
+        return
+    repository = getattr(chat_service, "conversation_repository", None)
+    recorder = getattr(repository, "record_launch_outcome", None)
+    if recorder is None:
+        return
+    try:
+        await asyncio.shield(
+            asyncio.to_thread(
+                recorder, record.conversation_id, record.user_email, outcome.value, record.depth,
+                record.run_id,
+            )
+        )
+    except BaseException as error:  # noqa: BLE001 - cancellation may be pending
+        if isinstance(error, asyncio.CancelledError):
+            return
+        logger.warning("Could not record the outcome of run %s: %s", record.run_id, type(error).__name__)
+
+
 async def _run_child(
     *,
     chat_service: Any,
@@ -627,6 +660,14 @@ async def _run_child(
     outcome = RunStatus.COMPLETED
     error: Optional[str] = None
     try:
+        # Do not start API work until shared coordination records that the
+        # publication was acknowledged and the local task was scheduled.
+        claim = record.claim
+        if record.source == ORIGIN_AGENT_RUNS_API:
+            if record.is_terminal or record.lost_claim is not None:
+                raise RunCoordinationUnavailableError("API execution admission unavailable")
+            if claim is not None:
+                await _confirm_api_activation(record, claim)
         response = await chat_service.handle_chat_message(
             session_id=record.session_id,
             content=prompt,
@@ -649,6 +690,12 @@ async def _run_child(
             # The registry record carries it for the live tree; the stored
             # metadata is what keeps the tree after a restart.
             parent_conversation_id=record.parent_conversation_id,
+            # Likewise how the conversation was launched (issue #1187): set
+            # for an Agent Runs API run, nothing for a sub-conversation.
+            launch_origin=origin_for_run_source(getattr(record, "source", "")),
+            # The run id the launch handed back, stored with the child so it
+            # stays findable from any replica (issue #1222).
+            launch_run_id=record.run_id,
         )
         if isinstance(response, dict) and response.get("type") == "error":
             outcome = RunStatus.FAILED
@@ -665,6 +712,9 @@ async def _run_child(
             "Launched run %s failed: %s", record.run_id, sanitize_for_logging(str(e))
         )
     finally:
+        # Before the status is published, so a reader that sees the run end
+        # also finds how it ended on the stored conversation (issue #1222).
+        await _record_outcome(chat_service, record, outcome)
         # In a ``finally`` for the same reason the transport's own run wrapper
         # uses one: a run left non-terminal holds a slot against the user's
         # concurrency cap forever, and its conversation's one-run lock with it.
@@ -764,7 +814,7 @@ async def launch_sub_conversation(
     )
 
     logger.info(
-        "atlas_launch started run %s (conversation %s, depth %d, parent %s) for %s",
+        "atlas_launch_subagent started run %s (conversation %s, depth %d, parent %s) for %s",
         record.run_id,
         sanitize_for_logging(record.conversation_id),
         record.depth,
@@ -808,10 +858,11 @@ async def _start_child_run(
     source: str = "atlas_launch",
     actor: Optional[str] = None,
     compliance_level: Any = _FROM_CONTEXT,
+    follow_up_of: Optional[str] = None,
 ) -> Tuple[Any, Dict[str, Any], List[str]]:
     """Admit a child run on ``conversation_id`` and schedule its task.
 
-    Shared by ``atlas_launch`` (a new conversation) and ``atlas_follow_up``
+    Shared by ``atlas_launch_subagent`` (a new conversation) and ``atlas_follow_up_subagent``
     (the next turn of an existing one), so both re-check the tools and data
     sources against the caller's access *now*, apply the same approval rule,
     and go through the same atomic admission. Returns the admitted record,
@@ -853,10 +904,12 @@ async def _start_child_run(
     # looking at the child's conversation -- and it is not in the user's
     # history until its first save, so a launched run would pause on its first
     # tool call with no way to answer. The approval that covers the child is
-    # the one the user already gave (or auto-gave) for *this* ``atlas_launch``
-    # (or ``atlas_follow_up``) call, which named the task. Tools an admin has
+    # the one the user already gave (or auto-gave) for *this* ``atlas_launch_subagent``
+    # (or ``atlas_follow_up_subagent``) call, which named the task. Tools an admin has
     # pinned to mandatory approval are exempt: those keep prompting inside
-    # the child, which pauses it until the user opens that conversation.
+    # the child, which pauses it until the user opens that conversation. The
+    # pre-approval is set for the whole child; ``execute_single_tool`` keeps
+    # the admin-pinned tools on the gate, so the others do not wait.
     admin_gated = _admin_gated_tools(tools, config_manager)
     if admin_gated and refuse_approval_gated:
         raise LaunchRefused(
@@ -866,7 +919,7 @@ async def _start_child_run(
             "approves them in the conversation.",
             code="approval_required",
         )
-    if not admin_gated and not _preapprove_child_tools(chat_service):
+    if not _preapprove_child_tools(chat_service):
         logger.warning("Could not pre-approve tools for launched run")
     if compliance_level is _FROM_CONTEXT:
         compliance_level = (context or {}).get("compliance_level")
@@ -882,8 +935,25 @@ async def _start_child_run(
             chat_service, model, tools, data_sources, compliance_level, user_email
         )
 
+    spec = {
+        "model": model,
+        "tools": tools,
+        "data_sources": data_sources,
+        # Unlike tools, sources are re-authorized from the *launch-time* list
+        # on every follow-up rather than from the last narrowed one: a source
+        # is authorized again when the child queries it, so carrying the list
+        # forward widens nothing, and a RAG discovery outage during one
+        # follow-up must not strip the sources from every later turn.
+        "requested_data_sources": requested_sources,
+        "workspace_id": workspace_id,
+        "workspace_name": workspace_name,
+        "compliance_level": compliance_level,
+        "source": source,
+        "actor": actor,
+    }
+
     # Admission is check-then-insert, and it must be atomic: several
-    # ``atlas_launch`` calls in one agent step run concurrently, and a check
+    # ``atlas_launch_subagent`` calls in one agent step run concurrently, and a check
     # separated from the insert by an await would let all of them pass a cap of
     # one. ``admit_run`` runs the precheck and the local insert synchronously,
     # after the cluster-wide claim (issue #1128), and releases the claim if
@@ -905,6 +975,9 @@ async def _start_child_run(
             parent_conversation_id=getattr(run_context, "conversation_id", None),
             depth=parent_depth + 1,
             title=title,
+            source=source,
+            follow_up_of=follow_up_of,
+            api_continuation=spec if source == ORIGIN_AGENT_RUNS_API else None,
         )
     except ConcurrencyLimitError as e:
         raise LaunchRefused(str(e), code="concurrency_limit") from e
@@ -915,22 +988,6 @@ async def _start_child_run(
     except RunRegistryError as e:  # pragma: no cover - defensive
         raise LaunchRefused(f"The sub-conversation could not be started: {e}") from e
 
-    spec = {
-        "model": model,
-        "tools": tools,
-        "data_sources": data_sources,
-        # Unlike tools, sources are re-authorized from the *launch-time* list
-        # on every follow-up rather than from the last narrowed one: a source
-        # is authorized again when the child queries it, so carrying the list
-        # forward widens nothing, and a RAG discovery outage during one
-        # follow-up must not strip the sources from every later turn.
-        "requested_data_sources": requested_sources,
-        "workspace_id": workspace_id,
-        "workspace_name": workspace_name,
-        "compliance_level": compliance_level,
-        "source": source,
-        "actor": actor,
-    }
     record.launch_spec = spec
     connection.bind_run(record.run_id)
 
@@ -993,7 +1050,142 @@ def _scoped_children(context: Optional[Dict[str, Any]]) -> List[Any]:
 
 
 def get_child_runs(context: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The children this process's registry holds for the caller's conversation."""
     return [record.to_public_dict() for record in _scoped_children(context)]
+
+
+async def list_child_runs(
+    context: Optional[Dict[str, Any]], factory: Any = None
+) -> List[Dict[str, Any]]:
+    """The children of the caller's conversation; raises when the list would be partial."""
+    runs, partial = await list_child_runs_partial(context, factory)
+    if partial:
+        raise LaunchRefused(
+            "The sub-conversations could not be listed right now. Try again.", code="unavailable"
+        )
+    return runs
+
+
+async def list_child_runs_partial(
+    context: Optional[Dict[str, Any]], factory: Any = None
+) -> "tuple[List[Dict[str, Any]], bool]":
+    """``atlas_get_subagent_runs``: local children, then those only shared state knows.
+
+    Another replica's live children and children whose run records are gone
+    come from the shared run records and the stored conversations
+    (``shared_children.py``), under the same user-and-conversation scope.
+    Returns ``(runs, partial)``: when shared state cannot be read the local
+    children are still returned, flagged partial, so the caller can say the
+    list may be incomplete. With no local child to return it raises instead,
+    because an empty list would read as "no children".
+    """
+    from atlas.application.chat.runs.context import get_current_run
+    from atlas.application.chat.runs.shared_children import SharedStateUnavailable, shared_child_runs
+
+    local = _scoped_children(context)
+    runs = [record.to_public_dict() for record in local]
+    user_email = (context or {}).get("user_email")
+    current = get_current_run()
+    if not user_email or current is None:
+        return runs, False
+    try:
+        runs.extend(
+            await shared_child_runs(
+                user_email=user_email,
+                parent_conversation_id=current.conversation_id,
+                known_conversation_ids={record.conversation_id for record in local},
+                factory=factory,
+            )
+        )
+    except SharedStateUnavailable as error:
+        if not runs:
+            # A short list would read as "no such children".
+            raise LaunchRefused(
+                "The sub-conversations could not be listed right now. Try again.", code="unavailable"
+            ) from error
+        return runs, True
+    return runs, False
+
+
+_NOT_A_CHILD = "That run is not a sub-conversation of this conversation."
+
+
+async def _shared_child_result(
+    run_id: str, context: Optional[Dict[str, Any]], factory: Any
+) -> Dict[str, Any]:
+    """The result of a child the local registry does not hold (issue #1222)."""
+    from atlas.application.chat.runs.context import get_current_run
+    from atlas.application.chat.runs.shared_children import (
+        SEPARATE_REPLY_ERROR,
+        UNRECORDED_OUTCOME_ERROR,
+        SharedStateUnavailable,
+        find_shared_child,
+        read_stored_reply,
+    )
+
+    user_email = (context or {}).get("user_email")
+    current = get_current_run()
+    if not user_email or current is None:
+        raise LaunchRefused(_NOT_A_CHILD)
+    try:
+        found = await find_shared_child(
+            run_id,
+            user_email=user_email,
+            parent_conversation_id=current.conversation_id,
+            factory=factory,
+        )
+    except SharedStateUnavailable as error:
+        raise LaunchRefused(
+            "The sub-conversation could not be read right now. Try again.", code="unavailable"
+        ) from error
+    if found is None:
+        raise LaunchRefused(_NOT_A_CHILD)
+
+    view = found["view"]
+    conversation_id = found["conversation_id"]
+    outcome = found.get("outcome")
+    status = (view or {}).get("status") or outcome or "failed"
+    terminal = view is None or status in ("completed", "failed", "cancelled")
+    result: Dict[str, Any] = {
+        "run_id": (view or {}).get("run_id") or run_id,
+        "conversation_id": conversation_id,
+        "status": status,
+        "error": (view or {}).get("error") or (None if view or outcome else UNRECORDED_OUTCOME_ERROR),
+        "waiting_on": (view or {}).get("waiting_on"),
+        "result": None,
+        "result_status": "unavailable" if terminal else "pending",
+    }
+    # A stored child with no recorded outcome still has its last reply to
+    # give; it is reported ``failed`` so it is never taken for a success.
+    unrecorded = view is None and outcome is None
+    if not terminal or (status in ("failed", "cancelled") and not unrecorded):
+        return result
+
+    if view is not None:
+        # A launched run's reply is mirrored into its shared record when it
+        # completes; nothing else can say which run a transcript line answers.
+        reply = view.get("result")
+        if reply is None:
+            result["result_error"] = "This run's reply could not be captured."
+    else:
+        try:
+            reply = await read_stored_reply(
+                conversation_id, user_email, factory, single_run=found.get("by_run_id", False)
+            )
+        except SharedStateUnavailable as error:
+            logger.warning("Could not load result for run %s: %s", run_id, error)
+            result["result_status"] = "unreadable"
+            result["result_error"] = "The child result could not be read."
+            return result
+    if reply is None:
+        if view is None and found.get("by_run_id"):
+            result["result_error"] = SEPARATE_REPLY_ERROR
+        return result
+    if reply == "":
+        result["result_status"] = "empty"
+    else:
+        _set_result(result, reply)
+    return result
 
 
 async def get_child_result(
@@ -1004,7 +1196,7 @@ async def get_child_result(
     children = {record.run_id: record for record in _scoped_children(context)}
     record = children.get(run_id)
     if record is None:
-        raise LaunchRefused("That run is not a sub-conversation of this conversation.")
+        return await _shared_child_result(run_id, context, factory)
 
     result: Dict[str, Any] = {
         "run_id": record.run_id,
@@ -1098,9 +1290,18 @@ async def execute_observation_tool(
         arguments = {}
     try:
         if tool_name == GET_RUNS_TOOL_NAME:
-            payload = {"runs": get_child_runs(context)}
+            runs, partial = await list_child_runs_partial(context, (context or {}).get("factory"))
+            payload = {"runs": runs}
+            if partial:
+                payload["partial"] = True
+                payload["warning"] = (
+                    "Shared state could not be read, so children launched elsewhere "
+                    "or earlier may be missing from this list. Try again."
+                )
         elif tool_name == RESULT_TOOL_NAME:
-            payload = await get_child_result(arguments.get("run_id"), context)
+            payload = await get_child_result(
+                arguments.get("run_id"), context, (context or {}).get("factory")
+            )
         else:
             raise LaunchRefused("Unknown sub-conversation observation tool.")
     except LaunchRefused as error:
@@ -1127,7 +1328,7 @@ async def execute_observation_tool(
 
 
 async def execute_launch_tool(tool_call: Any, context: Optional[Dict[str, Any]]) -> ToolResult:
-    """``atlas_launch`` as the tool manager calls it.
+    """``atlas_launch_subagent`` as the tool manager calls it.
 
     A refusal comes back as an unsuccessful ``ToolResult`` rather than an
     exception: the model is mid-loop and can act on "no workspace by that
@@ -1153,7 +1354,7 @@ async def execute_launch_tool(tool_call: Any, context: Optional[Dict[str, Any]])
             error=str(e),
         )
     except Exception as e:  # pragma: no cover - defensive
-        logger.error("atlas_launch failed unexpectedly: %s", e, exc_info=True)
+        logger.error("atlas_launch_subagent failed unexpectedly: %s", e, exc_info=True)
         message = "The sub-conversation could not be started due to an internal error."
         return ToolResult(
             tool_call_id=getattr(tool_call, "id", None),
@@ -1169,8 +1370,8 @@ async def execute_launch_tool(tool_call: Any, context: Optional[Dict[str, Any]])
         "for it. Its transcript is a separate conversation in the user's "
         "history.\n"
         + (
-            "It will pause for approval on these tools until the user opens "
-            f"that conversation: {', '.join(handle['tools_needing_approval'])}.\n"
+            "Only these tools will pause for approval until the user opens "
+            f"that conversation (its other tools run without asking): {', '.join(handle['tools_needing_approval'])}.\n"
             if handle["tools_needing_approval"]
             else ""
         )

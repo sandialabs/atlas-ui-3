@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Last updated: 2026-10-25
+Last updated: 2026-12-05
 
 This project is developed for the U.S. Department of Energy (DOE). Operational security (OPSEC) requirements apply to all project artifacts -- see the Security section for details. Note: `AGENTS.md` is an industry-standard configuration format recognized by all major AI coding agents. The filename itself is not an OPSEC violation.
 
@@ -195,6 +195,49 @@ frontend/src/
 
 **RAG Activation vs Selection**: Data sources are only sent to backend when RAG is explicitly activated (`ragEnabled` toggle or one or more selected sources). Selecting sources only marks availability.
 
+## UI Design Principles
+
+These principles apply to all new or changed frontend work. You do not need to rewrite existing components just to follow them.
+
+### Consistent Interaction Patterns and Progressive Disclosure
+
+The same type of interaction should work the same way throughout ATLAS. If a user learns how something works in one place, they should be able to apply that knowledge of how it works to the rest of the application.
+
+- Use the same pattern for menus, selectors, popovers, dialogs and information panels.
+- Keep the main interface simple and show additional details only when the user asks for them.
+- If a menu item needs more information, use the same information affordance everywhere, such as an `(i)` icon.
+- Show additional information the same way for tools, models, personas, prompts, and any other selectable item.
+- Add an `(i)` icon only if the description is longer than one line. Short, obvious items do not need one.
+
+For example: if the tools panel or menu shows a description behind an `(i)` icon, the model selector and the prompt selector should do the same. One should not use a floating box while another shows a paragraph on the screen.
+
+Principle: Consistency is more important than optimizing each screen separately. Therefore, extra complexity should appear when it is needed, not for all users all the time.
+
+### One Concept, One Interaction
+
+When the same concept appears in several places, it should use the same interaction and, ideally, the same shared component.
+
+- Before building something new, check `frontend/src/components/` and `frontend/src/hooks/` in case something already does the job.
+- Keep selection, search, filtering, disabled states, keyboard navigation, and access to additional information the same across the application.
+- Create a new interaction pattern only when the existing ones cannot reasonably cover the need.
+- If you make an intentional exception, explain it in the PR description and in a comment next to the component.
+
+Examples: tool selectors should behave the same wherever the user chooses tools. Entering per-user LLM keys already reuses `TokenInputModal` instead of a separate dialog. Periodic checks already go through `usePollingWithBackoff` instead of a different timer in each feature.
+
+Principle: Learn an interaction once and use it everywhere.
+
+### Conversation Over Instructions and Configuration
+
+**The chat interface should prioritize conversation over instructions and configuration.** Avoid persistent instructional text, redundant labels, and secondary configuration controls that unnecessarily compete with the conversation. Prefer contextual help, tooltips, and progressive disclosure where appropriate.
+
+For example, the composer no longer shows a persistent "Press Shift + Enter for new line" hint (issue #1270); the shortcut still works.
+
+### Agent Scope, Actions, and Authority Stay Visible
+
+**Clearly communicating the scope, actions, and authority of AI agents is critical for national security applications.** The interface must enable users to understand what an agent is authorized to do, what tools and resources it can access, what actions it is taking or has taken, and when human approval is required. Security-relevant information, data classification, approval state, and meaningful changes in agent permissions must remain clear and discoverable. UI simplification must not come at the expense of transparency, accountability, or informed human oversight.
+
+Distinguish between unnecessary interface clutter and information essential to understanding and controlling agent behavior.
+
 ## Configuration
 
 ### Config Files
@@ -212,6 +255,7 @@ frontend/src/
 - `FEATURE_COMPLIANCE_LEVELS_ENABLED` - Compliance level enforcement
 - `FEATURE_COMPLIANCE_LEVEL_REQUIRED` - Require a concrete compliance level per turn (no "All Levels"); `COMPLIANCE_DEFAULT_LEVEL` picks the starting level
 - `FEATURE_AGENT_MODE_AVAILABLE` - Agent mode UI toggle
+- `FEATURE_AUDIO_STT_ENABLED` / `FEATURE_AUDIO_TTS_ENABLED` - Dictation and read-aloud over OpenAI-compatible audio endpoints (`AUDIO_STT_*` / `AUDIO_TTS_*`; independent of the chat models; see `docs/admin/audio-stt-tts.md`)
 - `VITE_FEATURE_ANIMATED_LOGO` - Animated logo (build-time Vite flag; must also be added to `Dockerfile` ARG and `test_docker_env_sync.py` exclusion list)
 - `VITE_FEATURE_RAG_CITATIONS` - Perplexity-style inline citations & collapsible Sources section for RAG responses (build-time Vite flag; defaults to `false`; must also be added to `Dockerfile` ARG and `test_docker_env_sync.py` exclusion list)
 - `FEATURE_RETRO_THEMES_ENABLED` - Retro Design System theme gallery in Settings (run-time; defaults to `false`; a saved retro theme falls back to its Light/Dark base mode when off)
@@ -236,7 +280,12 @@ Models can set `api_key_source: "globus"` with a `globus_scope` field. The Globu
   `atlas_canvas` is always available, and the server is pinned to the top of the tools panel.
   Defined in `atlas/modules/mcp_tools/atlas_server.py` / `frontend/src/constants/atlasTools.js`;
   pre-#855 names (`canvas_canvas`, `atlas_agent_sleep`, `atlas_rag_query`,
-  `atlas_rag_discover_data_sources`) still resolve
+  `atlas_rag_discover_data_sources`) still resolve. With sub-conversations enabled it also exposes the
+  subagent tools (`atlas_launch_subagent`, `atlas_get_subagent_runs`, `atlas_get_subagent_result`,
+  `atlas_follow_up_subagent`, `atlas_discover_subagent_options`); their pre-#1141 names
+  (`atlas_launch`, `atlas_get_runs`, `atlas_result`, `atlas_follow_up`,
+  `atlas_discover_launch_options`) are deprecated aliases in `DEPRECATED_TOOL_ALIASES` and must
+  keep resolving
 
 ### RAG Over MCP
 - Expected tools: `rag_discover_resources`, `rag_get_raw_results`, optional `rag_get_synthesized_results`
@@ -265,6 +314,7 @@ When enabled: `/api/config` includes model/server `compliance_level` and effecti
 - `/api/config/shell` - Lightweight config for fast startup
 - `/api/compliance-levels` - Compliance level definitions
 - `/api/feedback` - Submit (POST) and view (GET, admin) feedback
+- `/api/audio/transcriptions`, `/api/audio/speech` - Dictation (multipart audio in, text out) and read-aloud (JSON text in, audio out); 404 unless the capability is enabled
 - `/api/conversations/export` - Download all conversations as JSON
 - `/admin/*` - Configs and logs (admin group required)
 
@@ -297,6 +347,24 @@ For operational security, AI coding agents must never indicate which LLM or prov
 
 ### Auth Assumption
 In production, reverse proxy injects `X-User-Email` (after stripping client headers); dev falls back to test user.
+
+### Self-Contained Assets and Controlled Outbound Connectivity
+
+ATLAS runs in security-sensitive environments and must work in restricted or disconnected (air-gapped) deployments. Outbound requests can expose internal metadata or user activity, and they fail when the network is closed. ATLAS is therefore self-contained by default and must not make unapproved outbound requests to third-party services from either the frontend or the backend.
+
+All application dependencies and static assets -- including frontend themes, fonts, icons, JavaScript, CSS and images -- must be bundled with or hosted by ATLAS. This applies to both frontend and backend development.
+
+**Frontend:**
+- Do not load anything from an external CDN: no remote fonts, icons, stylesheets or scripts. Package the asset or serve it from ATLAS.
+- Do not add analytics, telemetry, or automatic requests to third-party APIs from the browser.
+- Same-origin requests to ATLAS and links the user chooses to open are not prohibited.
+
+**Backend:**
+- Do not introduce implicit outbound calls or unapproved third-party runtime dependencies.
+- External integrations such as model gateways, identity providers and MCP servers are allowed only when the deployment administrator explicitly configures and authorizes them, and they must respect the egress controls of the deployment.
+- Application startup and core functionality must not require an external network connection.
+
+Principle: Self-contained by default; external connectivity only when it is explicitly configured and authorized.
 
 ## Extend by Example
 
@@ -435,6 +503,8 @@ A PR that touches any of the following must run it and paste the pytest summary 
 - `atlas/application/chat/runs/` (run registry, launcher, execution state, external/API runs)
 - `atlas/infrastructure/redis/`, `atlas/infrastructure/sessions/`
 - run admission, cancel, steering or tool-approval paths (`atlas/application/chat/service.py`, `approval_manager.py`, `elicitation_manager.py`, `atlas/routes/agent_run_routes.py`, the run handling in `atlas/main.py`)
+
+Coordination code records its states through `atlas/core/coordination_metrics.py` (`coordination_metrics().record_event(CoordinationEvent.X, ...)`, terminal runs with an `EndReason`), not ad-hoc log lines, so operators see every replica's events in one `[COORD]` format and in `/admin/coordination/metrics` (issue #1129, `docs/admin/multi-replica-observability.md`). Names for leases, orphan detection, fencing and command routing are already reserved there.
 
 The run must end with no failures. Tests marked `xfail(strict=True)` describe #1128 acceptance criteria not met yet; a PR that meets one gets an XPASS, which fails the run, and removes that marker in the same PR (and lowers `EXPECTED_GAPS` in `test/pr-validation/test_pr1146_multireplica_harness.sh`). Infrastructure that fails to come up fails the run; it is never a skip.
 

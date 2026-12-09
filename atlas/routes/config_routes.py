@@ -1,7 +1,7 @@
 """Configuration API routes."""
 
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends
 
@@ -10,6 +10,7 @@ from atlas.core.compliance import declared_classifications
 from atlas.core.log_sanitizer import get_current_user, sanitize_for_logging
 from atlas.core.model_access import is_model_allowed
 from atlas.infrastructure.app_factory import app_factory
+from atlas.modules.audio.audio_config import public_audio_config
 from atlas.modules.config.models import qualified_tool_name
 from atlas.modules.config.settings import configured_agent_max_steps, context_compaction_config
 from atlas.modules.help.help_config import resolve_help_config
@@ -23,6 +24,7 @@ from atlas.modules.mcp_tools.atlas_server import (
     LAUNCH_GATED_TOOL_NAMES,
     SEARCH_TOOL_NAME,
     launch_tool_enabled,
+    normalize_tool_name,
     search_tools_enabled,
 )
 from atlas.modules.mcp_tools.atlas_server import (
@@ -30,7 +32,7 @@ from atlas.modules.mcp_tools.atlas_server import (
 )
 from atlas.modules.mcp_tools.sleep_tool import sleep_tool_enabled
 from atlas.routes.files_routes import get_file_upload_limit_config
-from atlas.routes.litellm_gateway_routes import build_gateway_summaries
+from atlas.routes.litellm_gateway_routes import build_gateway_summaries, model_picker_config
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +67,11 @@ def _search_config_paths(config_manager, filename):
 
 
 def _atlas_tools_info(
-    *, sleep_enabled: bool, search_enabled: bool, launch_enabled: bool = False
+    *,
+    sleep_enabled: bool,
+    search_enabled: bool,
+    launch_enabled: bool = False,
+    all_classifications: Optional[List[str]] = None,
 ) -> dict:
     """Build the consolidated built-in ``atlas`` server entry for the tools panel.
 
@@ -73,6 +79,9 @@ def _atlas_tools_info(
     pseudo-servers (#855).
     They are one server now; the gated ones simply drop out of the tool list
     when their feature is off, rather than the whole server disappearing.
+
+    ``all_classifications`` is every configured compliance level name, passed
+    only when compliance levels are enabled.
     """
     tool_names = []
     tools_detailed = []
@@ -101,17 +110,40 @@ def _atlas_tools_info(
         "author": "Atlas",
         "short_description": "Built-in ATLAS tools",
         "help_email": "",
-        # The tools-panel compliance filter hides any server with a falsy
-        # compliance_level once a compliance level is selected (strict mode).
-        # Mark the built-in server "Public" for clients that filter on it; the
-        # web UI exempts this server from the filter outright, since Public is
-        # not in the allowlist of the stricter levels. The RAG
-        # *sources* search reads are still compliance-filtered independently in
-        # the RAG panel and at query time, so this does not widen data access.
-        "compliance_level": "Public",
+        # The built-in server runs in-process and is exempt from the
+        # classification policy on both sides (the turn check skips ``atlas_*``
+        # tools; the web UI never filters this server out). Say so instead of
+        # pinning it to one level (issue #1261): it is permitted under every
+        # configured classification. The RAG *sources* that search reads are
+        # still compliance-filtered on their own in the RAG panel and at query
+        # time, so this does not widen data access.
+        "all_data_classifications": True,
+        "compliance_level": None,
+        "allowed_data_classifications": (
+            list(all_classifications) if all_classifications is not None else None
+        ),
         "auth_type": "none",
         "auth_required": False,
     }
+
+
+def _all_compliance_level_names(app_settings: Any) -> Optional[List[str]]:
+    """Every configured compliance level, or None when there is no list to give.
+
+    None when levels are disabled, when none are defined, or when they cannot
+    be loaded. Clients read ``all_data_classifications`` first; this list is
+    only an enumeration of it, so an empty list must not stand in for "no
+    classification permitted".
+    """
+    if not app_settings.feature_compliance_levels_enabled:
+        return None
+    try:
+        from atlas.core.compliance import get_compliance_manager
+        levels = list(get_compliance_manager().get_all_levels() or [])
+    except Exception as e:  # never let level loading break the config payload
+        logger.warning("Could not load compliance levels for the atlas server: %s", e)
+        return None
+    return levels or None
 
 
 def _add_classification_fields(model_info: Dict[str, Any], model_config: Any) -> None:
@@ -216,6 +248,8 @@ async def get_config_shell(
         "app_name": app_settings.app_name,
         "models": models_list,
         "llm_gateways": await build_gateway_summaries(llm_config, current_user, app_settings),
+        # llmconfig.yml: picker section order and the configured starting model.
+        **(await model_picker_config(llm_config, current_user)),
         "user": current_user,
         "is_in_admin_group": await is_user_in_group(current_user, app_settings.admin_group),
 "agent_mode_available": app_settings.agent_mode_available,
@@ -234,6 +268,7 @@ async def get_config_shell(
             "chat_history_storage": _get_chat_history_storage_label(app_settings) if app_settings.feature_chat_history_enabled else None,
             "chat_history_save_modes": ["none", "local", "server"] if app_settings.feature_chat_history_enabled else [],
             "custom_prompts": app_settings.custom_prompts_effective,
+            "prompt_library": app_settings.prompt_library_effective,
             "compliance_levels": app_settings.feature_compliance_levels_enabled,
             "compliance_level_required": app_settings.compliance_level_required_effective,
             "splash_screen": app_settings.feature_splash_screen_enabled,
@@ -256,6 +291,10 @@ async def get_config_shell(
         },
         "file_upload": get_file_upload_limit_config(),
         "file_extraction": _get_file_extraction_config(config_manager),
+        # Dictation and read-aloud (issue #1251): per-user availability, the
+        # admin's default button visibility and the limits. No endpoint
+        # address, model, voice or credential.
+        "audio": await public_audio_config(app_settings, current_user),
     }
 
 
@@ -359,6 +398,7 @@ async def get_config(
                     sleep_enabled=atlas_sleep_enabled,
                     search_enabled=atlas_search_enabled,
                     launch_enabled=atlas_launch_enabled,
+                    all_classifications=_all_compliance_level_names(app_settings),
                 ))
             else:
                 # Config comes from mcp.json rather than the discovery result,
@@ -513,16 +553,24 @@ async def get_config(
 
     # Only include approval settings for tools the user has access to
     for tool_name, approval_config in tool_approvals_config.tools.items():
-        if tool_name in authorized_tool_names:
-            filtered_tool_approvals[tool_name] = {
-                "require_approval": approval_config.require_approval,
-                "allow_edit": approval_config.allow_edit
-            }
+        # A rule written under a built-in's retired name (``atlas_launch``) is
+        # reported under the name the client now lists the tool by (#1141).
+        listed_name = normalize_tool_name(tool_name)
+        if listed_name in authorized_tool_names:
+            entry = filtered_tool_approvals.setdefault(listed_name, {
+                "require_approval": False,
+                "allow_edit": approval_config.allow_edit,
+            })
+            entry["require_approval"] = bool(
+                entry["require_approval"] or approval_config.require_approval
+            )
 
     return {
         "app_name": app_settings.app_name,
         "models": models_list,
         "llm_gateways": await build_gateway_summaries(llm_config, current_user, app_settings),
+        # llmconfig.yml: picker section order and the configured starting model.
+        **(await model_picker_config(llm_config, current_user)),
         "tools": tools_info,  # Only authorized servers are included
         "prompts": prompts_info,  # Available prompts from authorized servers
         "data_sources": rag_data_sources,  # RAG data sources for the user
@@ -555,6 +603,7 @@ async def get_config(
             "chat_history_storage": _get_chat_history_storage_label(app_settings) if app_settings.feature_chat_history_enabled else None,
             "chat_history_save_modes": ["none", "local", "server"] if app_settings.feature_chat_history_enabled else [],
             "custom_prompts": app_settings.custom_prompts_effective,
+            "prompt_library": app_settings.prompt_library_effective,
             "compliance_levels": app_settings.feature_compliance_levels_enabled,
             "compliance_level_required": app_settings.compliance_level_required_effective,
             "splash_screen": app_settings.feature_splash_screen_enabled,
@@ -576,7 +625,8 @@ async def get_config(
             "atlas_builtin_tools": list(ATLAS_TOOL_NAMES),
         },
         "file_upload": get_file_upload_limit_config(),
-        "file_extraction": _get_file_extraction_config(config_manager)
+        "file_extraction": _get_file_extraction_config(config_manager),
+        "audio": await public_audio_config(app_settings, current_user),
     }
 
 

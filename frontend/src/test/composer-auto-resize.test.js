@@ -130,7 +130,7 @@ describe('autoResizeComposer', () => {
   })
 
   it('exposes the height cap it defaults to', () => {
-    expect(COMPOSER_MAX_HEIGHT).toBe(128)
+    expect(COMPOSER_MAX_HEIGHT).toBe(240)
     const { container, textarea } = makeHarness({ lines: 40 })
     expect(autoResizeComposer(textarea, container)).toBe(COMPOSER_MAX_HEIGHT + 'px')
   })

@@ -33,12 +33,16 @@ del _Path, _dotenv_values, _dotenv_loading_disabled, _env_path, _env_values, _su
 # Standard imports follow - must come after LiteLLM logging suppression above
 # ruff: noqa: E402
 import asyncio
+import contextvars
 import json
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional, TypeVar
+from typing import Any, Dict, List, Optional, TypeVar
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
@@ -47,7 +51,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.websockets import WebSocketState
 
-from atlas.application.chat.agent.steering import SteeringChannel, should_steer
+from atlas.application.chat.agent.steering import SteeringChannel
 from atlas.application.chat.runs import (
     ConcurrencyLimitError,
     ConversationBusyError,
@@ -58,8 +62,14 @@ from atlas.application.chat.runs import (
 from atlas.application.chat.runs.admission import (
     admit_run,
     apply_run_limit,
-    shut_down_live_runs,
     stop_lease_heartbeat,
+)
+from atlas.application.chat.runs.commands import (
+    nudge_approval,
+    set_auto_approve,
+    steer_addressed_run,
+    steer_retry_for_named_run,
+    stop_addressed_run,
 )
 from atlas.application.chat.runs.context import set_current_run, tag_event
 from atlas.application.chat.runs.coordination import (
@@ -70,6 +80,12 @@ from atlas.application.chat.runs.eligibility import (
     turn_is_eligible_for_background_run,
     turn_is_off_record,
 )
+from atlas.application.chat.runs.registry import (
+    STEER_QUEUE_FULL,
+    STEER_QUEUED,
+    busy_message_for,
+)
+from atlas.application.chat.runs.remote_run_frames import steer_finished_frame
 from atlas.application.chat.service import UNSET, DownloadError
 from atlas.core.auth import resolve_user_from_auth_header_async
 from atlas.core.auth_mode import validate_auth_modes
@@ -89,6 +105,7 @@ from atlas.core.websocket_origin import origin_is_allowed, parse_allowed_hosts
 
 # Import domain errors
 from atlas.domain.conversation_classification import ERROR_CODE as CONVERSATION_CLASSIFICATION_ERROR
+from atlas.domain.conversation_prompt_pin import PromptPinConflictError, public_pin_fields
 from atlas.domain.errors import (
     AuthorizationError,
     ContextWindowExceededError,
@@ -105,6 +122,11 @@ from atlas.domain.errors import (
 
 # Import from atlas.infrastructure
 from atlas.infrastructure.app_factory import app_factory
+from atlas.infrastructure.replica_lifecycle import (
+    coordination_tick,
+    interrupt_runs_for_shutdown,
+    on_replica_started,
+)
 from atlas.infrastructure.sessions.codec import decode_session, encode_session
 from atlas.infrastructure.transport.websocket_connection_adapter import WebSocketConnectionAdapter
 from atlas.modules.config.settings import agent_mode_available, warn_removed_agent_portal_settings
@@ -112,11 +134,13 @@ from atlas.modules.file_storage.manager import FileManager
 from atlas.modules.help.help_config import report_help_config_problem, resolve_help_config
 from atlas.routes.admin_routes import admin_router
 from atlas.routes.agent_run_routes import router as agent_run_router
+from atlas.routes.audio_routes import audio_router
 
 # Import essential routes
 from atlas.routes.capture_routes import capture_router
 from atlas.routes.config_routes import router as config_router
 from atlas.routes.conversation_routes import router as conversation_router
+from atlas.routes.coordination_routes import coordination_router
 from atlas.routes.feedback_routes import feedback_router
 from atlas.routes.files_routes import (
     find_oversized_inline_file,
@@ -130,12 +154,15 @@ from atlas.routes.globus_auth_routes import api_router as globus_api_router
 from atlas.routes.globus_auth_routes import browser_router as globus_browser_router
 from atlas.routes.health_routes import router as health_router
 from atlas.routes.help_routes import router as help_router
+from atlas.routes.litellm_gateway_routes import default_model_router as llm_default_model_router
 from atlas.routes.litellm_gateway_routes import router as litellm_gateway_router
 from atlas.routes.llm_auth_routes import router as llm_auth_router
 from atlas.routes.mcp_auth_routes import router as mcp_auth_router
 from atlas.routes.oidc_auth_routes import api_router as oidc_api_router
 from atlas.routes.oidc_auth_routes import browser_router as oidc_browser_router
 from atlas.routes.persona_routes import router as persona_router
+from atlas.routes.prompt_library_routes import router as prompt_library_router
+from atlas.routes.session_check_routes import router as session_check_router
 from atlas.routes.suggestion_routes import suggestion_router
 from atlas.routes.telemetry_routes import telemetry_router
 from atlas.routes.user_prompt_routes import router as user_prompt_router
@@ -229,7 +256,7 @@ def _stream_replay_frame(record) -> Optional[Dict[str, Any]]:
     would put bookkeeping into its hot path -- so the race is accepted rather
     than papered over with a replay cursor (issue #760 owns live re-attach).
     """
-    if record is None:
+    if record is None or record.off_record:
         return None
     text = record.stream.text()
     if not text:
@@ -684,35 +711,96 @@ async def _release_finished_run(
         logger.debug("Error releasing MCP sessions for run %s: %s", run_id, e)
 
 
-def _cancel_addressed_run(run_registry, user_email: str, data: dict) -> bool:
-    """Cancel the run a stop frame names, if it names one.
+# Seconds to wait for a cancelled plain turn to unwind.
+SUPERSEDED_TURN_CANCEL_TIMEOUT = 5.0
 
-    Resolution order is ``run_id`` first, then ``conversation_id``: the id is
-    unambiguous, while the conversation is what an older or simpler client
-    knows. Both go through the registry's ownership check, so a stop frame can
-    only ever reach the sender's own run.
 
-    Returns whether the frame *addressed a tracked run at all* -- not whether
-    the cancel took effect. The caller uses this to decide whether to fall back
-    to cancelling the connection's untracked task, and those are different
-    questions: a stale stop frame naming a run that already finished addressed
-    a run, and must not be allowed to cancel an unrelated untracked turn that
-    happens to be in flight on this socket.
+@dataclass
+class _ConnectionWork:
+    """Work that belongs to this socket's own session rather than to a run.
+
+    A manual compaction rewrites the connection session's history. The tasks of
+    plain turns are kept here too, because a Stop marks the run terminal and
+    drops the registry's reference to its task while the task is still
+    committing the interrupted turn; reset and compaction must still wait for
+    it. ``stragglers`` are the ones a bounded wait gave up on.
     """
-    addressed_run_id = data.get("run_id")
-    record = run_registry.get_for_user(addressed_run_id, user_email)
-    if record is None:
-        record = run_registry.active_for_conversation(
-            data.get("conversation_id"), user_email
-        )
-    if record is None:
-        # A frame naming a run id we cannot resolve still addressed a run (it
-        # is terminal, reaped, or another user's). Treat it as addressed so the
-        # untracked fallback stays reserved for clients that name nothing.
-        return bool(addressed_run_id)
-    logger.info("Cancelling run %s on user request", record.run_id)
-    run_registry.cancel(record.run_id, user_email)
+
+    compaction: Optional["asyncio.Task"] = None
+    turns: List["asyncio.Task"] = field(default_factory=list)
+    stragglers: List["asyncio.Task"] = field(default_factory=list)
+
+    def track(self, task: "asyncio.Task") -> None:
+        self.turns = [t for t in self.turns if not t.done()]
+        self.turns.append(task)
+
+    def live_turns(self) -> List["asyncio.Task"]:
+        self.turns = [t for t in self.turns if not t.done()]
+        return list(self.turns)
+
+    def compacting(self) -> bool:
+        return self.compaction is not None and not self.compaction.done()
+
+    def cancel_stragglers(self) -> int:
+        """Cancel cancelled turns that did not unwind in time; drop finished ones."""
+        self.stragglers = [t for t in self.stragglers if not t.done()]
+        for task in self.stragglers:
+            task.cancel()
+        return len(self.stragglers)
+
+    def busy(self) -> bool:
+        return self.compacting() or bool(self.live_turns())
+
+
+async def _cancel_connection_turns(registry, session_id, user_email, work, *, include_compaction=False) -> bool:
+    """Cancel the plain turns running on this connection's session, and wait.
+
+    Two turns must not share one session: a chat frame for another conversation
+    used to start beside the running one, leaving it executing with nothing
+    pointing at it. Cancel it and wait for it to unwind so its session hold is
+    released before the new turn opens one. This includes a turn a Stop already
+    cancelled but that is still committing. Runs with their own session are
+    never touched, so a background run in another conversation keeps going.
+
+    Returns True when a turn was running or still unwinding.
+    """
+    work.cancel_stragglers()
+    for record in registry.active_bound_to(session_id):
+        registry.cancel(record.run_id, user_email)
+    tasks = work.live_turns()
+    for task in tasks:
+        task.cancel()
+    if include_compaction and work.compacting():
+        work.compaction.cancel()
+        tasks.append(work.compaction)
+    if not tasks:
+        return False
+    # ``wait`` reports completion without re-raising the task's own
+    # CancelledError into this coroutine. Bounded: a tool that resists
+    # cancellation must not hold this connection's receive loop, and with
+    # it every later chat, Stop and approval frame.
+    _done, pending = await asyncio.wait(tasks, timeout=SUPERSEDED_TURN_CANCEL_TIMEOUT)
+    if pending:
+        # Keep them reachable: Stop, reset and the disconnect cleanup cancel
+        # them again, so a late unwinding is still driven by this connection.
+        logger.warning("A cancelled turn did not unwind within %ss; continuing", SUPERSEDED_TURN_CANCEL_TIMEOUT)
+        work.stragglers.extend(pending)
     return True
+
+
+async def _connection_conversation_id(chat_service, session_id) -> str:
+    """The conversation a turn without an id runs in: the one its session holds.
+
+    ``handle_chat_message`` binds the same value, so the run and the saved
+    conversation are keyed by one id. A session that has none yet is keyed by
+    its own id, as the service does.
+    """
+    try:
+        session = await chat_service.session_repository.get(session_id)
+        current = session.context.get("conversation_id") if session else None
+    except Exception:
+        current = None
+    return current if isinstance(current, str) and current else str(session_id)
 
 
 def _conversation_access_error(chat_service, conversation_id, user_email):
@@ -874,12 +962,122 @@ async def _persist_session(chat_service, session) -> None:
         await persist(session)
 
 
+def _usable_request_id(data):
+    """The client's navigation ``request_id`` when it is a short string, else None."""
+    request_id = data.get("request_id") if isinstance(data, dict) else None
+    if isinstance(request_id, str) and 0 < len(request_id) <= 64:
+        return request_id
+    return None
+
+
+def _echo_request_id(data, response) -> None:
+    """Copy the client's ``request_id`` onto the reply to a navigation frame.
+
+    ``reset_session`` and ``restore_conversation`` are answered with
+    ``session_reset`` / ``conversation_restored``, or an ``error`` that names
+    nothing. A client that holds such a frame until it is acknowledged (issue
+    #1223) sends a ``request_id`` and matches the reply by it. Absent or
+    oversized ids are not echoed, so older clients see no change.
+    """
+    request_id = _usable_request_id(data)
+    if request_id is not None and isinstance(response, dict):
+        response["request_id"] = request_id
+
+
 # Marks a tracked run's own session, which belongs to the run rather than to a
 # connection and so can never be resumed by one.
 _RUN_SESSION_MARKER = "tracked_run_session"
 
 # Query parameter a reconnecting client uses to name its previous session.
 RESUME_SESSION_PARAM = "resume_session"
+
+
+# How long the resume waits for the conversation store to say whether the
+# conversation a session carries is stored. A store that does not answer counts
+# as "stored" (fail closed).
+_STORE_LOOKUP_TIMEOUT_SECONDS = 5.0
+# The lookup runs on its own small pool, not the loop's default executor: a
+# lookup that outlives its wait keeps its thread (and pooled connection), so a
+# store that hangs parks at most this many per process and does not stall other
+# ``to_thread`` work. The pool lives as long as the process and is deliberately
+# never shut down.
+_STORE_LOOKUP_MAX_THREADS = 4
+_STORE_LOOKUP_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_STORE_LOOKUP_MAX_THREADS, thread_name_prefix="atlas-resume-lookup"
+)
+# Lookups running or queued. A lookup past this limit is not submitted and is
+# answered fail closed, so reconnects against a hung store cannot pile up work.
+_STORE_LOOKUP_MAX_PENDING = 64
+_store_lookups_pending = 0
+_store_lookups_pending_lock = threading.Lock()
+
+
+def _admit_store_lookup() -> bool:
+    global _store_lookups_pending
+    with _store_lookups_pending_lock:
+        if _store_lookups_pending >= _STORE_LOOKUP_MAX_PENDING:
+            return False
+        _store_lookups_pending += 1
+        return True
+
+
+def _run_admitted_store_lookup(lookup, conversation_id, deadline) -> bool:
+    global _store_lookups_pending
+    try:
+        if time.monotonic() >= deadline:
+            # Its caller stopped waiting while it was queued: skip the query.
+            return True
+        return lookup(conversation_id) is not None
+    except Exception:
+        logger.warning("Could not check whether a resumed conversation is stored", exc_info=True)
+        return True
+    finally:
+        with _store_lookups_pending_lock:
+            _store_lookups_pending -= 1
+
+
+async def _conversation_may_be_stored(chat_service, conversation_id) -> bool:
+    """Whether writing into ``conversation_id`` could overwrite a stored record.
+
+    Answered fail closed. False only when there is nothing to overwrite: no
+    conversation store at all, or a store that answers and has no record. A
+    record of any owner, a failing lookup and a store that cannot answer
+    ownership questions all count as "may be stored". Failing closed is cheap:
+    the only effect is that the resumed session's next chat starts in a fresh
+    conversation, while a wrong "not stored" risks saving over a real one.
+    """
+    repository = getattr(chat_service, "conversation_repository", None)
+    if repository is None or not conversation_id:
+        return False
+    lookup = getattr(repository, "get_conversation_owner", None)
+    if not callable(lookup):
+        return True
+    if not _admit_store_lookup():
+        logger.warning("Too many resumed-conversation checks are waiting on the store; assuming it is stored")
+        return True
+    try:
+        # Synchronous store query: keep it off the event loop, and do not let a
+        # hung store hold the handshake (the thread itself cannot be cancelled).
+        # Shielded so a lookup whose caller timed out keeps its place in the
+        # pending count until it leaves the pool.
+        lookup_done = asyncio.get_running_loop().run_in_executor(
+            _STORE_LOOKUP_EXECUTOR,
+            contextvars.copy_context().run,
+            _run_admitted_store_lookup,
+            lookup,
+            str(conversation_id),
+            time.monotonic() + _STORE_LOOKUP_TIMEOUT_SECONDS,
+        )
+        return await asyncio.wait_for(asyncio.shield(lookup_done), _STORE_LOOKUP_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("Checking whether a resumed conversation is stored timed out; assuming it is")
+        return True
+    except Exception:
+        # The place is not given back here: a submission can fail after the
+        # lookup is queued, and the worker that takes it gives the place back.
+        # One that fails before queuing (pool shut down, at process exit) keeps it.
+        logger.warning("Could not start checking whether a resumed conversation is stored", exc_info=True)
+        return True
 
 
 async def _resume_connection_session(chat_service, requested, user_email):
@@ -937,6 +1135,25 @@ async def _resume_connection_session(chat_service, requested, user_email):
     session = decode_session(encode_session(session), session.store_version)
     session.active = True
     session.connection_owner = chat_service.connection_id
+    # Issue #1217: the client may have started a new chat while it was
+    # disconnected, and its reset_session frame went nowhere. The session
+    # still names the conversation the previous connection was in, so decide
+    # here, once, that the next chat is a new conversation. A client that is
+    # continuing the old one names it on its frames and is hydrated from the
+    # store as always. The decision is part of the adopted snapshot: there is
+    # no per-frame state to arm, consume or lose on a refused or failed frame.
+    carried_conversation = session.context.get("conversation_id")
+    if await _conversation_may_be_stored(chat_service, carried_conversation):
+        new_conversation = chat_service.rebind_to_new_conversation(session)
+        # A tracked run of the abandoned conversation may still be going; its
+        # artifacts must not come home to the new one (as for New Chat).
+        forget_run_conversations(session)
+        logger.info(
+            "Resumed session %s: rebound from conversation %s to new conversation %s",
+            sanitize_for_logging(str(session_id)),
+            sanitize_for_logging(str(carried_conversation)),
+            sanitize_for_logging(new_conversation),
+        )
     if not await chat_service.persist_session(session, adopt=True):
         return None
     chat_service.restore_connection_state(session)
@@ -1154,25 +1371,29 @@ async def cleanup_disconnected_session(
     chat_service,
     session_id,
     user_email,
-    active_chat_task,
+    work,
     connection_run_ids=None,
 ):
     """Tear down a session whose websocket has closed.
 
-    Cancels the in-flight *untracked* turn before releasing resources: without
-    this the background chat task keeps streaming tokens, calling tools and
-    holding MCP sessions against a session that end_session() is about to tear
-    down -- work nobody can receive.  Mirrors the stop_streaming/reset_session
-    paths.
+    Cancels the plain turns running on this socket's session before releasing
+    resources: without this the background chat task keeps streaming tokens,
+    calling tools and holding MCP sessions against a session that end_session()
+    is about to tear down -- work nobody can receive.  Mirrors the
+    stop_streaming/reset_session paths.
 
-    Tracked runs (issue #884) are the deliberate exception. A run owns its own
-    Session, its own conversation and its own MCP sessions, and it is not owned
-    by this socket: closing the tab must not stop the agent. Those runs are
-    marked detached and left executing, and this function must not release
-    resources belonging to a conversation one of them still owns -- otherwise
-    the run would keep going with its MCP clients pulled out from under it.
+    Runs with their own session (issue #884) are the deliberate exception. A
+    run owns its own Session, its own conversation and its own MCP sessions,
+    and it is not owned by this socket: closing the tab must not stop the
+    agent. Those runs are marked detached and left executing, and this function
+    must not release resources belonging to a conversation one of them still
+    owns -- otherwise the run would keep going with its MCP clients pulled out
+    from under it.
     """
     registry = get_run_registry()
+    for record in registry.active_bound_to(session_id):
+        logger.info("Cancelling run %s (client disconnected)", record.run_id)
+        registry.cancel(record.run_id, user_email or "")
     surviving = [
         r for r in registry.active_for_user(user_email or "")
         if connection_run_ids is None or r.run_id in connection_run_ids
@@ -1185,10 +1406,12 @@ async def cleanup_disconnected_session(
             len(surviving),
         )
 
-    task = active_chat_task.get("task")
-    if task and not task.done():
-        logger.info("Cancelling active chat task (client disconnected)")
+    work.cancel_stragglers()
+    for task in work.live_turns():
         task.cancel()
+    if work.compacting():
+        logger.info("Cancelling compaction (client disconnected)")
+        work.compaction.cancel()
 
     # Release MCP sessions for this conversation, unless a surviving run still
     # owns that conversation.
@@ -1262,6 +1485,8 @@ async def _run_limit_sweeper(config):
             await asyncio.sleep(RUN_SWEEP_INTERVAL_SECONDS)
             registry.enforce_wall_clock(config.app_settings.max_run_wall_clock_seconds)
             registry.reap_terminal()
+            # Dependency probes and the [COORD] summary line (issue #1129).
+            await coordination_tick(app_factory)
         except asyncio.CancelledError:
             raise
         except Exception:  # pragma: no cover - the sweeper must never die
@@ -1448,15 +1673,37 @@ async def lifespan(app: FastAPI):
     # it arrives on (admission re-applies it, so admin changes still land).
     apply_run_limit(config.app_settings)
 
+    # Issue #1128: execute stop, steer and approval commands other replicas
+    # route to the runs this one owns. A no-op without shared Redis.
+    from atlas.application.chat.runs.run_control import start_run_control
+
+    # One connectionless service answers every routed steer's classification
+    # check, built on first use rather than per command.
+    steering_checker = {}
+
+    async def _steering_refusal(session_id, compliance_level):
+        if "service" not in steering_checker:
+            steering_checker["service"] = app_factory.create_chat_service()
+        return await steering_checker["service"].steering_classification_refusal(
+            session_id, compliance_level
+        )
+
+    start_run_control(_steering_refusal)
+    on_replica_started(config.app_settings)
+
     yield
 
     logger.info("Shutting down Chat UI Backend")
     run_reaper_task.cancel()
     # Runs still live would die with this process anyway: refuse new ones,
-    # stop these, and only then free their conversations and slots, so no
-    # other replica admits a run while one of ours is still executing. The
-    # heartbeat keeps renewing until then.
-    await shut_down_live_runs()
+    # record them interrupted (issue #1129), stop them, and only then free
+    # their conversations and slots, so no other replica admits a run while
+    # one of ours is still executing. The heartbeat keeps renewing until
+    # then. Bounded, and never allowed to skip the cleanup below.
+    try:
+        await asyncio.wait_for(interrupt_runs_for_shutdown(), timeout=15)
+    except (Exception, asyncio.CancelledError):
+        logger.warning("Shutdown: reporting interrupted runs failed", exc_info=True)
     await stop_lease_heartbeat()
     # Releases scheduled by runs that just ended must reach Redis before the
     # pool closes, or their slots stay held until the lease expires.
@@ -1592,20 +1839,25 @@ app.include_router(config_router)
 app.include_router(help_router)
 app.include_router(admin_router)
 app.include_router(telemetry_router)
+app.include_router(coordination_router)
 app.include_router(files_router)
 app.include_router(mcp_files_router)
 app.include_router(health_router)
+app.include_router(session_check_router)
 app.include_router(feedback_router)
 app.include_router(capture_router)
 app.include_router(llm_auth_router)
 app.include_router(litellm_gateway_router)
+app.include_router(llm_default_model_router)
 app.include_router(mcp_auth_router)
 app.include_router(conversation_router)
 app.include_router(agent_run_router)
 app.include_router(user_prompt_router)
+app.include_router(prompt_library_router)
 app.include_router(persona_router)
 app.include_router(workspace_router)
 app.include_router(suggestion_router)
+app.include_router(audio_router)
 # Globus OAuth routes (browser-facing login/callback + JSON API)
 app.include_router(globus_browser_router)
 app.include_router(globus_api_router)
@@ -1794,6 +2046,7 @@ async def _enforce_oidc_frame_session(
         return
     if await _resolve_oidc_websocket_user(websocket, app_settings) == established_user:
         return
+    logger.warning("[AUTH] OIDC session behind an open WebSocket ended; closing with 4401")
     try:
         await websocket.send_json({
             "type": "session_ended",
@@ -1880,7 +2133,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # there can reopen header auth on WebSocket alone.
     if not config_manager.app_settings.feature_header_auth_enabled and oidc_ws_user is None:
         logger.warning(
-            "WebSocket authentication failed - no OIDC login session (header auth disabled). Client: %s",
+            "[AUTH] WebSocket authentication failed - no OIDC login session (header auth disabled). Client: %s",
             sanitize_for_logging(websocket.client)
         )
         raise WebSocketException(code=1008, reason="Authentication required. Please sign in.")
@@ -1893,14 +2146,14 @@ async def websocket_endpoint(websocket: WebSocket):
     ):
         if not config_manager.app_settings.proxy_secret:
             # Fail closed: proxy secret is required but not configured
-            logger.error("Proxy secret validation enabled but PROXY_SECRET is not set — rejecting WebSocket")
+            logger.error("[AUTH] Proxy secret validation enabled but PROXY_SECRET is not set — rejecting WebSocket")
             raise WebSocketException(code=1008, reason="Server misconfigured: proxy secret not set")
 
         proxy_secret_header = config_manager.app_settings.proxy_secret_header
         proxy_secret_value = websocket.headers.get(proxy_secret_header)
         if proxy_secret_value != config_manager.app_settings.proxy_secret:
             logger.warning(
-                "WS proxy secret mismatch on %s",
+                "[AUTH] WS proxy secret mismatch on %s",
                 sanitize_for_logging(websocket.client)
             )
             raise WebSocketException(code=1008, reason="Invalid proxy secret")
@@ -1945,7 +2198,7 @@ async def websocket_endpoint(websocket: WebSocket):
     # PRODUCTION: Reject unauthenticated connections
     if not user_email:
         logger.warning(
-            "WebSocket authentication failed - no user found in %s header. Client: %s",
+            "[AUTH] WebSocket authentication failed - no user found in %s header. Client: %s",
             sanitize_for_logging(auth_header_name),
             sanitize_for_logging(websocket.client)
         )
@@ -1996,13 +2249,12 @@ async def websocket_endpoint(websocket: WebSocket):
                 "resumed": resumed_session is not None,
             },
         )
-    # ``active_chat_task`` tracks the in-flight turn for this connection. The
-    # ``steering`` channel (issue #824) lets a second chat message arrive while
-    # an agent loop is still running: instead of starting a second concurrent
-    # turn (which would race on the same session history), its content is
-    # pushed onto the running loop's channel and injected as a normal user turn
-    # at the next iteration boundary.
-    active_chat_task = {"task": None, "steering": None, "conversation_id": None, "kind": None}
+    # Every chat turn is a registry run. What belongs to this socket instead of
+    # a run (a manual compaction, a cancelled turn still unwinding) is here.
+    # Issue #824: a second chat message arriving while an agent loop runs is
+    # steered into the run's channel rather than starting a concurrent turn
+    # that would race on the same session history.
+    work = _ConnectionWork()
     # Issue #877: when this connection last answered a context_usage_request.
     # The meter asks on conversation open and model change. Requests inside
     # the window are coalesced: only the newest is answered, once the window
@@ -2044,6 +2296,13 @@ async def websocket_endpoint(websocket: WebSocket):
 
     unsubscribe_run_status = run_registry.add_listener(user_email, _publish_run_status)
 
+    async def _stop_frame(data: dict) -> None:
+        """Stop what a stop frame addresses; a pending compaction ends with it."""
+        work.cancel_stragglers()
+        if work.compacting():
+            work.compaction.cancel()
+        await stop_addressed_run(websocket, run_registry, user_email, data, session_id)
+
     logger.info(f"WebSocket connection established for session {sanitize_for_logging(str(session_id))}")
 
     try:
@@ -2051,6 +2310,16 @@ async def websocket_endpoint(websocket: WebSocket):
             data = await websocket.receive_json()
             await _enforce_oidc_frame_session(websocket, app_settings, oidc_ws_user)
             message_type = data.get("type")
+
+            # Liveness probe (issue #1266). A tab that slept can hold a socket
+            # the browser still reports OPEN while the TCP connection behind it
+            # is gone; the client sends this after waking and replaces the
+            # socket when no answer comes. It runs after the per-frame OIDC
+            # check above, so an expired login is reported here too. It
+            # touches no session state.
+            if message_type == "connection_ping":
+                await websocket.send_json({"type": "connection_pong"})
+                continue
 
             # Debug: Log ALL incoming messages
             logger.debug(
@@ -2063,12 +2332,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 # Issue #877: a manual compaction rewrites what this
                 # conversation's next request carries and saves the session;
                 # a turn started under it would race on the same history.
-                compacting = active_chat_task.get("task")
-                if (
-                    active_chat_task.get("kind") == "compact"
-                    and compacting is not None
-                    and not compacting.done()
-                ):
+                if work.compacting():
                     await websocket.send_json({
                         "type": "error",
                         "message": "The conversation is being compacted. Send your message once it has finished.",
@@ -2076,15 +2340,9 @@ async def websocket_endpoint(websocket: WebSocket):
                         "conversation_id": data.get("conversation_id"),
                     })
                     continue
-                # Issue #824: if an agent loop is already running for this
-                # connection, steer it instead of starting a second concurrent
-                # turn (which would race on the same session history). The
-                # user's message is injected as a normal user turn at the next
-                # iteration boundary; the loop is not stopped. ``should_steer``
-                # also gates on conversation identity so a message typed after
-                # the user switched conversations starts a fresh turn in the
-                # new conversation rather than being injected into the old
-                # one's context. The channel's ``active`` flag is set by the
+                # Issue #824: a chat frame for a conversation whose agent loop is
+                # running is steered into that loop, never started as a second
+                # concurrent turn. The channel's ``active`` flag is set by the
                 # agent runner, so this only routes when a loop is genuinely
                 # consuming -- a turn that requested agent mode but fell back
                 # to a non-agent turn never activates the channel.
@@ -2122,15 +2380,52 @@ async def websocket_endpoint(websocket: WebSocket):
                         "conversation_id": frame_conversation_id,
                     })
                     continue
-                tracked_run = run_registry.active_for_conversation(
+                # A steer retry names the run its first attempt targeted
+                # (issue #1184): it is applied there or answered as finished,
+                # never steered into a successor run of the conversation.
+                bound_run = None
+                if data.get("steer_only") is True and data.get("run_id"):
+                    answered, bound_run = await steer_retry_for_named_run(
+                        websocket, run_registry, user_email, data
+                    )
+                    if answered:
+                        continue
+                tracked_run = bound_run or run_registry.active_for_conversation(
                     frame_conversation_id, user_email
                 )
+                if tracked_run is None and frame_conversation_id is None:
+                    # A frame that names no conversation continues the plain
+                    # turn this connection is already running.
+                    bound_runs = run_registry.active_bound_to(session_id)
+                    tracked_run = bound_runs[0] if bound_runs else None
                 if tracked_run is not None:
+                    # A chat or steer frame must not rewrite the switch on a
+                    # run that is already going. A second tab, or a steer the
+                    # server then refuses, can carry a stale true and turn
+                    # auto-approve back on. Admission records the bit, and
+                    # the auto_approve_tools message is what changes it later.
                     steering = tracked_run.steering
                     if steering is not None and steering.active:
-                        refusal = await chat_service.steering_classification_refusal(
-                            tracked_run.session_id, data.get("compliance_level_filter")
-                        )
+                        if turn_is_off_record(data) and not tracked_run.off_record:
+                            # Not-saved text must not be queued into a run that
+                            # is recorded; the routed path refuses the same frame.
+                            await websocket.send_json({
+                                "type": "error",
+                                "message": "This run is recorded, so a message that is not saved cannot steer it.",
+                                "error_type": "off_record",
+                                "steering": True,
+                                "request_id": data.get("request_id"),
+                                "run_id": tracked_run.run_id,
+                                "conversation_id": tracked_run.conversation_id,
+                            })
+                            continue
+                        steer_request_id = data.get("request_id")
+                        outcome = run_registry.prior_steer(tracked_run.run_id, steer_request_id)
+                        refusal = None
+                        if outcome is None:
+                            refusal = await chat_service.steering_classification_refusal(
+                                tracked_run.session_id, data.get("compliance_level_filter")
+                            )
                         if refusal:
                             await websocket.send_json({
                                 "type": "error",
@@ -2139,13 +2434,17 @@ async def websocket_endpoint(websocket: WebSocket):
                                 # Marks a refused steer: the run keeps going,
                                 # so the client must not end the turn.
                                 "steering": True,
+                                "request_id": steer_request_id,
                                 "run_id": tracked_run.run_id,
                                 "conversation_id": tracked_run.conversation_id,
                             })
                             continue
-                        try:
-                            steering.queue.put_nowait(data.get("content", ""))
-                        except asyncio.QueueFull:
+                        # The registry is the one way a steer is queued, local
+                        # or routed; a request id it has seen is not queued twice.
+                        outcome = outcome or run_registry.steer(
+                            tracked_run.run_id, data.get("content", ""), steer_request_id
+                        )
+                        if outcome == STEER_QUEUE_FULL:
                             await websocket.send_json({
                                 "type": "error",
                                 "message": (
@@ -2154,17 +2453,22 @@ async def websocket_endpoint(websocket: WebSocket):
                                     "another steering message."
                                 ),
                                 "error_type": "steering_queue_full",
+                                "steering": True,
+                                "request_id": steer_request_id,
                                 "run_id": tracked_run.run_id,
                                 "conversation_id": tracked_run.conversation_id,
                             })
                             continue
-                        await websocket.send_json({
-                            "type": "agent_update",
-                            "update_type": "steering_queued",
-                            "run_id": tracked_run.run_id,
-                            "conversation_id": tracked_run.conversation_id,
-                        })
-                        continue
+                        if outcome == STEER_QUEUED:
+                            await websocket.send_json({
+                                "type": "agent_update",
+                                "update_type": "steering_queued",
+                                "run_id": tracked_run.run_id,
+                                "conversation_id": tracked_run.conversation_id,
+                            })
+                            continue
+                        # Not draining any more (the loop stopped while the
+                        # classification check ran): the busy refusal below.
                     # The run exists but its loop is not draining yet (it is
                     # starting up, or paused waiting for a tool approval).
                     # Refusing is the honest answer: queueing into a channel
@@ -2173,56 +2477,29 @@ async def websocket_endpoint(websocket: WebSocket):
                     # transcript.
                     await websocket.send_json({
                         "type": "error",
-                        "message": (
-                            "This conversation already has a run in progress. "
-                            "Wait for it to reach its next step, or stop it, "
-                            "before sending another message."
-                        ),
+                        "message": busy_message_for(tracked_run),
                         "error_type": "conversation_busy",
+                        "steering": True,
+                        "request_id": data.get("request_id"),
                         "run_id": tracked_run.run_id,
                         "conversation_id": tracked_run.conversation_id,
                     })
                     continue
 
-                if should_steer(active_chat_task, data.get("conversation_id")):
-                    refusal = await chat_service.steering_classification_refusal(
-                        session_id, data.get("compliance_level_filter")
-                    )
-                    if refusal:
-                        await websocket.send_json({
-                            "type": "error",
-                            "message": refusal,
-                            "error_type": CONVERSATION_CLASSIFICATION_ERROR,
-                            "steering": True,
-                        })
+                # Issue #1128: the conversation's run may be executing on
+                # another replica. Steer it there; never start a second turn
+                # beside it.
+                if tracked_run is None and frame_conversation_id:
+                    if await steer_addressed_run(websocket, run_registry, user_email, data):
                         continue
-                    content = data.get("content", "")
-                    steering = active_chat_task["steering"]
-                    try:
-                        steering.queue.put_nowait(content)
-                    except asyncio.QueueFull:
-                        # Bounded queue (STEERING_QUEUE_MAXSIZE): a flood of
-                        # steers would otherwise stack into history and every
-                        # later prompt. Tell the user instead of blocking the
-                        # receive loop on a full put.
-                        await websocket.send_json({
-                            "type": "error",
-                            "message": (
-                                "The agent steering queue is full. Please wait "
-                                "for the agent to make progress before sending "
-                                "another steering message."
-                            ),
-                            "error_type": "steering_queue_full",
-                        })
-                        continue
-                    logger.info("Steered running agent loop with a new user message")
-                    # Acknowledge the steer so "queued" is distinguishable from
-                    # "dropped" at the client (issue #824 review). The frontend
-                    # can render this; unknown update types are ignored.
-                    await websocket.send_json({
-                        "type": "agent_update",
-                        "update_type": "steering_queued",
-                    })
+
+                # A client's repeat of a steer (same request id) must never
+                # become a new turn: the first attempt may have been applied
+                # and only its reply lost, and the run has since finished.
+                if data.get("steer_only") is True:
+                    await websocket.send_json(steer_finished_frame(
+                        frame_conversation_id, data.get("request_id"), data.get("run_id")
+                    ))
                     continue
 
                 # Authoritative server-side gate for system-prompt overrides.
@@ -2237,9 +2514,33 @@ async def websocket_endpoint(websocket: WebSocket):
                 # persona's access group for this user and the turn's compliance
                 # filter, which also means a hand-crafted client cannot use
                 # persona_id to smuggle in a prompt of its own.
+                from atlas.application.chat.prompt_library_turn import (
+                    CONFLICTING_PROMPTS_MESSAGE,
+                    frame_has_conflicting_prompts,
+                )
                 from atlas.modules.prompts.persona_library import (
                     resolve_chat_system_prompt,
                 )
+
+                # A team library prompt (issue #1169) is never combined with
+                # an inline prompt or persona. Rejected on the raw frame,
+                # before either side is resolved, so nothing is looked up or
+                # audited for a turn that never runs.
+                if frame_has_conflicting_prompts(
+                    data.get("library_prompt", UNSET),
+                    data.get("custom_system_prompt"),
+                    data.get("persona_id"),
+                    UNSET,
+                ):
+                    logger.warning(
+                        "Rejected a chat frame naming both a team prompt and another prompt"
+                    )
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": CONFLICTING_PROMPTS_MESSAGE,
+                        "error_type": "validation",
+                    })
+                    continue
 
                 custom_system_prompt = await resolve_chat_system_prompt(
                     data.get("custom_system_prompt"),
@@ -2248,6 +2549,24 @@ async def websocket_endpoint(websocket: WebSocket):
                     config_manager.app_settings.custom_prompts_effective,
                     compliance_level_filter=data.get("compliance_level_filter"),
                 )
+                # "Test in chat" of an unpublished team-library draft (issue
+                # #1169) runs the way the published version will: below the
+                # platform system prompt, not in its place. The marker can only
+                # lower the text's trust, so a client cannot gain anything by it.
+                if (
+                    data.get("custom_system_prompt_source") == "library_draft"
+                    and isinstance(custom_system_prompt, str)
+                    and custom_system_prompt.strip()
+                    and not data.get("persona_id")
+                ):
+                    from atlas.domain.team_prompt import TeamPrompt
+
+                    draft_title = data.get("library_draft_title")
+                    custom_system_prompt = TeamPrompt(
+                        text=custom_system_prompt,
+                        title=draft_title[:200] if isinstance(draft_title, str) else None,
+                        draft=True,
+                    )
 
                 try:
                     oversized_file = find_oversized_inline_file(data.get("files"))
@@ -2291,45 +2610,42 @@ async def websocket_endpoint(websocket: WebSocket):
                 )
                 steering_channel = SteeringChannel() if is_agent_turn else None
 
-                # Issue #884: decide whether this turn is a *tracked run* --
-                # an execution that owns its own Session, may run alongside
-                # other conversations, and survives this socket closing -- or
-                # a plain turn with the historical one-at-a-time semantics.
-                # Everything downstream keys off ``run_record`` being set, so
-                # a deployment without chat history (or a user in local /
-                # incognito save mode) follows exactly the pre-#884 path.
+                # Every turn is a registry run (issues #884, #1128): one admission
+                # path, one claim per conversation cluster-wide, one Stop. Two
+                # kinds differ only in the session they run on. A turn that is
+                # eligible (history on, saved to the server, agent mode with
+                # tools) gets its own Session and survives this socket closing.
+                # Any other turn runs on this connection's session, whose live
+                # history carries the next turn, and ends with the socket.
                 # A brand-new chat has no conversation id yet: the client only
                 # learns one from `conversation_saved`, which arrives *after*
-                # the turn. Requiring the client to supply one would exclude
-                # the single most common case -- the first agent turn in a new
-                # conversation -- from background execution entirely. Mint one
-                # here instead and tell the client (see `run_started` below);
-                # the turn is then saved under the same id the run is keyed by.
+                # the turn. Mint one for an agent turn and tell the client (see
+                # `run_started` below); a plain turn is keyed by the one its
+                # session already holds, which is what the service saves under.
                 turn_conversation_id = frame_conversation_id
                 if turn_conversation_id is None and is_agent_turn:
                     turn_conversation_id = str(uuid4())
                 if turn_conversation_id:
                     data["conversation_id"] = turn_conversation_id
 
-                run_record = None
-                if turn_is_eligible_for_background_run(
+                own_session = turn_is_eligible_for_background_run(
                     chat_history_enabled=config_manager.app_settings.feature_chat_history_enabled,
                     save_mode=data.get("save_mode", "server"),
                     incognito=data.get("incognito", False),
                     agent_mode=is_agent_turn,
                     selected_tools=data.get("selected_tools"),
                     conversation_id=turn_conversation_id,
-                ):
+                )
+                if turn_conversation_id:
                     # Issue #958: ownership of a *stored* conversation is
                     # settled before a run is admitted. The service performs
                     # the same check once the turn starts, but by then the
-                    # run already exists: `run_started` and `run_status`
-                    # frames have gone out, and the refused turn leaves a
-                    # `failed` run in the caller's snapshot for a conversation
-                    # they never owned. Refusing here keeps the check ahead
-                    # of admission; the error the caller sees is the one the
-                    # service would have raised, just without the run around
-                    # it.
+                    # run already exists: `run_started` and `run_status` frames
+                    # have gone out, and the refused turn leaves a `failed` run
+                    # in the caller's snapshot for a conversation they never
+                    # owned. Refusing here keeps the check ahead of admission;
+                    # the error the caller sees is the one the service would
+                    # have raised, just without the run around it.
                     refusal = _conversation_access_error(
                         chat_service, turn_conversation_id, user_email
                     )
@@ -2341,100 +2657,107 @@ async def websocket_endpoint(websocket: WebSocket):
                         log_metric("error", user_email, error_type=refusal["error_type"])
                         await websocket.send_json(refusal)
                         continue
-                    try:
-                        # One admission path for every transport (#1128):
-                        # applies MAX_CONCURRENT_RUNS_PER_USER and claims the
-                        # conversation and a user slot cluster-wide.
-                        run_record = await admit_run(
-                            conversation_id=turn_conversation_id,
-                            user_email=user_email,
-                            app_settings=config_manager.app_settings,
-                            steering=steering_channel,
-                            # Multimodal turns carry a list as `content`; the
-                            # title wants the first text part, never a crash
-                            # at admission.
-                            title=_run_title_from_frame(data),
-                        )
-                    except ConcurrencyLimitError as e:
-                        await websocket.send_json({
-                            "type": "error",
-                            "message": str(e),
-                            "error_type": "run_limit_exceeded",
-                            "conversation_id": data.get("conversation_id"),
-                        })
-                        continue
-                    except ConversationBusyError as e:
-                        # Lost a race with another socket of the same user
-                        # between the steer check above and here.
-                        await websocket.send_json({
-                            "type": "error",
-                            "message": str(e),
-                            "error_type": "conversation_busy",
-                            "conversation_id": data.get("conversation_id"),
-                        })
-                        continue
-                    except RunCoordinationUnavailableError as e:
-                        # Fail closed: an untracked turn here would bypass the
-                        # cluster-wide cap for as long as Redis is down.
-                        await websocket.send_json({
-                            "type": "error",
-                            "message": str(e),
-                            "error_type": "run_coordination_unavailable",
-                            "conversation_id": data.get("conversation_id"),
-                        })
-                        continue
-                    except RunRegistryError as e:
-                        # Any other admission refusal (a future subclass)
-                        # refuses the turn too: running it untracked would
-                        # bypass the cluster-wide cap.
-                        # The details stay in the server log; the client gets
-                        # a fixed message that cannot leak internals.
-                        logger.warning(
-                            "Run could not be started: %s: %s",
-                            type(e).__name__,
-                            sanitize_for_logging(str(e)),
-                        )
-                        await websocket.send_json({
-                            "type": "error",
-                            "message": "The run could not be started. Try again in a moment.",
-                            "error_type": "run_not_admitted",
-                            "conversation_id": data.get("conversation_id"),
-                        })
-                        continue
+                run_conversation_id = turn_conversation_id or await _connection_conversation_id(
+                    chat_service, session_id
+                )
+                if await _cancel_connection_turns(run_registry, session_id, user_email, work):
+                    # A turn for another conversation supersedes the plain turn
+                    # still running on this connection, whichever session the
+                    # new one runs on: left alone it would keep generating, and
+                    # executing auto-approved tools, for a chat nobody is
+                    # watching, and hold a concurrency slot.
+                    logger.info("Cancelled the previous turn on this connection before starting a new one")
+                try:
+                    # One admission path for every transport (#1128): applies
+                    # MAX_CONCURRENT_RUNS_PER_USER and claims the conversation
+                    # and a user slot cluster-wide.
+                    run_record = await admit_run(
+                        conversation_id=run_conversation_id,
+                        user_email=user_email,
+                        app_settings=config_manager.app_settings,
+                        steering=steering_channel,
+                        # Multimodal turns carry a list as `content`; the
+                        # title wants the first text part, never a crash
+                        # at admission.
+                        title=_run_title_from_frame(data),
+                        # Incognito and not-saved turns claim the conversation
+                        # and share nothing else (no title, snapshot or result).
+                        off_record=turn_is_off_record(data),
+                        **({} if own_session else {"session_id": session_id, "connection_bound": True}),
+                    )
+                    # Record the switch before the task can call a tool.
+                    # The run keeps this after the socket closes.
+                    run_record.note_auto_approve(data)
+                except ConcurrencyLimitError as e:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": str(e),
+                        "error_type": "run_limit_exceeded",
+                        "conversation_id": data.get("conversation_id"),
+                    })
+                    continue
+                except ConversationBusyError as e:
+                    # Lost a race with another socket of the same user
+                    # between the steer check above and here.
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": str(e),
+                        "error_type": "conversation_busy",
+                        "conversation_id": data.get("conversation_id"),
+                    })
+                    continue
+                except RunCoordinationUnavailableError as e:
+                    # Fail closed: a turn here would bypass the cluster-wide
+                    # cap for as long as Redis is down.
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": str(e),
+                        "error_type": "run_coordination_unavailable",
+                        "conversation_id": data.get("conversation_id"),
+                    })
+                    continue
+                except RunRegistryError as e:
+                    # Any other admission refusal (a future subclass) refuses
+                    # the turn too: running it would bypass the cluster-wide
+                    # cap. The details stay in the server log; the client gets
+                    # a fixed message that cannot leak internals.
+                    logger.warning(
+                        "Run could not be started: %s: %s",
+                        type(e).__name__,
+                        sanitize_for_logging(str(e)),
+                    )
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "The run could not be started. Try again in a moment.",
+                        "error_type": "run_not_admitted",
+                        "conversation_id": data.get("conversation_id"),
+                    })
+                    continue
 
-                if run_record is None:
-                    # Untracked turn: keep the single-slot behaviour, including
-                    # steering, cancel-on-reset and cancel-on-disconnect.
-                    active_chat_task["steering"] = steering_channel
-                    active_chat_task["conversation_id"] = data.get("conversation_id")
-                    turn_session_id = session_id
+                # The run's own session id keeps two conversations executing at
+                # once from sharing one Session/history object; a plain turn's
+                # is the connection's. Files are seeded below, inside the
+                # admission guard.
+                turn_session_id = run_record.session_id
 
-                    async def turn_update_callback(message):
-                        await websocket_update_callback(websocket, message)
-                else:
-                    # The run gets its own session id, so two conversations
-                    # executing at once never share one Session/history object.
-                    # Its files are seeded below, inside the admission guard.
-                    turn_session_id = run_record.session_id
-
-                    async def turn_update_callback(
-                        message,
-                        _run_id=run_record.run_id,
-                        _conv=run_record.conversation_id,
-                    ):
-                        # A run that asks for tool approval is paused, not
-                        # working: reflect that in its status so the client can
-                        # show "waiting for you" on a conversation the user is
-                        # not currently looking at.
-                        # Keep the frame itself when it asks for input. If the
-                        # user is looking at another conversation (or is not
-                        # here at all) the client discards it, and nothing else
-                        # holds the request id and arguments needed to answer
-                        # it. A settling tool clears a stale pause -- the case
-                        # where nobody answers and the request times out.
-                        tagged = tag_run_event(message, _run_id, _conv)
-                        run_registry.note_event(_run_id, tagged)
-                        await websocket_update_callback(websocket, tagged)
+                async def turn_update_callback(
+                    message,
+                    _run_id=run_record.run_id,
+                    _conv=run_record.conversation_id,
+                ):
+                    # A run that asks for tool approval is paused, not working:
+                    # reflect that in its status so the client can show
+                    # "waiting for you" on a conversation the user is not
+                    # currently looking at.
+                    # Keep the frame itself when it asks for input. If the user
+                    # is looking at another conversation (or is not here at
+                    # all) the client discards it, and nothing else holds the
+                    # request id and arguments needed to answer it. A settling
+                    # tool clears a stale pause -- the case where nobody
+                    # answers and the request times out.
+                    tagged = tag_run_event(message, _run_id, _conv)
+                    run_registry.note_event(_run_id, tagged)
+                    await websocket_update_callback(websocket, tagged)
 
                 # Bind the per-turn values as defaults: the loop reassigns them
                 # on the next message, and a still-running task must keep the
@@ -2496,10 +2819,21 @@ async def websocket_endpoint(websocket: WebSocket):
                             # conversation's workspace binding for any client
                             # that does not send it.
                             workspace_id=data.get("workspace_id", UNSET),
+                            # Team prompt library reference (issue #1169):
+                            # resolved and authorized server-side; omitted
+                            # keeps a pinned conversation's version.
+                            library_prompt=data.get("library_prompt", UNSET),
+                            # The pin revision the client last saw; a pin
+                            # change decided on an older one is refused.
+                            library_prompt_revision=data.get("library_prompt_revision"),
                             steering=steering_channel,
                             # Per-conversation automatic compaction toggle
                             # (issue #877); a non-bool means the default.
                             auto_compact=data.get("auto_compact"),
+                            # User-level auto-approve. Only a real boolean
+                            # True opts in; the service stores it on the
+                            # session for turns that are not tracked runs.
+                            auto_approve_tools=data.get("auto_approve_tools") is True,
                         )
                     except RateLimitError as e:
                         logger.warning(f"Rate limit error in chat handler: {e}")
@@ -2570,7 +2904,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     except ValidationError as e:
                         logger.warning(f"Validation error in chat handler: {e}")
                         turn_failure.append("validation")
-                        log_metric("error", user_email, error_type="validation")
+                        log_metric(
+                            "error", user_email,
+                            error_type=(
+                                "prompt_pin_conflict"
+                                if isinstance(e, PromptPinConflictError)
+                                else "validation"
+                            ),
+                        )
                         # A conversation-classification refusal (issue #1042)
                         # keeps its own type so the client can say why.
                         error_type = (
@@ -2578,19 +2919,57 @@ async def websocket_endpoint(websocket: WebSocket):
                             if getattr(e, "code", None) == CONVERSATION_CLASSIFICATION_ERROR
                             else "validation"
                         )
+                        extra = {}
+                        if isinstance(e, PromptPinConflictError):
+                            # Issue #1169: the stored pin moved since the client
+                            # saw it. Send the current one so it can catch up.
+                            error_type = e.code
+                            extra = public_pin_fields(e.pin_state)
+                            # The conversation the conflict is about. The run
+                            # envelope (turn_update_callback) adds run_id and
+                            # never overwrites this, so a client that switched
+                            # conversations meanwhile cannot apply another
+                            # conversation's selection to the one it shows.
+                            if e.conversation_id:
+                                extra["conversation_id"] = e.conversation_id
                         await turn_update_callback({
                             "type": "error",
                             "message": str(e.message if hasattr(e, 'message') else e),
                             "error_type": error_type,
+                            **extra,
                         })
                     except AuthorizationError as e:
                         logger.warning(f"Authorization error in chat handler: {e}")
                         turn_failure.append("authorization")
-                        log_metric("error", user_email, error_type="authorization")
+                        from atlas.domain.conversation_prompt_pin import PromptPinBlockedError
+
+                        if isinstance(e, PromptPinBlockedError):
+                            log_metric(
+                                "error", user_email,
+                                error_type="prompt_pin_blocked",
+                                pin_problem=e.reason,
+                            )
+                        else:
+                            log_metric("error", user_email, error_type="authorization")
+                        recovery = {}
+
+                        if isinstance(e, PromptPinBlockedError):
+                            # Issue #1169: a stored pin blocks this conversation.
+                            # The browser offers the owner's clear on the
+                            # conversation named here (the envelope adds run_id
+                            # and never overwrites it); the text still names the
+                            # API route for clients without that action.
+                            recovery = {
+                                "recovery": PromptPinBlockedError.RECOVERY,
+                                "pin_problem": e.reason,
+                                "conversation_id": e.conversation_id,
+                                **({"prompt_library_pin_revision": e.revision} if e.revision is not None else {}),
+                            }
                         await turn_update_callback({
                             "type": "error",
                             "message": str(e.message if hasattr(e, 'message') else e),
-                            "error_type": "authorization"
+                            "error_type": "authorization",
+                            **recovery,
                         })
                     except asyncio.CancelledError:
                         logger.info("Chat task cancelled by user (stop_streaming)")
@@ -2634,9 +3013,10 @@ async def websocket_endpoint(websocket: WebSocket):
                 # one as failed with another turn's error -- and a task that had
                 # not started yet would execute the newer turn's handler.
                 async def handle_chat_guarded(
-                    run_id=(run_record.run_id if run_record else None),
-                    run_conversation_id=(run_record.conversation_id if run_record else None),
-                    run_session_id=(run_record.session_id if run_record else None),
+                    run_id=run_record.run_id,
+                    run_conversation_id=run_record.conversation_id,
+                    run_session_id=run_record.session_id,
+                    bound=run_record.connection_bound,
                     turn_failure=turn_failure,
                     handle_chat=handle_chat,
                 ):
@@ -2655,12 +3035,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     """
                     outcome = RunStatus.COMPLETED
                     error_message = None
-                    if run_id is not None:
-                        # Bind before the first await so every frame the agent
-                        # loop publishes -- including the ones that go through
-                        # the shared event publisher rather than this turn's
-                        # callback -- carries this run's identity.
-                        set_current_run(run_id, run_conversation_id)
+                    # Bind before the first await so every frame the agent loop
+                    # publishes -- including the ones that go through the
+                    # shared event publisher rather than this turn's callback
+                    # -- carries this run's identity.
+                    set_current_run(run_id, run_conversation_id)
                     try:
                         await handle_chat()
                     except asyncio.CancelledError:
@@ -2686,8 +3065,11 @@ async def websocket_endpoint(websocket: WebSocket):
                             # returned normally; the run still did not succeed.
                             outcome = RunStatus.FAILED
                             error_message = turn_failure[0]
-                        if run_id is not None:
-                            run_registry.set_status(run_id, outcome, error=error_message)
+                        run_registry.set_status(run_id, outcome, error=error_message)
+                        # A plain turn's session and MCP sessions belong to the
+                        # connection and carry the next turn; its teardown
+                        # (reset, restore, disconnect) releases them.
+                        if not bound:
                             # This `finally` often runs while the task is
                             # already unwinding from a cancellation. A *second*
                             # cancellation delivered during the await below
@@ -2716,72 +3098,76 @@ async def websocket_endpoint(websocket: WebSocket):
                             except asyncio.CancelledError:
                                 pass
 
-                if run_record is None:
+                # From a granted admission until the task is attached the
+                # run holds a cluster-wide claim (its conversation lock and
+                # one of the user's slots) that nothing would ever release:
+                # no task exists to finish the run, and the lease heartbeat
+                # keeps renewing a live record. Any exit from this window,
+                # including the socket being cancelled, marks the run
+                # failed, which releases the claim (#1128).
+                chat_task = None
+                started = False
+                try:
+                    # Announce the run before its task can emit anything.
+                    # The task's first frames are tagged with the run's
+                    # conversation id, and a client that has not yet
+                    # adopted that id (a new chat has none) would file them
+                    # as background activity and drop them from the
+                    # transcript it is showing.
+                    # Sent before the seeding below, which awaits the session
+                    # store: the registry has already scheduled this run's
+                    # `queued` status frame, and a yield here (a Redis-backed
+                    # store always yields) would let it reach the client ahead
+                    # of `run_started` (#1216). The task still starts only
+                    # after seeding, so its first frames see the files.
+                    await websocket.send_json({
+                        "type": "run_started",
+                        "run_id": run_record.run_id,
+                        "conversation_id": run_record.conversation_id,
+                        "title": run_record.title,
+                        # Lets the client tell a model-launched child
+                        # (atlas_launch_subagent) from a run the user started --
+                        # auto-approve is scoped to the latter -- and place
+                        # it under its parent in the history tree
+                        # (issue #1081) before either conversation is saved.
+                        "parent_run_id": run_record.parent_run_id,
+                        "parent_conversation_id": run_record.parent_conversation_id,
+                        "connection_bound": run_record.connection_bound,
+                    })
+                    # Files attached via `attach_file` land on the
+                    # *connection* session's context, which the run's fresh
+                    # session cannot see -- the tool that needs them would
+                    # report the file as missing. Create the run session
+                    # here (the same path handle_chat_message would take
+                    # lazily) and carry the file map across. Copied, not
+                    # shared, so the run and the connection cannot mutate
+                    # each other's state.
+                    await _seed_run_session_files(
+                        chat_service,
+                        session_id,
+                        turn_session_id,
+                        user_email,
+                        conversation_id=run_record.conversation_id,
+                    )
                     chat_task = asyncio.create_task(handle_chat_guarded())
-                    active_chat_task["task"] = chat_task
-                    active_chat_task["kind"] = "chat"
-                else:
-                    # From a granted admission until the task is attached the
-                    # run holds a cluster-wide claim (its conversation lock and
-                    # one of the user's slots) that nothing would ever release:
-                    # no task exists to finish the run, and the lease heartbeat
-                    # keeps renewing a live record. Any exit from this window,
-                    # including the socket being cancelled, marks the run
-                    # failed, which releases the claim (#1128).
-                    chat_task = None
-                    started = False
-                    try:
-                        # Files attached via `attach_file` land on the
-                        # *connection* session's context, which the run's fresh
-                        # session cannot see -- the tool that needs them would
-                        # report the file as missing. Create the run session
-                        # here (the same path handle_chat_message would take
-                        # lazily) and carry the file map across. Copied, not
-                        # shared, so the run and the connection cannot mutate
-                        # each other's state.
-                        await _seed_run_session_files(
-                            chat_service,
-                            session_id,
-                            turn_session_id,
-                            user_email,
-                            conversation_id=run_record.conversation_id,
+                    if run_record.connection_bound:
+                        work.track(chat_task)
+                    run_registry.attach_task(run_record.run_id, chat_task)
+                    started = True
+                finally:
+                    if not started:
+                        # Whatever ended the window (an error, a cancelled
+                        # socket) still propagates, so a disconnect tears
+                        # the connection down normally; the terminal record
+                        # makes ``mark_detached`` a no-op.
+                        if chat_task is not None and not chat_task.done():
+                            chat_task.cancel()
+                        run_registry.set_status(
+                            run_record.run_id,
+                            RunStatus.FAILED,
+                            error="The run could not be started",
                         )
-                        # Announce the run before its task can emit anything.
-                        # The task's first frames are tagged with the run's
-                        # conversation id, and a client that has not yet
-                        # adopted that id (a new chat has none) would file them
-                        # as background activity and drop them from the
-                        # transcript it is showing.
-                        await websocket.send_json({
-                            "type": "run_started",
-                            "run_id": run_record.run_id,
-                            "conversation_id": run_record.conversation_id,
-                            "title": run_record.title,
-                            # Lets the client tell a model-launched child
-                            # (atlas_launch) from a run the user started --
-                            # auto-approve is scoped to the latter -- and place
-                            # it under its parent in the history tree
-                            # (issue #1081) before either conversation is saved.
-                            "parent_run_id": run_record.parent_run_id,
-                            "parent_conversation_id": run_record.parent_conversation_id,
-                        })
-                        chat_task = asyncio.create_task(handle_chat_guarded())
-                        run_registry.attach_task(run_record.run_id, chat_task)
-                        started = True
-                    finally:
-                        if not started:
-                            # Whatever ended the window (an error, a cancelled
-                            # socket) still propagates, so a disconnect tears
-                            # the connection down normally; the terminal record
-                            # makes ``mark_detached`` a no-op.
-                            if chat_task is not None and not chat_task.done():
-                                chat_task.cancel()
-                            run_registry.set_status(
-                                run_record.run_id,
-                                RunStatus.FAILED,
-                                error="The run could not be started",
-                            )
-                    connection_run_ids.add(run_record.run_id)
+                connection_run_ids.add(run_record.run_id)
 
             elif message_type == "context_usage_request":
                 # Issue #877: the context meter's estimate for a conversation
@@ -2789,8 +3175,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 # turn. Read-only, and skipped while a turn is running: that
                 # turn reports its own usage when it ends.
                 async def answer_usage(request: dict) -> None:
-                    running = active_chat_task.get("task")
-                    if running is not None and not running.done():
+                    if work.busy():
                         return
                     last_usage_request["at"] = time.monotonic()
                     try:
@@ -2832,8 +3217,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 # conversation: compaction rewrites what the next request
                 # carries, and a running turn owns that.
                 compact_conversation_id = _normalize_conversation_id(data.get("conversation_id"))
-                running = active_chat_task.get("task")
-                busy = (running is not None and not running.done()) or (
+                busy = work.busy() or (
                     compact_conversation_id
                     and run_registry.active_for_conversation_any_owner(compact_conversation_id)
                 )
@@ -2911,10 +3295,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             "error": "Context compaction failed unexpectedly.",
                         })
 
-                active_chat_task["steering"] = None
-                active_chat_task["conversation_id"] = compact_conversation_id
-                active_chat_task["task"] = asyncio.create_task(handle_compact())
-                active_chat_task["kind"] = "compact"
+                work.compaction = asyncio.create_task(handle_compact())
 
             elif message_type == "download_file":
                 # Handle file download (use authenticated user from connection).
@@ -2947,13 +3328,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 await websocket.send_json(response)
 
             elif message_type == "restore_conversation":
-                # Issue #824: dropping the steering channel here means a
-                # message typed after switching conversations starts a fresh
-                # turn in the new conversation instead of being injected into
-                # the previous conversation's (possibly still-running) agent.
-                active_chat_task["steering"] = None
-                active_chat_task["conversation_id"] = None
-
                 # Release MCP sessions for the current conversation before restoring
                 session = await chat_service.session_repository.get(session_id)
                 if session:
@@ -3011,6 +3385,7 @@ async def websocket_endpoint(websocket: WebSocket):
                             else "domain"
                         ),
                     }
+                _echo_request_id(data, response)
                 await websocket.send_json(response)
 
                 # A refused restore (authorization, or the id simply not
@@ -3049,39 +3424,26 @@ async def websocket_endpoint(websocket: WebSocket):
                     await websocket.send_json(replay_frame)
 
             elif message_type == "reset_session":
-                # Issue #884: only the *untracked* turn is cancelled here.
-                # Tracked runs are not owned by the visible conversation, so
-                # "New Chat" must not stop one -- that was precisely the
-                # behaviour this issue removes. They keep executing, keep their
-                # MCP sessions (see below), and keep reporting status to the
-                # client through run_status frames.
+                # Issue #884: only the plain turn on this connection's session
+                # is cancelled here. Runs with their own session are not owned
+                # by the visible conversation, so "New Chat" must not stop one
+                # -- that was precisely the behaviour this issue removes. They
+                # keep executing, keep their MCP sessions (see below), and keep
+                # reporting status to the client through run_status frames.
                 #
                 # If a chat is still generating when the user starts a new chat,
                 # cancel it first so tokens don't keep streaming into the fresh
                 # session (defense-in-depth; the frontend also sends
                 # stop_streaming before reset_session when it knows generation
-                # is in progress).
-                task = active_chat_task.get("task")
-                if task and not task.done():
-                    logger.info("Cancelling active chat task (reset_session)")
-                    task.cancel()
-                    # Let the cancelled turn finish committing before the reset
-                    # (issue #755). Its cleanup now persists the interrupted
-                    # turn and emits conversation_saved for the *old*
-                    # conversation; arriving after session_reset, that event
-                    # would re-point the fresh empty chat at the abandoned
-                    # conversation id. Bounded so a wedged task cannot block the
-                    # reset the user asked for.
-                    try:
-                        await asyncio.wait([task], timeout=5)
-                    except Exception as e:  # pragma: no cover - defensive
-                        logger.warning("Error waiting for cancelled chat task: %s", e)
-
-                # Issue #824: drop the steering channel so a message typed after
-                # the reset steers the next turn (or starts fresh) rather than a
-                # channel whose loop was just cancelled.
-                active_chat_task["steering"] = None
-                active_chat_task["conversation_id"] = None
+                # is in progress). Let the cancelled turn finish committing
+                # before the reset (issue #755): its cleanup persists the
+                # interrupted turn and emits conversation_saved for the *old*
+                # conversation, which arriving after session_reset would
+                # re-point the fresh empty chat at the abandoned conversation
+                # id. Bounded so a wedged task cannot block the reset.
+                await _cancel_connection_turns(
+                    run_registry, session_id, user_email, work, include_compaction=True
+                )
 
                 # Handle session reset (use authenticated user from connection).
                 # handle_reset_session itself releases the old conversation's
@@ -3110,6 +3472,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     # by another connection (issue #1091): tell the client
                     # rather than dropping the socket.
                     response = {"type": "error", "message": e.message, "error_type": "domain"}
+                _echo_request_id(data, response)
                 await websocket.send_json(response)
 
             elif message_type == "attach_file":
@@ -3121,6 +3484,13 @@ async def websocket_endpoint(websocket: WebSocket):
                     update_callback=lambda message: websocket_update_callback(websocket, message)
                 )
                 await websocket.send_json(response)
+
+            elif message_type == "auto_approve_tools":
+                # The switch changed while work is in flight. Every run keeps
+                # the bit on its record, which is what the tool gate reads, and
+                # a closed browser still executes against. Only a real boolean
+                # True opts in.
+                await set_auto_approve(run_registry, user_email, data.get("enabled") is True)
 
             elif message_type == "tool_approval_response":
                 # Handle tool approval response. Arguments stay out of the
@@ -3150,9 +3520,11 @@ async def websocket_endpoint(websocket: WebSocket):
                     _resume_waiting_run(run_registry, user_email, data)
                 elif kind == "recorded":
                     # Only a shared outcome was written; the executor lives on
-                    # another replica and observes it there. Nothing on this
-                    # replica was waiting on this request.
-                    pass
+                    # another replica. Nothing on this replica was waiting on
+                    # this request. Wake the executor rather than leave it to
+                    # its next poll (issue #1128); the outcome is already
+                    # settled, so a repeated nudge cannot settle it again.
+                    nudge_approval(run_registry, user_email, frame)
                 elif frame is not None:
                     # Duplicate: the settled outcome, not an error that ends
                     # the turn. Unknown: the error frame, which names the
@@ -3166,13 +3538,9 @@ async def websocket_endpoint(websocket: WebSocket):
                 # Issue #884: Stop addresses one run. A client that names a
                 # run_id (or the conversation it is looking at) stops exactly
                 # that run and nothing else -- stopping A must never stop B.
-                # A frame with neither falls back to the untracked slot, which
-                # is what an older client sends.
-                if not _cancel_addressed_run(run_registry, user_email, data):
-                    task = active_chat_task.get("task")
-                    if task and not task.done():
-                        logger.info("Cancelling active chat task (stop_streaming)")
-                        task.cancel()
+                # A frame with neither means this connection's own plain turn,
+                # which is what an older client sends.
+                await _stop_frame(data)
 
             elif message_type == "agent_control":
                 # `agent_control` with action="stop" cancels the active agent
@@ -3180,11 +3548,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 # the message is always handled here as a plain task cancel.
                 action = data.get("action")
                 if action == "stop":
-                    if not _cancel_addressed_run(run_registry, user_email, data):
-                        task = active_chat_task.get("task")
-                        if task and not task.done():
-                            logger.info("Cancelling active chat task (agent_control stop)")
-                            task.cancel()
+                    await _stop_frame(data)
 
             elif message_type == "elicitation_response":
                 # Handle elicitation response
@@ -3236,18 +3600,24 @@ async def websocket_endpoint(websocket: WebSocket):
                 # the run still overlays the shared projection, so the sidebar
                 # shows the same activity.
                 runs = run_registry.snapshot_for_user(user_email)
-                try:
-                    from atlas.application.chat.runs.execution_state import (
-                        list_execution_snapshots,
-                        merge_run_snapshots,
-                    )
+                from atlas.application.chat.runs.in_flight import compose_run_list
 
-                    runs = merge_run_snapshots(runs, await list_execution_snapshots(user_email))
-                except Exception:
-                    logger.warning("execution snapshot merge failed", exc_info=True)
+                watch_end = data.get("watch_end") is True
+                watched_conversation = data.get("conversation_id") or None
+                if watch_end and not watched_conversation:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "watch_end needs a conversation_id",
+                        "error_type": "invalid_request",
+                    })
+                    continue
+                runs, degraded = await compose_run_list(
+                    user_email, runs, ended_for=watched_conversation if watch_end else None
+                )
                 await websocket.send_json({
                     "type": "runs_snapshot",
                     "runs": runs,
+                    "degraded": degraded,
                     "max_concurrent_runs_per_user": run_registry.max_concurrent_runs_per_user,
                 })
 
@@ -3258,8 +3628,14 @@ async def websocket_endpoint(websocket: WebSocket):
                     "message": f"Unknown message type: {sanitize_for_logging(message_type)}"
                 })
 
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as exc:
+        # [CONN] marks a connectivity event; authentication problems are
+        # logged as [AUTH] (issue #1266), so the two can be told apart.
+        logger.info(
+            "[CONN] WebSocket closed code=%s session=%s",
+            exc.code,
+            sanitize_for_logging(str(session_id)),
+        )
     finally:
         usage_timer = last_usage_request.get("timer")
         if usage_timer is not None and not usage_timer.done():
@@ -3270,7 +3646,7 @@ async def websocket_endpoint(websocket: WebSocket):
         # every reconnect is refused until the TTL expires (issue #1091).
         try:
             await cleanup_disconnected_session(
-                chat_service, session_id, user_email, active_chat_task, connection_run_ids
+                chat_service, session_id, user_email, work, connection_run_ids
             )
         except Exception as e:  # pragma: no cover - teardown must not mask the exit
             logger.warning("Error tearing down session on socket exit: %s", type(e).__name__)

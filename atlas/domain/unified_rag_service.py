@@ -29,6 +29,7 @@ from atlas.core.telemetry import (
     start_span,
 )
 from atlas.domain.errors import DataSourcePermissionError
+from atlas.domain.messages.message_time import strip_message_time, strip_message_times
 from atlas.domain.rag_corpus_classifications import (
     CORPUS_DISCOVERY_TIMEOUT_SECONDS,
     CORPUS_METADATA_MIN_REFRESH_SECONDS,
@@ -49,7 +50,7 @@ def _extract_query_text(messages: List[Dict]) -> str:
     for msg in reversed(messages or []):
         if msg.get("role") == "user":
             content = msg.get("content", "")
-            return content if isinstance(content, str) else str(content)
+            return strip_message_time(content) if isinstance(content, str) else str(content)
     return ""
 
 
@@ -895,6 +896,10 @@ class UnifiedRAGService:
             DataSourcePermissionError: The source is disabled, out of group, or
                 outside the active compliance boundary.
         """
+        # The <message_time> tags on user messages (issue #1275) are for the
+        # model, not the search: keep them out of the query and out of the
+        # conversation a v1 backend receives.
+        messages = strip_message_times(messages)
         query_text = self._resolve_query(messages, query)
         span_attrs = {
             "data_source": qualified_data_source,
@@ -1131,6 +1136,10 @@ class UnifiedRAGService:
             DataSourcePermissionError: The source is disabled, out of group, or
                 outside the active compliance boundary.
         """
+        # The <message_time> tags on user messages (issue #1275) are for the
+        # model, not the search: keep them out of the query and out of the
+        # conversation a v1 backend receives.
+        messages = strip_message_times(messages)
         query_text = self._resolve_query(messages, query)
         span_attrs = {
             "data_source": ",".join(qualified_data_sources or []),

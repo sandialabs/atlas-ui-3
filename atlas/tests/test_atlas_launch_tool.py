@@ -1,4 +1,4 @@
-"""The ``atlas_launch`` built-in tool (issue #925).
+"""The ``atlas_launch_subagent`` built-in tool (issue #925).
 
 These pin the parts of "a conversation can launch sub-conversations" that are
 security or resource boundaries rather than plumbing: the child cannot reach a
@@ -30,7 +30,12 @@ from atlas.application.chat.runs.launcher import (
     resolve_child_tools,
     resolve_workspace,
 )
-from atlas.application.chat.runs.registry import RunRegistry, RunStatus, reset_run_registry
+from atlas.application.chat.runs.registry import (
+    RunRegistry,
+    RunStatus,
+    get_run_registry,
+    reset_run_registry,
+)
 from atlas.domain.messages.models import ToolCall
 from atlas.modules.mcp_tools.atlas_server import (
     ATLAS_TOOL_SCHEMAS,
@@ -216,7 +221,7 @@ async def test_discovery_publishes_workspace_ids_and_bare_model_names():
     """The tool description and the user guide promise exactly these keys.
 
     A model option is a ``name`` and nothing else -- that name is what
-    ``atlas_launch`` takes as its ``model`` argument -- so anything claiming
+    ``atlas_launch_subagent`` takes as its ``model`` argument -- so anything claiming
     discovery also reports a provider is wrong (#949 review).
     """
     factory = _Factory(lambda c: _ChatService(c))
@@ -238,37 +243,10 @@ async def test_launch_is_blocked_when_discovery_has_no_choices():
 
 
 @pytest.mark.asyncio
-async def test_gateway_only_deployment_gets_a_clear_launch_refusal():
-    """A deployment whose only model source is a LiteLLM gateway cannot list
-    launchable models (they are picked per team in the model picker), so
-    discovery refuses with the reason instead of a generic "no models"
-    (issue #1134). The refusal names no gateway: the caller may be someone
-    the gateways' groups exclude."""
-    factory = _Factory(lambda c: _ChatService(c), models={})
-
-    def _gateway_only_config_manager():
-        return SimpleNamespace(
-            app_settings=factory._settings,
-            llm_config=SimpleNamespace(
-                models={}, litellm_gateways={"enterprise": SimpleNamespace()}
-            ),
-        )
-
-    factory.get_config_manager = _gateway_only_config_manager
-    context = {"user_email": "user@example.com", "launch_discovery": dict(_DISCOVERY)}
-
-    with pytest.raises(LaunchRefused, match="no statically configured LLM models") as excinfo:
-        await discover_launch_options(context, factory=factory)
-    assert excinfo.value.code == "no_static_model_source"
-    assert "enterprise" not in str(excinfo.value)
-    assert context["launch_discovery"] == {"_failed": True}
-
-
-@pytest.mark.asyncio
-async def test_unauthorized_static_models_do_not_read_as_gateway_only():
-    """In a mixed deployment, a user authorized for none of the static
-    models gets the generic refusal -- the "gateway-only" message is for
-    deployments that truly have no static model configured."""
+async def test_unauthorized_static_models_leave_no_launchable_model():
+    """A user authorized for none of the static models, with no gateway
+    model reachable, gets the generic "no models" refusal. Gateway model
+    discovery itself is covered in test_launch_gateway_models.py (#1227)."""
     factory = _Factory(_ChatService, models={"restricted-model": SimpleNamespace(groups=["engineering"])})
 
     def _mixed_config_manager():
@@ -283,9 +261,8 @@ async def test_unauthorized_static_models_do_not_read_as_gateway_only():
     factory.get_config_manager = _mixed_config_manager
     context = {"user_email": "user@example.com", "launch_discovery": dict(_DISCOVERY)}
 
-    with pytest.raises(LaunchRefused, match="no valid LLM models") as excinfo:
+    with pytest.raises(LaunchRefused, match="no valid LLM models"):
         await discover_launch_options(context, factory=factory)
-    assert excinfo.value.code != "no_static_model_source"
 
 
 @pytest.mark.asyncio
@@ -293,7 +270,7 @@ async def test_discovery_execution_primes_the_same_context_for_launch():
     factory = _Factory(lambda c: _ChatService(c))
     context = {"user_email": "user@example.com", "factory": factory, "launch_discovery": {}}
     result = await execute_launch_discovery_tool(
-        ToolCall(id="discover-1", name="atlas_discover_launch_options", arguments={}),
+        ToolCall(id="discover-1", name="atlas_discover_subagent_options", arguments={}),
         context,
     )
 
@@ -855,13 +832,13 @@ def test_a_finished_parent_is_not_reaped_while_a_child_is_still_running():
 
     import time as _time
 
-    from atlas.application.chat.runs.registry import TERMINAL_RETENTION_SECONDS
+    from atlas.application.chat.runs.coordination import RUN_RETENTION_SECONDS
 
-    assert registry.reap_terminal(now=_time.time() + TERMINAL_RETENTION_SECONDS + 60) == 0
+    assert registry.reap_terminal(now=_time.time() + RUN_RETENTION_SECONDS + 60) == 0
     assert registry.get(parent.run_id) is not None
 
     registry.set_status(child.run_id, RunStatus.COMPLETED)
-    assert registry.reap_terminal(now=_time.time() + TERMINAL_RETENTION_SECONDS + 60) == 2
+    assert registry.reap_terminal(now=_time.time() + RUN_RETENTION_SECONDS + 60) == 2
 
 
 @pytest.mark.asyncio
@@ -1058,9 +1035,9 @@ def test_a_terminal_child_does_not_hide_a_running_grandchild():
     # The finished middle run must not be reaped out from under its live child.
     import time as _time
 
-    from atlas.application.chat.runs.registry import TERMINAL_RETENTION_SECONDS
+    from atlas.application.chat.runs.coordination import RUN_RETENTION_SECONDS
 
-    assert registry.reap_terminal(now=_time.time() + TERMINAL_RETENTION_SECONDS + 60) == 0
+    assert registry.reap_terminal(now=_time.time() + RUN_RETENTION_SECONDS + 60) == 0
 
     registry.cancel(parent.run_id, "u@example.com")
     assert registry.get(grandchild.run_id).status is RunStatus.CANCELLED
@@ -1222,7 +1199,9 @@ async def test_an_admin_mandated_tool_still_prompts_inside_the_child(monkeypatch
     )
 
     assert handle["tools_needing_approval"] == ["math_add"]
-    assert factory.services[0].agent_mode.agent_loop_factory.skip_approval is False
+    # Pre-approved all the same: the executor keeps only the mandatory tools
+    # on the gate (see test_child_approval_scope.py).
+    assert factory.services[0].agent_mode.agent_loop_factory.skip_approval is True
     for service in factory.services:
         service.release.set()
 
@@ -1505,7 +1484,7 @@ async def test_real_chat_service_filters_child_tools_instead_of_refusing():
 
 
 # ---------------------------------------------------------------------------
-# atlas_follow_up: the launching conversation continues a sub-conversation
+# atlas_follow_up_subagent: the launching conversation continues a sub-conversation
 # ---------------------------------------------------------------------------
 
 
@@ -1528,8 +1507,8 @@ def test_the_config_payload_lists_follow_up_only_when_launch_is_enabled():
     enabled = _atlas_tools_info(sleep_enabled=True, search_enabled=True, launch_enabled=True)
     disabled = _atlas_tools_info(sleep_enabled=True, search_enabled=True, launch_enabled=False)
 
-    assert "follow_up" in enabled["tools"]
-    assert "follow_up" not in disabled["tools"]
+    assert "follow_up_subagent" in enabled["tools"]
+    assert "follow_up_subagent" not in disabled["tools"]
 
 
 class _Access:
@@ -2102,7 +2081,7 @@ async def test_follow_up_dispatches_through_the_manager(monkeypatch):
 
     assert result.success is True, result.content
     assert handle["conversation_id"] in result.content
-    assert "atlas_result" in result.content
+    assert "atlas_get_subagent_result" in result.content
     factory.services[-1].release.set()
 
 
@@ -2404,3 +2383,136 @@ async def test_a_fenced_parent_cannot_admit_a_child():
     finally:
         set_lease_guard(None)
     assert [r.run_id for r in registry.all_records()] == [parent.run_id]
+
+
+@pytest.mark.asyncio
+async def test_follow_up_handle_text_names_only_gated(monkeypatch):
+    """#1225: the follow-up summary says only the mandatory tools pause."""
+    monkeypatch.setattr(
+        "atlas.application.chat.utilities.tool_executor.requires_approval",
+        lambda name, cfg: (True, True, True),
+    )
+    registry = _install_registry()
+    _start_parent(registry)
+    factory, _ = _follow_up_factory()
+    handle = await _launch_and_finish(factory, registry, _context())
+
+    result = await execute_follow_up_tool(
+        ToolCall(
+            id="call-1",
+            name=FOLLOW_UP_TOOL_NAME,
+            arguments={"run_id": handle["run_id"], "message": "again"},
+        ),
+        _context(factory=factory),
+    )
+
+    assert result.success, result.content
+    assert "Only these tools will pause for approval" in result.content
+    assert "other tools run without asking" in result.content
+    factory.services[-1].release.set()
+
+
+@pytest.mark.asyncio
+async def test_child_frames_through_the_real_tool_executor_keep_child_identity():
+    """The launch tool's callback is the executor's own wrapper chain (#1221)."""
+    import json as _json
+
+    from atlas.application.chat.runs.execution_state import (
+        get_execution_store,
+        reset_execution_store,
+    )
+    from atlas.application.chat.utilities.tool_executor import execute_single_tool
+    from atlas.domain.messages.models import ToolResult
+
+    reset_execution_store()
+    registry = get_run_registry()
+    parent = registry.start(conversation_id="conv-parent", user_email="user@example.com")
+    set_current_run(parent.run_id, parent.conversation_id)
+    factory = _Factory(_ChatService)
+    wire = []
+
+    async def _socket(frame):
+        wire.append(frame)
+
+    class _Manager:
+        async def execute_tool(self, tool_call, context):
+            handle = await launch_sub_conversation(
+                tool_call.arguments, context, factory=factory
+            )
+            return ToolResult(
+                tool_call_id=tool_call.id, content=_json.dumps(handle), success=True
+            )
+
+    session_context = {
+        "user_email": "user@example.com",
+        "conversation_id": "conv-parent",
+        "run_id": parent.run_id,
+        "agent_step": 1,
+        "launch_discovery": dict(_DISCOVERY),
+    }
+    call = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(
+            name=LAUNCH_TOOL_NAME,
+            arguments=_json.dumps({"workspace": "Research", "model": "gpt-4o", "prompt": "go"}),
+        ),
+    )
+    result = await execute_single_tool(
+        call, session_context, _Manager(), _socket, skip_approval=True
+    )
+    assert result.success, result.content
+    handle = _json.loads(result.content)
+
+    service = factory.services[0]
+    await asyncio.wait_for(service.started.wait(), timeout=1)
+    service.release.set()
+    await asyncio.sleep(0.05)
+
+    child_frames = [f for f in wire if f.get("run_id") == handle["run_id"]]
+    assert [f["type"] for f in child_frames] == ["token_stream"]
+    for key in ("tool_name", "tool_call_id", "invocation_id", "step"):
+        assert key not in child_frames[0]
+    parent_frames = [f for f in wire if f.get("run_id") == parent.run_id]
+    assert parent_frames
+    assert all(f["tool_name"] == LAUNCH_TOOL_NAME for f in parent_frames)
+    child_doc = await get_execution_store().get(handle["conversation_id"], "user@example.com")
+    assert not child_doc or not child_doc.get("invocations")
+    reset_execution_store()
+
+
+@pytest.mark.parametrize(
+    "replies,expected_calls,success",
+    [([None, True], 2, True), ([False], 1, False), ([None, None, None], 3, False)],
+)
+async def test_api_activation_retries_only_unknown_replies(replies, expected_calls, success):
+    from atlas.application.chat.runs.coordination import RunCoordinationUnavailableError
+    from atlas.application.chat.runs.launcher import _confirm_api_activation
+
+    claim = object()
+    record = SimpleNamespace(claim=claim, lost_claim=None, is_terminal=False)
+    coordinator = SimpleNamespace(activate_api=AsyncMock(side_effect=replies))
+    with patch("atlas.application.chat.runs.launcher.get_run_coordinator", return_value=coordinator):
+        if success:
+            await _confirm_api_activation(record, claim)
+        else:
+            with pytest.raises(RunCoordinationUnavailableError):
+                await _confirm_api_activation(record, claim)
+    assert coordinator.activate_api.await_count == expected_calls
+
+
+async def test_api_activation_rechecks_local_terminal_state():
+    from atlas.application.chat.runs.coordination import RunCoordinationUnavailableError
+    from atlas.application.chat.runs.launcher import _confirm_api_activation
+
+    claim = object()
+    record = SimpleNamespace(claim=claim, lost_claim=None, is_terminal=False)
+
+    async def activate(_claim):
+        record.is_terminal = True
+        return True
+
+    coordinator = SimpleNamespace(activate_api=AsyncMock(side_effect=activate))
+    with patch("atlas.application.chat.runs.launcher.get_run_coordinator", return_value=coordinator):
+        with pytest.raises(RunCoordinationUnavailableError):
+            await _confirm_api_activation(record, claim)
+    coordinator.activate_api.assert_awaited_once_with(claim)

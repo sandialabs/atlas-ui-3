@@ -4,11 +4,11 @@ import { memo, useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useMarketplace } from '../contexts/MarketplaceContext'
 import { classificationsOf } from '../utils/complianceAccess'
-import { classificationsDisplayLabel } from '../utils/complianceDisplay'
+import { classificationsDisplayLabel, permitsAllClassifications } from '../utils/complianceDisplay'
 import UnsavedChangesDialog from './UnsavedChangesDialog'
 import TokenInputModal from './TokenInputModal'
 import { useServerAuthStatus } from '../hooks/useServerAuthStatus'
-import { sortAtlasFirst } from '../constants/atlasTools'
+import { sortAtlasFirst, atlasToolGroup, subagentToolLabel } from '../constants/atlasTools'
 import {
   SEARCH_AUTO_ENABLED_NOTE,
   SEARCH_EXPLICIT_NOTE,
@@ -645,6 +645,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           is_exclusive: toolServer.is_exclusive,
           compliance_level: toolServer.compliance_level,
           allowed_data_classifications: toolServer.allowed_data_classifications,
+          all_data_classifications: toolServer.all_data_classifications,
           auth_type: toolServer.auth_type,
           tools: toolServer.tools || [],
           tools_detailed: toolServer.tools_detailed || [],
@@ -665,6 +666,10 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           author: promptServer.author,
           help_email: promptServer.help_email,
           is_exclusive: false,
+          // Carry the classification metadata the same way tool rows do, so a
+          // prompt-only server shows its badge too (issue #1262).
+          compliance_level: promptServer.compliance_level,
+          allowed_data_classifications: promptServer.allowed_data_classifications,
           auth_type: promptServer.auth_type,
           tools: [],
           tools_detailed: [],
@@ -678,6 +683,15 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
         // Also update auth_type if not already set
         if (!allServers[promptServer.server].auth_type && promptServer.auth_type) {
           allServers[promptServer.server].auth_type = promptServer.auth_type
+        }
+        // Fill classification metadata the tool entry lacks, so a server is
+        // badged the same whether it offers tools, prompts, or both.
+        const merged = allServers[promptServer.server]
+        if (merged.compliance_level == null && promptServer.compliance_level != null) {
+          merged.compliance_level = promptServer.compliance_level
+        }
+        if (merged.allowed_data_classifications == null && promptServer.allowed_data_classifications != null) {
+          merged.allowed_data_classifications = promptServer.allowed_data_classifications
         }
       }
     })
@@ -741,8 +755,11 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
       return true
     }
     
-    // Search in tool names
-    if (server.tools.some(tool => tool.toLowerCase().includes(searchLower))) {
+    // Search in tool names, and in the title a subagent tool is shown by
+    if (server.tools.some(tool =>
+      tool.toLowerCase().includes(searchLower)
+      || (subagentToolLabel(`${server.server}_${tool}`) || '').toLowerCase().includes(searchLower)
+    )) {
       return true
     }
     
@@ -1068,7 +1085,13 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                 </span>
                               )}
                               {complianceEnabled && classificationsDisplayLabel(server, complianceLevels) && (
-                                <span className="px-1.5 py-0.5 bg-blue-600 text-xs rounded flex items-center gap-1 flex-shrink-0 text-white">
+                                <span
+                                  className="px-1.5 py-0.5 bg-blue-600 text-xs rounded text-white flex items-center gap-1 flex-shrink-0"
+                                  data-testid="server-classification-badge"
+                                  title={permitsAllClassifications(server)
+                                    ? 'Permitted for all data classifications'
+                                    : `Allowed data classifications: ${classificationsDisplayLabel(server, complianceLevels)}`}
+                                >
                                   <Shield className="w-3 h-3" />
                                   {classificationsDisplayLabel(server, complianceLevels)}
                                 </span>
@@ -1214,8 +1237,19 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                       <span className="text-sm font-bold text-gray-50">Tools</span>
                                     </div>
                                     <div className="flex flex-wrap gap-1">
-                {server.tools.map(tool => {
+                {server.tools.map((tool, toolIndex) => {
                                     const toolKey = `${server.server}_${tool}`
+                                    // The subagent tools sit together under
+                                    // one heading and are titled by what they
+                                    // do (#1141); the tool name stays visible
+                                    // in the chip's tooltip and details.
+                                    const toolGroup = atlasToolGroup(toolKey)
+                                    const previousTool = server.tools[toolIndex - 1]
+                                    const startsGroup = Boolean(toolGroup) && (
+                                      toolIndex === 0
+                                      || atlasToolGroup(`${server.server}_${previousTool}`) !== toolGroup
+                                    )
+                                    const toolLabel = subagentToolLabel(toolKey) || tool
                                     // The built-in search tool is on because the
                                     // user selected data sources (#1102). It is
                                     // shown as on and cannot be switched off
@@ -1229,6 +1263,14 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
 
                                     return (
                                       <div key={tool} className="flex flex-col gap-1 w-full">
+                                        {startsGroup && (
+                                          <p
+                                            className="text-xs font-semibold uppercase tracking-wide text-gray-300 mt-2"
+                                            data-testid={`tool-group-${toolGroup}`}
+                                          >
+                                            {toolGroup}
+                                          </p>
+                                        )}
                                         <div className="flex items-center gap-1">
                                           <button
                                             type="button"
@@ -1245,10 +1287,10 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                               ? (explicit
                                                 ? SEARCH_EXPLICIT_REMOVE_TITLE
                                                 : SEARCH_AUTO_ENABLED_SELECT_TITLE)
-                                              : `Click to ${isSelected ? 'disable' : 'enable'} ${tool}`}
+                                              : `Click to ${isSelected ? 'disable' : 'enable'} ${toolLabel === tool ? tool : `${toolLabel} (${toolKey})`}`}
                                           >
                                             <SelectionMark selected={isSelected} />
-                                            {tool}
+                                            {toolLabel}
                                           </button>
                                           {toolDetail && (
                                             <button

@@ -1,6 +1,6 @@
 # Tools and Settings Panel (issue #836)
 
-Last updated: 2026-11-03
+Last updated: 2026-12-05
 
 The top bar used to carry three separate entry points -- a wrench for tools and
 integrations, a gear for settings, and a sun/moon for the theme. They are now
@@ -109,27 +109,57 @@ activate it to get the same file list and extraction controls back. When the
 window is also wide, the agent status and the active-tools row share one
 line. The longer status explanation is still there for a screen reader. The
 workspace switcher stays in the header on these windows, so it is not repeated
-under the message box. The Shift+Enter hint appears while the message box is
-focused. With a mouse or trackpad the feedback button sits in the composer
+under the message box. With a mouse or trackpad the feedback button sits in the composer
 band, beside the controls, instead of over the transcript; on a touch screen
 it floats above the composer instead (see below). Taller windows keep the
 previous layout.
 
-On a phone (narrower than 640px) the composer switches to a mobile layout
-rather than the desktop one squeezed down. The message box takes the full
-width between square attach and send buttons, and the short placeholder stays
-on one line. During an agent run there is a single **Stop**, an outline button
-beside the message box that stays in view however far the panels above it
-scroll; the run status above shrinks to one line, and its longer explanation
-is kept for screen readers.
-The Active Tools row shortens its switch to **Auto: On/Off**. The model, tools,
-prompt and context controls sit on one row of equal-height buttons (the prompt
-shows its icon only; the active prompt is named in its tooltip), and their
-panels open across the full composer width. The feedback button floats above
-the composer instead of taking a column beside it, and hides while you type;
-a phone or tablet held in landscape (a short touch screen) places it the same
-way, so the message box keeps the full width there too. The layout follows the
-on-screen keyboard. 640px and wider keep the desktop layout.
+In the message box, **Enter** sends and **Shift+Enter** starts a new line. The
+composer does not show a permanent reminder of this shortcut (issue #1270), so
+the space goes to the conversation; screen readers still announce it when the
+message box takes focus.
+
+The composer is one box: the message box spans its full width, and every
+control sits on a toolbar underneath -- attach on the left, then the model,
+tools, prompt and context controls, and dictation, **Stop** and **Send** on the
+right. Long model names shorten and many enabled tools show as a count, so
+neither takes width from the message box. The message box grows as you type,
+up to about 240px (less on a short screen or with the on-screen keyboard up),
+and then scrolls inside. Assistant replies have their **Copy**, **Read aloud**
+and **Correct** buttons in a row under the reply, always visible; code blocks
+keep their own copy button in the block header.
+
+On a narrow composer -- a phone, a narrow browser window, a split screen, or a
+chat narrowed by the canvas or the sidebar -- the composer takes a compact
+layout. It follows the width the composer actually has, not the size of the
+screen. Empty and unfocused, the message box is one line; once you tap into it
+or start a draft it opens to two lines so a longer prompt is comfortable to
+write and review. Nothing under your finger moves: the box grows upward from
+the toolbar, and it is the same text field throughout, so the keyboard,
+the cursor and a dictation in progress are not interrupted. The toolbar
+controls shrink to icons (the prompt and context controls name themselves in
+their tooltip and to a screen reader), their panels open across the full
+composer width, and the second workspace switcher is left out. On the narrowest phones, if the controls still do not fit, the
+model, tools, prompt and context group scrolls sideways; attach, dictation,
+Stop and Send always stay in place.
+
+![Phone composer, empty: a one-line message box above the toolbar](screenshots/1268-01-phone-composer-empty.png)
+
+![Phone composer while typing: the message box uses the full width above the toolbar](screenshots/1268-02-phone-composer-typing.png)
+
+![A reply on a phone with Copy and Read aloud in the row under it](screenshots/1268-03-phone-response-actions.png)
+
+On a phone (narrower than 640px) the short placeholder stays on one line.
+During an agent run there is a single **Stop**, an outline button on the
+composer toolbar that stays in view however far the panels above it scroll;
+the run status above shrinks to one line, and its longer explanation is kept
+for screen readers.
+The Active Tools row, which holds the **Auto-approve** switch, stays above the
+composer and shortens the switch to **Auto: On/Off**. The feedback button
+floats above the composer instead of taking a column beside it, and hides
+while you type; a phone or tablet held in landscape (a short touch screen)
+places it the same way, so the message box keeps the full width there too. The
+layout follows the on-screen keyboard.
 
 **General → Max Agent Iterations** bounds how many tool steps one agent turn
 may take. The slider's upper end is the ceiling your ATLAS administrator
@@ -153,7 +183,12 @@ confirmation before they run.
   the transcript and runs only after you click **Approve** (you can edit the
   arguments first, or **Reject** with an optional reason).
 - **On:** tool calls run without asking -- including calls in conversations
-  you are not currently viewing.
+  you are not currently viewing, and after you close the browser. The server
+  applies the switch, so a run does not stop to wait for a page that is gone.
+  Turning it off during a turn asks again before the next tool, including a
+  turn that is not saved to the server. That change reaches the runs your
+  open page is connected to. A run being handled by another server process
+  keeps the choice it started with until your page connects to that process.
 - **Auto-approve never answers admin-marked tools.** When an administrator
   marks a tool as requiring approval (per-tool `require_approval` or
   `FORCE_TOOL_APPROVAL_GLOBALLY`), auto-approve leaves its calls for you to
@@ -162,14 +197,16 @@ confirmation before they run.
 Some calls never reach the switch at all, admin-marked ones included. A policy
 hook can approve a call on its own, and approving an agent launch covers the
 tool calls made inside that sub-conversation, so neither prompts. A hook that
-*escalates* a call to "ask" is treated like any other unmarked call: with
-auto-approve on, it is approved automatically.
+*escalates* a call to "ask" wants a person to look at it, so auto-approve does
+not answer it; neither does it answer a call inside a conversation an agent
+launched that the launch approval did not cover. Those rows say auto-approve
+is on but the call needs your answer.
 
 The same switch sits on the **Active Tools** bar above the message box
 (**Auto-approve: Off / On**) whenever tools are selected, and each approval
 row says why it is asking: auto-approve is off, an administrator marked the
-tool as requiring approval, or auto-approve is on but the automatic approval could not be sent
-(for example while disconnected), so it waits for you.
+tool as requiring approval, or auto-approve is on but the server still asked
+and the automatic answer could not be sent, so it waits for you.
 
 ## Model capability icons
 
@@ -277,14 +314,25 @@ question is worth a search, so it may answer without reading the sources. If
 the search tool is turned off in your deployment, Atlas says so instead of
 quietly leaving your sources unread.
 
-## Launching sub-conversations
+## Launching subagents (sub-conversations)
 
-When your administrator has enabled it, the built-in `atlas_launch` tool lets a
-conversation start other conversations to work on pieces of a task. Tick
-`atlas_launch` in the tools list, then ask for the work to be split up. ATLAS
-discovers the current authorized workspaces and model names inside `atlas_launch`
-when needed. You can separately select `atlas_discover_launch_options` to inspect
-those choices, but ticking `atlas_launch` does not add that tool automatically. Launch is
+When your administrator has enabled it, the built-in **Launch Subagent** tool
+(`atlas_launch_subagent`) lets a conversation delegate pieces of a task to
+subagents: independent conversations that each work on their own. The tools
+that do this are listed together under **Subagents** in the built-in `atlas`
+server. Tick **Launch Subagent** in the tools list, then ask for the work to be
+split up. In the transcript, a delegated run shows up as a **Launch Subagent**
+tool call, and reading its answer as **Get Subagent Result**.
+
+These tools used to be called `atlas_launch`, `atlas_get_runs`, `atlas_result`,
+`atlas_follow_up` and `atlas_discover_launch_options`. The old names still
+work, so a saved prompt or workspace that mentions them does not need to be
+changed, but new prompts should use the new names.
+
+ATLAS discovers the current authorized workspaces and model names inside `atlas_launch_subagent`
+when needed. You can separately select **Discover Subagent Options**
+(`atlas_discover_subagent_options`) to inspect
+those choices, but ticking **Launch Subagent** does not add that tool automatically. Launch is
 blocked with an actionable error if discovery fails, returns no choices, or the
 launch arguments are not in the discovered options.
 
@@ -303,13 +351,13 @@ made always-approve, which still prompt inside the sub-conversation and pause it
 until you open that conversation and answer.
 
 The conversation that launched a sub-conversation can also talk back to it. Tick
-`atlas_follow_up` as well, and the model can send a finished sub-conversation its
+`atlas_follow_up_subagent` as well, and the model can send a finished sub-conversation its
 next message -- a correction, a clarifying question, the next step -- instead of
 starting a fresh one that has forgotten everything. The follow-up and its reply
 appear in the sub-conversation's own transcript, and it carries on with the same
 workspace and model it was launched with: if that workspace has since been
 deleted or is no longer available to you, the follow-up is refused rather than
-quietly moved to a different one. Approving the `atlas_follow_up` call
+quietly moved to a different one. Approving the `atlas_follow_up_subagent` call
 approves that turn's tool calls, the same way approving a launch does.
 
 A sub-conversation can never use a tool, model or data source you could not use

@@ -304,11 +304,12 @@ class AgenticLoop(AgentLoopProtocol):
             # but litellm needs dicts when re-sending messages to the LLM --
             # otherwise the tool_calls serialize to an empty array and providers
             # like OpenAI reject the follow-up call (breaking multi-step chains).
-            messages.append({
-                "role": "assistant",
-                "content": llm_response.content,
-                "tool_calls": [_to_tool_call_dict(tc) for tc in tool_calls],
-            })
+            # The message also carries the model's reasoning: reasoning models
+            # that require it back reject the next call without it (#1230).
+            # It lives only on this in-memory list for the rest of the turn.
+            messages.append(llm_response.assistant_message(
+                [_to_tool_call_dict(tc) for tc in tool_calls],
+            ))
             if llm_response.content and llm_response.content.strip():
                 # The loop is the single owner of narration persistence: write
                 # the intermediate assistant text straight into history (before
@@ -342,9 +343,10 @@ class AgenticLoop(AgentLoopProtocol):
                     # Trusted compliance level so RAG tools enforce the boundary;
                     # the model cannot set or change this.
                     "compliance_level": context.compliance_level,
-                    # Off-the-server turns: atlas_launch refuses to start a
+                    # Off-the-server turns: atlas_launch_subagent refuses to start a
                     # sub-conversation that would persist one (#925).
                     "incognito": context.incognito,
+                    "auto_approve_tools": context.auto_approve_tools is True,
                     # Required so MCP tool calls reuse a persistent session via
                     # MCPSessionManager. Without it, call_tool() falls back to a
                     # single-use session per call and stateful MCP servers raise
@@ -673,12 +675,19 @@ def _inject_steering(
                 "Truncated a steering message from %d to %d chars at step %d",
                 len(text), _STEERING_MAX_CHARS, step,
             )
-        messages.append({"role": "user", "content": text})
-        context.history.add_message(Message(
+        previous_user_ts = context.history.last_user_timestamp()
+        stored = Message(
             role=MessageRole.USER,
             content=text,
             metadata={"steered": True, "step": step},
-        ))
+        )
+        context.history.add_message(stored)
+        # The live request gets the same <message_time> tag later turns render
+        # for this row from history (issue #1275), so the bytes the model saw
+        # here stay a cacheable prefix. The stored content stays plain.
+        annotator = getattr(context, "time_annotator", None)
+        live = annotator.annotate(text, stored.timestamp, previous_user_ts) if annotator is not None else text
+        messages.append({"role": "user", "content": live})
         drained += 1
     if drained:
         logger.info(
@@ -707,7 +716,10 @@ def _fold_text_only_as_intermediate(
     content = llm_response.content or ""
     if not content:
         return
-    messages.append({"role": "assistant", "content": content})
+    # Same reasoning round-trip as a tool-call step (issue #1230).
+    message = llm_response.assistant_message()
+    message["content"] = content
+    messages.append(message)
     context.history.add_message(Message(
         role=MessageRole.ASSISTANT,
         content=content,

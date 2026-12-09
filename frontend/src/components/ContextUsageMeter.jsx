@@ -98,10 +98,10 @@ const ContextUsageMeter = ({ contextCompaction, disabled = false }) => {
         {isCompacting
           ? <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
           : <Gauge className={`w-3.5 h-3.5 shrink-0 ${LEVEL_ICON[level]}`} aria-hidden="true" />}
-        <span className="sm:hidden">{shortLabel}</span>
-        <span className="hidden sm:inline">{fullLabel}</span>
+        <span className="composer-narrow-show composer-xnarrow-hide sm:hidden">{shortLabel}</span>
+        <span className="composer-narrow-hide hidden sm:inline">{fullLabel}</span>
         {usage && (
-          <span className="hidden md:block w-12 h-1.5 rounded bg-gray-600 overflow-hidden shrink-0" aria-hidden="true">
+          <span className="composer-narrow-hide hidden md:block w-12 h-1.5 rounded bg-gray-600 overflow-hidden shrink-0" aria-hidden="true">
             <span className={`block h-full ${LEVEL_BAR[level]}`} style={{ width: `${percent}%` }} />
           </span>
         )}

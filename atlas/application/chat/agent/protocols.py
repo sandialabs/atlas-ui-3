@@ -33,13 +33,21 @@ class AgentContext:
     citation_register: Optional[Any] = None
     # Whether this turn's transcript stays off the server (incognito or local
     # save mode). Carried so tools that would themselves persist something can
-    # honour it -- ``atlas_launch`` refuses to start a sub-conversation, whose
+    # honour it -- ``atlas_launch_subagent`` refuses to start a sub-conversation, whose
     # transcript is saved by definition (#925).
     incognito: bool = False
+    # User opted into auto-approve for this turn. The tool gate reads the
+    # run record when one is bound; this copy covers a turn that is not a
+    # tracked run, so the decision still does not wait on a browser.
+    auto_approve_tools: bool = False
     # Context compaction for this run (issue #877): a RunCompactionGuard that
     # keeps the working transcript inside the model's window at step
     # boundaries and recovers from a context-length error. None disables it.
     compaction: Optional[Any] = None
+    # Tags user messages with their send time (issue #1275), so a steering
+    # message reaches the live model with the same bytes that later turns
+    # render for it from history. None means time injection is off.
+    time_annotator: Optional[Any] = None
 
 
 @dataclass

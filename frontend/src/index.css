@@ -912,6 +912,181 @@
   }
 }
 
+/* Composer box (issue #1268).
+   The message box spans the full width of one bordered box, with a compact
+   toolbar beneath it (attach, model, tools, prompt, context, dictation, stop,
+   send). The box answers the width it actually has -- a container query on
+   .composer-pinned, not the viewport -- so a narrow desktop window, a split
+   screen or an open canvas get the same narrow layout as a phone.
+   The textarea is rendered once and is never moved between parents; the
+   compact (empty, unfocused) and the expanded look differ only in these
+   rules, so focus, the caret, the on-screen keyboard and a dictation in
+   progress survive the change. The expanded box grows upward from a toolbar
+   that stays put, so nothing under the user's finger moves either. */
+.composer-pinned {
+  container-type: inline-size;
+  container-name: composer;
+}
+
+.composer-textarea {
+  min-height: 2.75rem;
+  padding: 0.625rem 0.875rem 0.25rem;
+  /* 16px: iOS zooms the page into any smaller focused field. */
+  font-size: 1rem;
+  line-height: 1.5rem;
+}
+
+.composer-toolbar-row {
+  display: flex;
+  /* When the settings wrap (a wide composer, long names) the action buttons
+     stay on the bottom line, by the thumb and under the cursor. */
+  align-items: flex-end;
+  gap: 0.375rem;
+  min-width: 0;
+  padding: 0.25rem 0.375rem 0.375rem;
+}
+
+/* Attach, dictation, stop and send. A minimum width, not a fixed one, so the
+   recording clock widens the dictation button instead of overflowing it. */
+.composer-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 2.25rem;
+  height: 2.25rem;
+  padding: 0 0.5rem;
+  border-radius: 0.5rem;
+  transition: background-color 150ms, color 150ms, border-color 150ms;
+}
+
+/* A finger needs a bigger target than a mouse pointer. */
+@media (pointer: coarse) {
+  .composer-icon-button {
+    min-width: 2.5rem;
+    height: 2.5rem;
+  }
+}
+
+/* The outline Stop's dark-theme red-300 text is too light on the light
+   theme's white; use red-700. */
+[data-theme="light"] .composer-stop-button {
+  color: rgb(185 28 28);
+  border-color: rgb(185 28 28);
+}
+
+@container composer (max-width: 40rem) {
+  /* Composing in a narrow box: once the user is in it (focus) or has a draft,
+     open it to two lines so a multiline prompt is comfortable to write and
+     review. Empty and unfocused it stays one line, which keeps the
+     transcript as tall as possible. */
+  .composer-shell:focus-within .composer-textarea,
+  .composer-shell[data-has-text="true"] .composer-textarea {
+    min-height: 4rem;
+  }
+
+  /* The header already has a workspace switcher; the one-row toolbar has no
+     room for a second one. */
+  .composer-workspace {
+    display: none !important;
+  }
+
+  /* The settings group never pushes into dictation, stop and send. A wider
+     composer wraps it onto a second line; here it stays one row. Its
+     labels are compact here (below), so it normally fits; when it still
+     cannot (a 320px phone mid agent run with many controls) it scrolls
+     sideways instead of overlapping them. The 3px padding, taken back by the
+     negative margin, keeps the focus rings (2px ring, 1px offset) inside the
+     scroller so they are not clipped. */
+  .composer-toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    padding: 3px;
+    margin: -3px;
+  }
+
+  .composer-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* The model pill truncates first, but never below a few characters: the
+     model is the setting people check most, so the other pills scroll
+     before it disappears. */
+  .composer-model-anchor {
+    min-width: 5rem;
+  }
+
+  .composer-model-anchor > button {
+    max-width: 100%;
+  }
+
+  /* A scroller would clip a panel opened from a trigger inside it, so the
+     panels open from the whole toolbar row instead (the row is outside the
+     scroller), spanning the composer's width, as on a phone. */
+  .composer-toolbar-row {
+    position: relative;
+  }
+
+  .composer-toolbar .composer-toolbar-anchor {
+    position: static;
+  }
+
+  .composer-toolbar .composer-toolbar-popover {
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+  }
+
+  /* The selectors' phone look, keyed on the composer's width rather than
+     the viewport's (their sm: utilities), so a narrow composer on a wide
+     screen gets it too. Text a narrow toolbar drops visually but keeps for
+     screen readers (the "tools" after the selected-tool count, the prompt
+     name): */
+  .composer-narrow-sr {
+    position: absolute !important;
+    width: 1px !important;
+    height: 1px !important;
+    padding: 0 !important;
+    margin: -1px !important;
+    overflow: hidden !important;
+    clip: rect(0, 0, 0, 0) !important;
+    white-space: nowrap !important;
+    border: 0 !important;
+  }
+
+  /* The context meter's short estimate instead of its full label and bar. */
+  .composer-narrow-show {
+    display: inline !important;
+  }
+
+  .composer-narrow-hide {
+    display: none !important;
+  }
+}
+
+@container composer (max-width: 26rem) {
+  /* A phone-width composer: attach, dictation, stop and send leave the
+     settings group about 150-200px. Trim it to icons so it fits without
+     scrolling in the common case: the context meter keeps only its gauge
+     (colour still shows the level; the accessible name keeps the numbers),
+     the tools and prompt pills drop their chevrons, and the pills sit
+     closer together. */
+  .composer-toolbar {
+    gap: 0.25rem;
+  }
+
+  .composer-xnarrow-hide {
+    display: none !important;
+  }
+
+  .composer-model-anchor {
+    min-width: 4rem;
+  }
+}
+
 /* The composer placeholder stays on one line and ellipsizes instead of
    wrapping into a second, clipped line when the message box is narrow (a
    landscape phone with the sidebar open, a narrowed desktop window). */
@@ -1067,8 +1242,14 @@
     overscroll-behavior-y: contain;
   }
 
-  .composer-toolbar {
+  /* Panels open from the whole toolbar row (attach to send), the bottom of
+     the composer box, so they span its full width. */
+  .composer-toolbar-row {
     position: relative;
+  }
+
+  .composer-toolbar {
+    position: static;
   }
 
   /* The selectors mark their wrapper and panel with these classes (Model,
@@ -1090,10 +1271,11 @@
        to the top of the chat area. --atlas-chat-top is that top edge,
        measured live (hooks/useChatTopVar.js), so the header, the compliance
        banner and any admin banner messages, wrapped or not, all count. The
-       3.5rem is the toolbar band under the panel: the 2rem toolbar and the
-       0.5rem footer padding below it, plus 1rem for the panel's own gap
-       (0.25rem, or 0.5rem for the Context panel) and clearance under the
-       chrome. The 5rem fallback is a phone's header plus a compliance
+       4rem is the toolbar band under the panel: the 2.5rem toolbar row (touch
+       sized buttons), the composer box's 0.375rem bottom padding and border,
+       and the 0.5rem footer padding below it, plus about 0.5rem for the
+       panel's own gap (0.25rem, or 0.5rem for the Context panel) and
+       clearance under the chrome. The 5rem fallback is a phone's header plus a compliance
        banner.
        The panels scroll inside (the tools search stays pinned), so there is
        no comfortable floor; a floor taller than the room is what pushed the
@@ -1101,14 +1283,7 @@
        valid and a sliver usable, and it wins only when the computed room is
        under 3rem -- a visible height under the chrome plus 6.5rem -- where
        nothing above the composer fits anyway. */
-    max-height: min(24rem, max(3rem, calc(var(--app-viewport-height, 100vh) - var(--atlas-chat-top, 5rem) - 3.5rem)));
-  }
-
-  /* The outline Stop is the only stop control on a phone. Its dark-theme
-     red-300 text is too light on the light theme's white; use red-700. */
-  [data-theme="light"] .composer-stop-button {
-    color: rgb(185 28 28);
-    border-color: rgb(185 28 28);
+    max-height: min(24rem, max(3rem, calc(var(--app-viewport-height, 100vh) - var(--atlas-chat-top, 5rem) - 4rem)));
   }
 }
 
@@ -1260,11 +1435,13 @@
    the rewind/edit entry point is discoverable on mobile and tablets. (#142)
    The code-block Copy button joins them for #1151: it lives in the sticky
    toolbar, and on touch devices a hover-revealed control inside an
-   always-visible toolbar must be visible to be tappable. */
+   always-visible toolbar must be visible to be tappable.
+   The read-aloud button (#1251) is revealed the same way and joins them. */
 @media (hover: none) {
   .edit-message-button,
   .correct-turn-button,
   .copy-message-button,
+  .read-aloud-button,
   .copy-button {
     opacity: 1;
   }

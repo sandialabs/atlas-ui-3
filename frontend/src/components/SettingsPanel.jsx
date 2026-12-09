@@ -16,6 +16,7 @@ import { FOCUS_RING } from '../utils/focusRing'
 import ToolsSettingsIcon from './ToolsSettingsIcon'
 import ThemePicker from '../themes/ThemePicker'
 import { RetroButton, RetroWindow } from '../themes/RetroControls'
+import AudioSettingsSection from './AudioSettingsSection'
 
 // Every tab this panel can show, in display order. Which ones are actually
 // visible depends on feature flags and admin membership (see visibleTabs).
@@ -346,7 +347,10 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
     // Reset every default-backed preference, including the immediate
     // context-owned switches. updateSettings merges over the latest stored
     // snapshot, so the payload must name them explicitly.
-    updateCtxSettings({ ...defaults, autoApproveTools: false, compactMessages: true })
+    // The audio switches go back to "no choice made", so the administrator's
+    // default visibility applies again (#1251); automatic dictation
+    // sending goes back off (#1269).
+    updateCtxSettings({ ...defaults, autoApproveTools: false, compactMessages: true, showSttButton: null, showTtsButton: null, autoSubmitDictation: false, ttsPlaybackRate: 1 })
     setSettings(defaults)
     setHasChanges(false)
   }
@@ -719,7 +723,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
                   {ctxSettings?.autoApproveTools ? 'Currently on.' : 'Currently off.'}
                 </strong>{' '}
                 {describeAutoApprove(!!ctxSettings?.autoApproveTools)}
-                {ctxSettings?.autoApproveTools && ' This includes tool calls in conversations you are not currently viewing.'}
+                {ctxSettings?.autoApproveTools && ' This includes tool calls in conversations you are not currently viewing, and it keeps working after you close the browser.'}
               </p>
             </div>
           </div>
@@ -797,6 +801,10 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
               </p>
             )}
           </div>
+
+          {/* Dictation and read-aloud buttons (#1251); renders nothing when
+              neither capability is available to this user. */}
+          <AudioSettingsSection reduceHelpText={reduceHelpText} />
 
           {/* Debug Mode Setting */}
           <div className="bg-gray-700 rounded-lg p-4">

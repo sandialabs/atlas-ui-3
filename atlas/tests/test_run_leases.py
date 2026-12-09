@@ -9,6 +9,7 @@ frozen owner by advancing its guard's injected clock.
 
 import asyncio
 import contextlib
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import fakeredis
@@ -398,6 +399,7 @@ async def test_non_owner_reads_the_shared_record_api_runs_only(server):
     assert status["status"] == "failed"
     assert status["interrupted"] is True
     assert status["error"] == INTERRUPTED_ERROR
+    assert status["end_reason"] == "owner_lost"
     task.cancel()
     browser_task.cancel()
 
@@ -428,18 +430,19 @@ async def test_launch_source_is_in_the_run_hash_before_the_launch_returns(server
     set_lease_guard(b.guard)
     run_id = str(uuid4())
     claim = await a.coordinator.claim(
-        run_id=run_id, conversation_id="conv-9", user_email=EMAIL, max_runs_per_user=5
+        run_id=run_id, conversation_id="conv-9", user_email=EMAIL, max_runs_per_user=5,
+        source=API_SOURCE,
     )
     record = a.registry.start(
         conversation_id="conv-9", user_email=EMAIL, title="task", run_id=run_id
     )
     record.claim = claim
     record.launch_spec = {"source": API_SOURCE, "model": "m"}
+    # The source is in the record from admission, before any lease mirror.
+    assert (await a.record(run_id))["source"] == API_SOURCE
 
-    # Claimed, but its owner has written nothing else yet: not a 404.
-    with pytest.raises(LaunchRefused) as refused:
-        await get_api_run_anywhere(run_id)
-    assert refused.value.code == "unavailable"
+    # Claimed, its owner has written no snapshot yet: already answerable.
+    assert (await get_api_run_anywhere(run_id))["status"] == "queued"
 
     await a.guard.publish_now(run_id)  # what launch_api_run awaits before the 202
     assert (await a.record(run_id))["source"] == API_SOURCE
@@ -691,7 +694,12 @@ async def test_tool_is_not_started_when_its_start_notification_finds_the_fence(
         set_current_run(record.run_id, record.conversation_id)
         await execute_single_tool(
             tool_call, {"session_id": "s1", "user_email": EMAIL}, tool_manager,
-            update_callback=AsyncMock(), config_manager=None, skip_approval=True,
+            update_callback=AsyncMock(), skip_approval=True,
+            # A launched run keeps admin-gated tools on the gate and fails
+            # closed without a policy, so give it one that gates nothing.
+            config_manager=SimpleNamespace(
+                app_settings=None, tool_approvals_config=SimpleNamespace(tools={})
+            ),
         )
 
     (outcome,) = await asyncio.gather(
@@ -788,20 +796,20 @@ async def test_terminal_projection_write_needs_the_claim(server):
     task.cancel()
 
 
-async def test_interrupted_run_without_a_source_is_unavailable(server):
+async def test_interrupted_api_run_before_its_first_mirror_is_answerable(server):
     a, b = Replica(server, "A"), Replica(server, "B")
     set_lease_guard(b.guard)
     run_id = str(uuid4())
     claim = await a.coordinator.claim(
-        run_id=run_id, conversation_id="conv-7", user_email=EMAIL, max_runs_per_user=5
+        run_id=run_id, conversation_id="conv-7", user_email=EMAIL, max_runs_per_user=5,
+        source=API_SOURCE,
     )
     assert claim is not None  # claimed; its owner died before the first mirror
     await a.client.hset(a.keys.run(run_id), "lease_expires_at", 1)
     await a.client.zadd(a.keys.live(), {run_id: 1})
     assert await b.guard.sweep_once() == [run_id]
-    with pytest.raises(LaunchRefused) as refused:
-        await get_api_run_anywhere(run_id)
-    assert refused.value.code == "unavailable"
+    status = await get_api_run_anywhere(run_id)
+    assert status["status"] == "failed" and status["interrupted"] is True
 
 
 async def test_fenced_run_does_not_save_its_stale_turn(server):
@@ -819,7 +827,7 @@ async def test_fenced_run_does_not_save_its_stale_turn(server):
         config_manager=MagicMock(), session_repository=MagicMock(),
         conversation_repository=MagicMock(),
     )
-    chat._save_conversation = MagicMock(return_value=True)
+    chat._save_conversation = AsyncMock(return_value=True)
     session = MagicMock()
     session.history.messages = []
     session.context = {}
@@ -1143,3 +1151,80 @@ async def test_started_guard_gates_releases_until_stopped(server):
     assert get_release_gate() == a.guard.gate_release
     await a.guard.stop()
     assert get_release_gate() is None
+
+
+async def test_orphan_takeover_records_owner_lost_in_the_projection(server):
+    store = MemoryExecutionStore()
+    set_execution_store(store)
+    a, b = Replica(server, "A"), Replica(server, "B")
+    record, task = await a.start()
+    publish = {
+        "type": "run_status", "status": "running", "run_id": record.run_id,
+        "conversation_id": "conv-1", "user_email": EMAIL,
+    }
+    await store.apply_event(publish)
+    await a.expire(record)
+    assert await b.guard.sweep_once() == [record.run_id]
+    doc = await store.get("conv-1", EMAIL)
+    assert doc["status"] == "failed"
+    assert doc["end_reason"] == "owner_lost"
+    task.cancel()
+
+
+async def test_lost_claim_records_fenced_on_the_stopped_run(server):
+    from atlas.core.coordination_metrics import outcome_for
+
+    a, b = Replica(server, "A"), Replica(server, "B")
+    record, task = await a.start()
+    await a.expire(record)
+    await b.guard.sweep_once()
+    claim = record.claim
+    a.registry.mark_detached(record.run_id)
+    await a.settle()
+    await a.coordinator.renew([claim], {record.run_id: "running"})
+    local = a.registry.get(record.run_id)
+    assert local.fenced and local.end_reason == "fenced"
+    assert outcome_for(local.status.value, local.end_reason) == "interrupted"
+    task.cancel()
+
+
+def test_shared_view_carries_admission_relations_before_the_first_snapshot():
+    from atlas.application.chat.runs.leases import shared_view
+
+    view = shared_view({"run_id": "r2", "status": "queued", "source": API_SOURCE,
+                        "parent_run_id": "p", "follow_up_of": "r1"})
+    assert (view["parent_run_id"], view["previous_run_id"]) == ("p", "r1")
+    plain = shared_view({"run_id": "r3", "status": "queued", "source": "",
+                         "parent_run_id": "", "follow_up_of": ""})
+    assert plain["parent_run_id"] is None and plain["previous_run_id"] is None
+
+
+async def test_fenced_owner_api_status_matches_shared_listing(server, monkeypatch):
+    from atlas.application.chat.runs import external_runs
+
+    a, b = Replica(server, "A"), Replica(server, "B")
+    record, task = await a.start()
+    try:
+        await a.expire(record)
+        assert await b.guard.sweep_once() == [record.run_id]
+        a.registry.mark_interrupted(record.run_id, INTERRUPTED_ERROR)
+        assert record.end_reason == "fenced"
+        # Replica.start uses the generic admission fixture; supply the retained
+        # API index entry that a real API admission would have published.
+        seconds, micros = await a.client.time()
+        await a.client.zadd(a.keys.api_index(EMAIL), {
+            record.run_id: seconds * 1000 + micros // 1000 + 60000,
+        })
+        monkeypatch.setattr(external_runs, "get_run_registry", lambda: a.registry)
+        set_lease_guard(a.guard)
+        set_run_coordinator(a.coordinator)
+        local = await get_api_run_anywhere(record.run_id)
+        listing = await external_runs.list_api_runs_anywhere(EMAIL)
+        assert len(listing) == 1
+        assert local["end_reason"] == listing[0]["end_reason"] == "owner_lost"
+        assert record.end_reason == "fenced"  # local fencing remains intact
+        monkeypatch.setattr(external_runs, "get_run_registry", lambda: b.registry)
+        set_lease_guard(b.guard)
+        assert (await get_api_run_anywhere(record.run_id))["end_reason"] == "owner_lost"
+    finally:
+        task.cancel()

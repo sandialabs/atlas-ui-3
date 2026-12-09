@@ -75,7 +75,7 @@ async def _turn(service, session_id, content, seen):
 
 async def _disconnect(service, session_id):
     """The old socket closing: its normal teardown ends the session."""
-    await main.cleanup_disconnected_session(service, session_id, USER, {"task": None})
+    await main.cleanup_disconnected_session(service, session_id, USER, main._ConnectionWork())
 
 
 @pytest.fixture
@@ -298,7 +298,7 @@ async def test_same_process_takeover_detaches_the_old_connection():
     # package-level singleton). Reset the mock so this assertion is about the
     # second teardown only.
     old.tool_manager.release_sessions.reset_mock()
-    await main.cleanup_disconnected_session(old, session_id, USER, {"task": None})
+    await main.cleanup_disconnected_session(old, session_id, USER, main._ConnectionWork())
     old.tool_manager.release_sessions.assert_not_called()
     with pytest.raises(SessionConflictError):
         await old.create_session(session_id, USER)
@@ -339,7 +339,10 @@ async def test_resume_rehydrates_from_chat_history_instead_of_the_snapshot(serve
     replica_b.conversation_repository.get_conversation_owner.return_value = USER
     resumed = await main._resume_connection_session(replica_b, str(session_id), USER)
     assert resumed.history.messages == []
-    assert resumed.context["conversation_id"] == "conv-42"
+    # The stored conversation is no longer the session's own: an id-less chat
+    # must not run in it (issue #1217). A follow-up that names it still loads
+    # it from chat history, below.
+    assert resumed.context["conversation_id"] != "conv-42"
 
     hydrate = AsyncMock(return_value=0)
     with patch.object(replica_b, "_hydrate_session_from_store", new=hydrate), \

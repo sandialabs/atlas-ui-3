@@ -28,6 +28,8 @@ from .manifest import record_process
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
+ADMIN_USER = "mr-admin@example.com"
+
 # Variables a child process needs to run at all; everything else is explicit.
 _PASSTHROUGH = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_RUNTIME_DIR")
 
@@ -257,6 +259,8 @@ def write_config(config_dir: Path, mock_llm_url: str) -> None:
                 "HARNESS_REPLICA": "${HARNESS_REPLICA}",
             },
             "groups": ["users"],
+            # Only the gated twin: the tools the REST runs' workspace selects never need approval.
+            "require_approval": ["approved_write"],
             "description": "Multi-replica harness side-effect counter",
             "compliance_level": "Public",
         }
@@ -298,6 +302,8 @@ def replica_env(
         "FEATURE_WORKSPACES_ENABLED": "true",
         "FEATURE_RAG_ENABLED": "false",
         "FEATURE_AGENT_RUNS_API_ENABLED": "true",
+        # The sub-conversation tools (atlas_launch_subagent and its readers).
+        "FEATURE_ATLAS_LAUNCH_ENABLED": "true",
         "REQUIRE_TOOL_APPROVAL_BY_DEFAULT": "false",
         "FORCE_TOOL_APPROVAL_GLOBALLY": "false",
         # The registry's built-in default. Until the cap is applied at startup
@@ -308,6 +314,10 @@ def replica_env(
         # every 2 s, a lost owner is declared interrupted within ~6-9 s.
         "RUN_LEASE_SECONDS": "6",
         "USE_MOCK_S3": "true",
+        # Admin identity for /admin/coordination (issue #1129).
+        "ADMIN_USERS": ADMIN_USER,
+        # Names the replica in [COORD] log lines and metrics.
+        "ATLAS_REPLICA_ID": f"replica-{name}",
         "LLM_MAX_RETRIES": "0",
         # Side-effect tool bookkeeping (inherited by the MCP child process).
         "HARNESS_SIDE_EFFECT_DIR": str(side_effect_dir),

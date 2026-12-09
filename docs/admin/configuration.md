@@ -1,6 +1,6 @@
 # Configuration Architecture
 
-Last updated: 2026-10-29
+Last updated: 2026-12-06
 
 The application uses a layered configuration system that loads settings from two primary sources in the following order of precedence:
 
@@ -104,12 +104,15 @@ MCP_RECONNECT_MAX_INTERVAL=300
 # Multiplier for exponential backoff (default: 2.0)
 MCP_RECONNECT_BACKOFF_MULTIPLIER=2.0
 
-# Timeout in seconds for MCP discovery calls - list_tools, list_prompts (default: 30)
+# Timeout in seconds for MCP discovery: connecting to a server at startup, and each
+# list_tools / list_prompts call (default: 30)
 MCP_DISCOVERY_TIMEOUT=30
 
 # Timeout in seconds for MCP tool calls (default: 120)
 MCP_CALL_TIMEOUT=120
 ```
+
+`MCP_DISCOVERY_TIMEOUT` also bounds the connection attempt itself during startup discovery. A server that never completes the MCP handshake (for example a stdio process that exits or stays silent after it is spawned) is recorded as failed with `Timeout connecting to MCP server` after that many seconds, and startup continues with the other servers instead of waiting indefinitely. Tools and prompts are discovered in two passes and servers are handled in parallel within each pass, so one server that never connects delays startup by about twice `MCP_DISCOVERY_TIMEOUT`. The upper bound is four times that value, for a server that connects just inside the deadline and then never answers `list_tools` / `list_prompts`.
 
 When `FEATURE_MCP_AUTO_RECONNECT_ENABLED=true`, the backend starts a background task that periodically retries connections for servers that previously failed to initialize.
 
@@ -151,15 +154,73 @@ AGENT_SLEEP_MAX_TURN_SECONDS=7200
 - **Deploys**: a turn parked in a long sleep delays graceful shutdown; expect such turns to be
   killed by a rolling restart.
 
-### Sub-Conversations (`atlas_launch`)
+### Subagents / Sub-Conversations (`atlas_launch_subagent`)
 
-A conversation can start other conversations through the built-in `atlas_launch` tool, ATLAS's
-equivalent of subagents (issue #925). The model supplies a `workspace`, a `model` and a
-`prompt`; the call returns the new conversation's id immediately and does not wait for it to
-finish. The child's transcript is its own conversation in the user's history.
+A conversation can delegate work to subagents through the built-in `atlas_launch_subagent`
+tool (issue #925). A subagent is a sub-conversation: the model supplies a `workspace`, a
+`model` and a `prompt`; the call returns the new conversation's id and a run id immediately
+and does not wait for it to finish. The child's transcript is its own conversation in the
+user's history.
+
+`atlas_discover_subagent_options` returns the models the main chat model picker offers the
+user: the static `models` their groups allow plus the team models of each Enterprise LiteLLM
+gateway they may use (issue #1227). With compliance levels enabled, only models approved for the
+conversation's current level are listed, since launching on any other is refused.
+
+#### Tool names and the deprecated aliases
+
+The subagent tools were renamed in issue #1141, because `atlas_launch` read as starting an
+ATLAS instance rather than delegating a task. The tools panel lists them under a
+**Subagents** heading:
+
+| Tool | Shown as | Deprecated alias |
+|---|---|---|
+| `atlas_launch_subagent` | Launch Subagent | `atlas_launch` |
+| `atlas_get_subagent_runs` | Get Subagent Runs | `atlas_get_runs` |
+| `atlas_get_subagent_result` | Get Subagent Result | `atlas_result` |
+| `atlas_follow_up_subagent` | Follow Up Subagent | `atlas_follow_up` |
+| `atlas_discover_subagent_options` | Discover Subagent Options | `atlas_discover_launch_options` |
+
+Parameters and return values are unchanged. The `get_subagent_*` tools only ever cover the
+sub-conversations the calling conversation launched, which is why they carry the subagent
+name; runs started from the browser or through the [agent-runs API](agent-runs-api.md) are
+not subagents and are not reachable through them.
+
+**Transition.** The old names remain callable as deprecated aliases, so existing agents,
+saved prompts, stored tool selections, saved workspaces and API clients keep working without
+changes:
+
+- A tool call under an old name runs the renamed tool. Each such call is logged at INFO as
+  `Deprecated tool name <old> called; running it as <new>`, so you can see what still
+  depends on an alias.
+- A tool selection that carries an old name enables the renamed tool. Only the new names
+  are advertised to the model and listed in the tools panel.
+- A [hook](hooks.md) matcher written against either spelling fires for a call under the
+  other one, so a deny or approval policy is neither retired by the rename nor bypassed
+  through an alias.
+- A mandatory-approval rule written under either spelling applies to a call under the other
+  one. In `mcp.json` these rules use the tool's short name under its server, not the
+  fully qualified name in the table above: `"atlas": {"require_approval": ["launch_subagent"]}`
+  (an existing `["launch"]` keeps working).
+- Tool-call hook payloads (`PreToolUse`, `PermissionRequest`, `PostToolUse`) report the
+  tool's current name in `tool_name` even when the model called a deprecated alias, and
+  the spelling actually used in `tool_name_called`. A hook script that compares
+  `tool_name` against an old name should be updated to the new one.
+- `UserPromptSubmit` payloads list `selected_tools` as the client sent them, so they may
+  hold either spelling. A script that keeps its own list of built-in tools (for example a
+  copy of `hook-examples/user_prompt_submit_strip_implied_search.py`) should add the new
+  names; until it does it treats them as unknown tools.
+
+Move prompts, hook scripts and clients to the new names when convenient. No removal is
+scheduled; if the aliases are ever retired, the release that does it will list the removal
+under Breaking Changes.
+
+The settings below keep their existing names (`FEATURE_ATLAS_LAUNCH_ENABLED`,
+`ATLAS_LAUNCH_MAX_DEPTH`, `ATLAS_LAUNCH_MAX_CHILDREN_PER_RUN`); no configuration change is
+needed.
 
 ```bash
-# Expose the atlas_launch tool (default: false). Only effective when chat history and
+# Expose the atlas_launch_subagent tool (default: false). Only effective when chat history and
 # agent mode are also enabled, since a launched run is a background run.
 FEATURE_ATLAS_LAUNCH_ENABLED=false
 
@@ -181,14 +242,22 @@ ATLAS_LAUNCH_MAX_CHILDREN_PER_RUN=3
   does not raise a user's ceiling on concurrent runs.
 - **Stopping a conversation stops the ones it launched**, including deeper descendants, and the
   same cascade applies when a run is stopped by `MAX_RUN_WALL_CLOCK_SECONDS`.
-- **Tool approval**: approving the `atlas_launch` call is the approval for the sub-conversation's
+- **Tool approval**: approving the `atlas_launch_subagent` call is the approval for the sub-conversation's
   own tool calls - and a launched run now appears in the history list while it executes (titled
   by its prompt), so an approval that does pause it has a visible place to be answered from.
   Tools an admin has pinned to mandatory approval (`FORCE_TOOL_APPROVAL_GLOBALLY` or
   per-tool config) are exempt from that approval and from the client's auto-approve: they still
-  prompt inside the sub-conversation, which pauses until the user opens it. Keep such tools out
-  of workspaces you expect to hand off.
-- **Follow-ups**: the same flag also exposes `atlas_follow_up`, which sends the next message
+  prompt inside the sub-conversation, which pauses until the user opens it. Only those tools
+  prompt; the sub-conversation's other tools run without asking. Keep such tools out of
+  workspaces you expect to hand off. A running sub-conversation cannot be steered: a message sent
+  to it is refused until it finishes (stop it, or wait).
+  **Contract for admins:** one approval of the launch call authorizes every tool in the chosen
+  workspace that is not admin-gated, and the sub-conversation runs those tools unattended, on
+  arguments the model picks, with no further prompt. The launch approval prompt shows the task and
+  workspace, not a per-tool list. If a tool must never run without a person looking at each call,
+  pin it with `require_approval: true` (or set `FORCE_TOOL_APPROVAL_GLOBALLY`); if the policy cannot
+  be read, every tool is treated as pinned.
+- **Follow-ups**: the same flag also exposes `atlas_follow_up_subagent`, which sends the next message
   to a finished sub-conversation. It runs as a new turn of that sub-conversation on the model,
   tools and data sources it was launched with, re-checked against the user's access at that
   moment (a tool it loses stays lost; a data source that cannot be authorized for one turn is
@@ -257,6 +326,16 @@ LLM_RETRY_MAX_WAIT_SECONDS=300
 - **Reverse proxies**: same consideration as `atlas_sleep` above -- a turn waiting out a backoff
   sends nothing over its WebSocket; keep proxy idle timeouts longer than the cap you configure.
 
+### Dictation and Read-Aloud
+
+Speech-to-text and text-to-speech are optional, off by default, and configured
+independently of the chat models with `FEATURE_AUDIO_STT_ENABLED` /
+`FEATURE_AUDIO_TTS_ENABLED` and the `AUDIO_STT_*` / `AUDIO_TTS_*` variables.
+See [Dictation and Read-Aloud](audio-stt-tts.md) for every setting, a Speaches
+example, gateway configuration, limits and retention. Enabling text-to-speech
+adds `media-src 'self' blob:` to the Content Security Policy when the policy
+has no `media-src` of its own.
+
 ### Welcome Screen Message
 
 The paragraph under the logo on the empty chat screen can be replaced per deployment with the `VITE_WELCOME_MESSAGE` frontend build-time variable (issue #1072):
@@ -270,35 +349,51 @@ VITE_WELCOME_MESSAGE="Choose a model to begin. Contact your administrator for he
 *   **Plain text.** The value is rendered as text, not HTML; any markup in it is displayed literally. Wrapping and styling match the default message.
 *   The resolved value is printed with the other branding variables in the `[atlas-ui-3] Vite build-time environment` log at the start of a frontend build.
 
-## System Prompt Time Injection (issue #823)
+## Time Injection (issues #823, #1275)
 
-The current date/time is appended to the rendered system prompt on every turn so the model
-knows what "now" is. When a meaningful gap has opened between turns, an explicit
-"approximately N minutes have elapsed since your previous prompt" note is appended too, so
-the model can reason about long pauses (a status may have resolved, a deadline may have
-passed). The gap is measured from the previous *user* message, so the figure reflects the
-time since the user last wrote, not the wall-clock between two assistant turns. This
-enrichment is applied to both the default system prompt and a user-supplied custom system
-prompt; it is runtime addition, not part of the prompt template, so existing templates are
-unchanged.
+Each user message sent to the model starts with a short tag giving the date and time that
+message was sent, for example:
+
+```
+<message_time>2026-12-06 14:30 UTC; about 45 minutes after the previous user message</message_time>
+
+What changed since this morning?
+```
+
+The latest user message is the current turn, so its tag tells the model what "now" is. When
+the gap since the previous user message meets `SYSTEM_PROMPT_TIME_REFRESH_MINUTES`, the tag
+also says how long it has been, so the model can reason about long pauses (a status may have
+resolved, a deadline may have passed).
 
 ```bash
+# Turn time injection off entirely (default true). When false the model gets no
+# date/time information from ATLAS.
+TIME_INJECTION_ENABLED=true
 # IANA timezone name for the displayed time (default UTC). Unknown names fall
 # back to UTC. No per-user timezone plumbing is required.
 SYSTEM_PROMPT_TIMEZONE=UTC
-# Append the elapsed-time note when the gap between this turn and the previous
-# user message meets/exceeds this many minutes (default 5; 0 disables the note
-# but still injects the current date/time).
+# Add the elapsed-time note when the gap between a user message and the
+# previous one meets/exceeds this many minutes (default 5; 0 drops the note
+# but still sends the date/time).
 SYSTEM_PROMPT_TIME_REFRESH_MINUTES=5
 ```
 
-- **Always on**: the current date/time is injected on every turn regardless of the refresh
-  setting; the refresh only gates the *elapsed-time note*.
-- **No session state**: the gap is derived from the conversation history's existing message
-  timestamps (which the conversation loader preserves across save/reload), so no extra
-  per-session tracking is required.
-- **Custom prompts**: a custom system prompt still fully replaces the default *template*
-  content (issue #153); the time/elapsed lines are appended after the custom text.
+- **The system prompt is never changed.** Until #1275 the time was appended to the system
+  prompt on every turn. Prompt caching (Anthropic, Bedrock, OpenAI) matches requests by
+  exact prefix, so a timestamp in the system prompt meant nothing after it could be read
+  from cache once turns were a minute apart. The default prompt, a custom prompt and the
+  team-prompt platform message are now sent exactly as written.
+- **Earlier turns stay cacheable.** Each tag is rendered from the message's stored
+  timestamp, never from the clock, so a message carries the same tag on every later turn
+  and the request prefix is byte-identical from one turn to the next. The stored
+  conversation history is not modified; the tag is added only to the outgoing request.
+- **Attachments**: when images or PDFs are attached inline, the tag sits at the start of
+  the message's text block.
+- **Searches use the user's words**: the tag is removed before the last user message is
+  used as a RAG query (and from the conversation sent to v1 HTTP RAG backends) and before
+  it is quoted in the tool-synthesis prompt.
+- **Names**: `SYSTEM_PROMPT_TIMEZONE` and `SYSTEM_PROMPT_TIME_REFRESH_MINUTES` keep their
+  pre-#1275 names, so existing deployments need no change.
 
 ## Security Configuration (CSP and Headers)
 

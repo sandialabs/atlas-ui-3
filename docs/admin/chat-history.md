@@ -1,6 +1,6 @@
 # Chat History Persistence
 
-Last updated: 2026-11-06
+Last updated: 2026-11-09
 
 ## Overview
 
@@ -268,6 +268,14 @@ Four tables are created:
 | `tags` | User-defined tags for organizing conversations |
 | `conversation_tags` | Many-to-many junction between conversations and tags |
 
+The team prompt library (issue #1169, migration `004`) adds four more tables:
+`prompt_library_prompts` (entries and their drafts), `prompt_library_versions`
+(immutable published versions, unique on prompt and version number),
+`prompt_library_grants` (group and user sharing, one row per grantee) and
+`prompt_library_audit_events` (governance events, no prompt text). The
+migration is additive; existing tables, including `user_prompts`, are not
+changed. See [Team Prompt Library](../user-guide/team-prompt-library/README.md).
+
 **DuckDB compatibility note**: No database-level foreign key constraints are used because DuckDB does not support CASCADE or UPDATE on FK-constrained tables. Referential integrity is enforced in the application layer.
 
 ## Alembic Migrations
@@ -385,7 +393,10 @@ without creating a server record.
 ## Frontend
 
 The sidebar shows:
-- **Conversation list** with title, preview, timestamp, message count, and tags
+- **Conversation list** with title, preview, timestamp, message count, and tags.
+  A conversation launched by the
+  [Agent Runs REST API](agent-runs-api.md#how-the-user-sees-an-api-conversation)
+  carries an **AUTO** tag before its title
 - **Search bar** for filtering by title or content
 - **Tag filter** buttons for quick filtering
 - **Load more** at the bottom of the list, which appends the next page of

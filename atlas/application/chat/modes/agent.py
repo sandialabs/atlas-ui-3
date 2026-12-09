@@ -121,6 +121,7 @@ class AgentModeRunner:
         agent_loop_strategy: Optional[str] = None,
         steering: Optional[SteeringChannel] = None,
         compaction: Optional[Any] = None,
+        time_annotator: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Execute agent mode.
@@ -142,6 +143,8 @@ class AgentModeRunner:
                 while a loop is genuinely consuming it.
             compaction: Optional RunCompactionGuard (issue #877) that keeps
                 the run's working transcript inside the model's context.
+            time_annotator: Optional MessageTimeAnnotator (issue #1275) used to
+                tag steering messages the way later turns render them.
 
         Returns:
             Response dictionary
@@ -165,6 +168,7 @@ class AgentModeRunner:
             compliance_level=session.context.get("compliance_level"),
             # Stashed on the session by ChatService for this turn (#925).
             incognito=bool(session.context.get("incognito", False)),
+            auto_approve_tools=session.context.get("auto_approve_tools") is True,
             # One register per turn, seeded from the numbers this conversation
             # has already used so ``[3]`` means one document for the whole
             # transcript (issue #874). Owned here, not by the loop: an
@@ -172,6 +176,7 @@ class AgentModeRunner:
             # agent already read still have to reach the closing message.
             citation_register=new_register(session.history.messages),
             compaction=compaction,
+            time_annotator=time_annotator,
         )
 
         # Artifact processor wrapper for handling tool results.

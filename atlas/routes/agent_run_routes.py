@@ -4,11 +4,11 @@ One master key (``AGENT_RUNS_API_KEY``) authenticates one trusted service,
 which may act on behalf of any user. The endpoints mirror the built-in
 sub-conversation tools a conversation already has:
 
-* ``GET  /api/agent-runs/options`` -- ``atlas_discover_launch_options``
-* ``POST /api/agent-runs`` -- ``atlas_launch``
-* ``GET  /api/agent-runs`` -- ``atlas_get_runs``
-* ``GET  /api/agent-runs/{run_id}`` -- ``atlas_result``
-* ``POST /api/agent-runs/{run_id}/follow-up`` -- ``atlas_follow_up``
+* ``GET  /api/agent-runs/options`` -- ``atlas_discover_subagent_options``
+* ``POST /api/agent-runs`` -- ``atlas_launch_subagent``
+* ``GET  /api/agent-runs`` -- ``atlas_get_subagent_runs``
+* ``GET  /api/agent-runs/{run_id}`` -- ``atlas_get_subagent_result``
+* ``POST /api/agent-runs/{run_id}/follow-up`` -- ``atlas_follow_up_subagent``
 * ``POST /api/agent-runs/{run_id}/cancel`` -- stop, as in the UI
 
 These paths are exempt from the browser auth middleware (identity header,
@@ -25,14 +25,14 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
+from atlas.application.chat.runs.commands import cancel_api_run_addressed
 from atlas.application.chat.runs.external_runs import (
     agent_runs_api_enabled,
-    cancel_api_run,
     follow_up_api_run,
     get_api_run_anywhere,
     launch_api_run,
     list_api_options,
-    list_api_runs,
+    list_api_runs_anywhere,
 )
 from atlas.application.chat.runs.launcher import LaunchRefused
 from atlas.core.agent_runs_paths import AGENT_RUNS_PREFIX
@@ -48,7 +48,6 @@ _STATUS_FOR_CODE = {
     "workspace_not_found": 404,
     "run_not_found": 404,
     "model_not_available": 422,
-    "no_static_model_source": 422,
     "no_authorized_tools": 422,
     "classification_refused": 422,
     "approval_required": 409,
@@ -58,6 +57,12 @@ _STATUS_FOR_CODE = {
     "idempotency_conflict": 409,
     "idempotency_in_progress": 409,
     "concurrency_limit": 429,
+    # Run control routed to another replica (issue #1128).
+    "owner_unavailable": 503,
+    "command_expired": 503,
+    "command_in_progress": 409,
+    "command_timeout": 504,
+    "stale_generation": 503,
     "persistence_unavailable": 503,
     "unavailable": 503,
 }
@@ -221,6 +226,13 @@ class RunStatusModel(BaseModel):
     updated_at: float
     ended_at: Optional[float] = None
     error: Optional[str] = None
+    end_reason: Optional[str] = Field(
+        None,
+        description=(
+            "Why a terminal run ended: completed, user_cancelled, error, "
+            "wall_clock_limit, replica_shutdown, owner_lost or fenced (interrupted)."
+        ),
+    )
     title: Optional[str] = None
     detached: bool = False
     depth: int = 0
@@ -341,7 +353,10 @@ async def list_runs(
     user: Optional[str] = Query(None, min_length=1, max_length=320, pattern=r"^\S+$"),
 ):
     """API-started runs still retained, newest first, optionally for one user."""
-    return {"runs": list_api_runs(user)}
+    try:
+        return {"runs": await list_api_runs_anywhere(user)}
+    except LaunchRefused as e:
+        raise _refused(e)
 
 
 @router.get("/{run_id}", response_model=RunStatusModel, responses=_ERRORS)
@@ -390,10 +405,28 @@ async def follow_up_run(
     return _respond_handle(handle, response)
 
 
-@router.post("/{run_id}/cancel", response_model=RunStatusModel, responses=_ERRORS)
+@router.post(
+    "/{run_id}/cancel",
+    response_model=RunStatusModel,
+    responses={**_ERRORS, 504: {"model": ErrorResponse}},
+)
 async def cancel_run(run_id: str):
-    """Stop an API-started run and any sub-conversations it launched."""
+    """Stop an API-started run and any sub-conversations it launched.
+
+    Any replica accepts the request. A run another replica is executing is
+    stopped there (issue #1128) and the response is that replica's answer. A
+    504 means the owner did not confirm in time; repeating the cancel is safe.
+    """
     try:
-        return cancel_api_run(run_id)
+        answer = await cancel_api_run_addressed(run_id)
     except LaunchRefused as e:
         raise _refused(e)
+    return _routed_status(answer)
+
+
+def _routed_status(answer: dict):
+    """A run-control reply as the cancel response, or the HTTP error it maps to."""
+    if answer.get("ok"):
+        return (answer.get("payload") or {}).get("status")
+    code = answer.get("code") or "unavailable"
+    raise _error(_STATUS_FOR_CODE.get(code, 503), code, answer.get("message") or "Run control failed.")

@@ -33,20 +33,24 @@ from typing import Any, Dict, List, Optional
 
 from redis.exceptions import WatchError
 
+from atlas.application.chat.runs.context import is_foreign_run_frame
+from atlas.application.chat.runs.coordination import RUN_RETENTION_SECONDS
 from atlas.core.user_identity import normalize_user_email
 
 logger = logging.getLogger(__name__)
 
 PROJECTION_TTL_SECONDS = 24 * 60 * 60
 # A finished run's document only has to outlive the clients still reconciling
-# it. Its rows are in history, so it is not kept for the full day.
-TERMINAL_PROJECTION_TTL_SECONDS = 15 * 60
+# it (RUN_RETENTION_SECONDS). Its rows are in history, so it is not kept for the
+# full day.
 _MAX_STR_CHARS = 8000
 _MAX_DEPTH = 6
 _TERMINAL_INVOCATION = frozenset(
     {"completed", "failed", "interrupted", "expired", "rejected"}
 )
 _TERMINAL_RUN = frozenset({"completed", "failed", "cancelled"})
+# The run statuses that end a run, for callers outside this module.
+TERMINAL_RUN_STATUSES = _TERMINAL_RUN
 _SLEEP_TOOLS = frozenset({"atlas_sleep", "atlas_agent_sleep"})
 _INPUT_EVENTS = frozenset({"tool_approval_request", "elicitation_request"})
 # A different run_id may replace the document only when the event opens work.
@@ -101,6 +105,16 @@ def approval_storage_key(
     return f"{email}:{invocation_id_value}"
 
 
+def run_is_off_record(run_id: Optional[str]) -> bool:
+    """Whether ``run_id`` is a run on this replica that shares nothing (#1128)."""
+    if not run_id:
+        return False
+    from atlas.application.chat.runs.registry import get_run_registry
+
+    record = get_run_registry().get(str(run_id))
+    return record is not None and record.off_record
+
+
 def execution_identity(session_context: Optional[dict], tool_call_id: str, tool_name: Optional[str] = None) -> dict:
     """Identity fields stamped on a tool frame and on the projection."""
     from atlas.application.chat.runs.context import get_current_run
@@ -122,7 +136,9 @@ def execution_identity(session_context: Optional[dict], tool_call_id: str, tool_
     }
     if tool_name:
         identity["tool_name"] = tool_name
-    if run_id and tool_call_id:
+    # An off-record run has no invocation id: the id keys the projection row and
+    # the shared approval outcome, so without it both stay process-local.
+    if run_id and tool_call_id and not run_is_off_record(run_id):
         identity["invocation_id"] = invocation_id(str(run_id), step, str(tool_call_id))
     return identity
 
@@ -338,6 +354,10 @@ def _apply_run_status(doc: dict, event: dict) -> bool:
     doc["status"] = status
     doc["activity"] = status
     doc["waiting_on"] = None
+    # Why it ended (issue #1129), so a replica that did not run it can tell
+    # "interrupted by a shutdown" (replica_shutdown) from a plain failure.
+    if event.get("end_reason"):
+        doc["end_reason"] = str(event["end_reason"])
     doc["pending_requests"] = {}
     # A run that ended cannot still be running a tool. Close any row that never
     # reported, so a client reconciling this snapshot stops spinning it.
@@ -421,6 +441,8 @@ def public_projection(doc: dict) -> dict:
         "status": doc.get("status") or "running",
         "activity": doc.get("activity") or "executing",
         "waiting_on": doc.get("waiting_on"),
+        "end_reason": doc.get("end_reason"),
+        "updated_at": doc.get("updated_at"),
         "invocations": invocations,
         "pending_requests": list(doc.get("pending_requests", {}).values()),
     }
@@ -540,7 +562,17 @@ def merge_execution_into_messages(messages: Optional[list], projection: dict) ->
     return merged
 
 
-def merge_run_snapshots(local_runs: List[dict], shared: List[dict]) -> List[dict]:
+# Run-record fields a replica copies onto a run it lists but does not own.
+_LINEAGE_FIELDS = (
+    "parent_run_id", "parent_conversation_id", "title", "launch_origin", "depth",
+)
+
+
+def merge_run_snapshots(
+    local_runs: List[dict],
+    shared: List[dict],
+    ended_for: Optional[str] = None,
+) -> List[dict]:
     """Overlay shared projections onto the process-local run list.
 
     A replica that did not start the run still has the projection, so the
@@ -549,6 +581,12 @@ def merge_run_snapshots(local_runs: List[dict], shared: List[dict]) -> List[dict
     Every local run is kept. A conversation can hold a finished turn and a
     running one at once (both retained in the registry), so the projection is
     matched to the local run with its run_id, never by conversation alone.
+
+    ``ended_for`` names the conversation a client is watching for the end of a
+    run another replica owns (issue #1219). Its finished projection is kept
+    as a terminal entry, so that client learns how the run ended instead of
+    seeing it vanish; a live run this replica holds for it still wins, an
+    earlier finished one does not.
     """
     merged = [dict(run) for run in local_runs]
     by_run = {run.get("run_id"): run for run in merged if run.get("run_id")}
@@ -568,6 +606,25 @@ def merge_run_snapshots(local_runs: List[dict], shared: List[dict]) -> List[dict
             # replica holds for the conversation. A finished projection is
             # not a new active run either: keeping it for the document TTL
             # would leave "Needs approval" on a run that already ended.
+            if (
+                projection_status in _TERMINAL_RUN
+                and conversation_id == ended_for
+                and conversation_id not in active_conversations
+            ):
+                merged.append({
+                    "run_id": projection.get("run_id"),
+                    "conversation_id": conversation_id,
+                    "status": projection_status,
+                    "end_reason": projection.get("end_reason"),
+                    # When the run ended, on the same clock as a local run's
+                    # `created_at`, so a client can tell which finished run of
+                    # the conversation is the newer one.
+                    "created_at": projection.get("updated_at"),
+                    "execution_revision": projection.get("revision"),
+                    "detached": True,
+                })
+                local_conversations.add(conversation_id)
+                continue
             if projection_status in _TERMINAL_RUN or conversation_id in active_conversations:
                 continue
             if conversation_id in local_conversations and not projection.get("run_id"):
@@ -580,6 +637,10 @@ def merge_run_snapshots(local_runs: List[dict], shared: List[dict]) -> List[dict
                 "activity": projection.get("activity"),
                 "execution_revision": projection.get("revision"),
                 "detached": True,
+                # Lineage from the shared run record (issue #1222), so an
+                # unsaved child another replica owns still nests under its
+                # parent instead of showing as a top-level conversation.
+                **{key: projection[key] for key in _LINEAGE_FIELDS if key in projection},
             })
             active_conversations.add(conversation_id)
             continue
@@ -652,7 +713,7 @@ def _outcome_keys(doc: Optional[dict], email: str, indexed=()) -> List[str]:
 
 def _ttl_for(doc: dict) -> int:
     if doc.get("status") in _TERMINAL_RUN:
-        return TERMINAL_PROJECTION_TTL_SECONDS
+        return RUN_RETENTION_SECONDS
     return PROJECTION_TTL_SECONDS
 
 
@@ -1032,13 +1093,37 @@ async def publish_execution_event(event: dict) -> Optional[dict]:
     try:
         from atlas.application.chat.runs.leases import may_publish_for_run
 
+        # Defence in depth: an off-record run's frames carry no invocation id
+        # (see ``execution_identity``), and nothing it emits is stored.
+        if isinstance(event, dict) and run_is_off_record(event.get("run_id")):
+            return None
         if not await may_publish_for_run(event.get("run_id") if isinstance(event, dict) else None):
             logger.info("dropped a projection write from a run this replica no longer owns")
             return None
         return await get_execution_store().apply_event(event)
-    except Exception:
+    except Exception as exc:
         logger.warning("execution projection update failed", exc_info=True)
+        _record_projection_failure(exc, "projection_write")
         return None
+
+
+def _record_projection_failure(exc: BaseException, op: str) -> None:
+    """Count a projection error; a Redis error also marks Redis down (#1129).
+
+    The projection is best effort, so its callers swallow these errors. Without
+    this a Redis outage that only hit the projection would show up as nothing
+    more than a warning with a traceback.
+    """
+    try:
+        from atlas.core.coordination_metrics import coordination_metrics
+        from atlas.infrastructure.redis.client import is_redis_connectivity_error
+
+        metrics = coordination_metrics()
+        metrics.incr("atlas_projection_failures_total", op=op)
+        if is_redis_connectivity_error(exc):
+            metrics.dependency_failed("redis", exc, op=op)
+    except Exception:  # pragma: no cover - bookkeeping must never escape a best-effort path
+        logger.debug("recording a projection failure failed", exc_info=True)
 
 
 async def attach_execution(conversation: Optional[dict], user_email: Optional[str]) -> Optional[dict]:
@@ -1047,10 +1132,15 @@ async def attach_execution(conversation: Optional[dict], user_email: Optional[st
         return conversation
     try:
         doc = await get_execution_store().get(str(conversation["id"]), user_email)
-    except Exception:
+    except Exception as exc:
         logger.warning("execution projection read failed", exc_info=True)
+        _record_projection_failure(exc, "projection_read")
         return conversation
     if not doc:
+        return conversation
+    # A run another replica owns is shown only when its record says it may be
+    # (issue #1219); any doubt hides it.
+    if not await _may_show_run(doc.get("run_id")):
         return conversation
     projection = public_projection(doc)
     merged = dict(conversation)
@@ -1059,6 +1149,21 @@ async def attach_execution(conversation: Optional[dict], user_email: Optional[st
     merged["message_count"] = len(merged["messages"])
     merged["run_activity"] = projection.get("activity")
     return merged
+
+
+async def _may_show_run(run_id: Optional[str]) -> bool:
+    """Whether the run's projection may be shown from this replica."""
+    if not run_id:
+        return True
+    from atlas.application.chat.runs import get_run_registry
+    from atlas.application.chat.runs.in_flight import ScopeLookupUnavailable, shareable_remote_run_ids
+
+    if get_run_registry().get(str(run_id)) is not None:
+        return True
+    try:
+        return str(run_id) in await shareable_remote_run_ids([str(run_id)])
+    except ScopeLookupUnavailable:
+        return False
 
 
 async def forget_conversations(user_email: str, conversation_ids: Optional[List[str]] = None) -> None:
@@ -1078,12 +1183,54 @@ async def forget_conversations(user_email: str, conversation_ids: Optional[List[
         logger.warning("execution projection delete failed", exc_info=True)
 
 
-async def list_execution_snapshots(user_email: str) -> List[dict]:
+async def list_execution_snapshots(user_email: str, *, strict: bool = False) -> List[dict]:
+    """The user's shared projections. A store failure reads as empty unless
+    ``strict``, which re-raises so a caller can tell "no runs" from "unknown"."""
     try:
-        return await get_execution_store().list_for_user(user_email)
+        projections = await get_execution_store().list_for_user(user_email)
     except Exception:
+        if strict:
+            raise
         logger.warning("execution projection list failed", exc_info=True)
         return []
+    return await _attach_run_lineage(projections, user_email)
+
+
+async def _attach_run_lineage(projections: List[dict], user_email: str) -> List[dict]:
+    """Add the shared run record's lineage to each open projection.
+
+    A projection says what a run is doing, not where it sits in the
+    conversation tree; the run record admission wrote does. Only open runs
+    need it (a finished one is not listed again), and a record that cannot be
+    read leaves the projection as it was.
+    """
+    from atlas.application.chat.runs.control_bus import get_run_control_bus
+    from atlas.application.chat.runs.run_directory import lineage_from_record
+
+    bus = get_run_control_bus()
+    if bus is None:
+        return projections
+    owner = normalize_user_email(user_email)
+
+    async def read(projection: dict):
+        run_id = projection.get("run_id")
+        if not run_id or projection.get("status") in _TERMINAL_RUN:
+            return None
+        try:
+            return await bus.directory.record(str(run_id))
+        except Exception as exc:
+            logger.warning("run lineage read failed", exc_info=True)
+            _record_projection_failure(exc, "lineage_read")
+            return None
+
+    records = await asyncio.gather(*(read(p) for p in projections))
+    enriched = []
+    for projection, record in zip(projections, records):
+        if not record or record.get("user_email") != owner:
+            enriched.append(projection)
+        else:
+            enriched.append({**projection, **lineage_from_record(record)})
+    return enriched
 
 
 async def wait_for_shared_approval(request, timeout: Optional[float], request_key: Optional[str]) -> dict:
@@ -1113,8 +1260,19 @@ async def wait_for_shared_approval(request, timeout: Optional[float], request_ke
         return remote.result()
     finally:
         for task in (local, remote):
-            if task is not None and not task.done():
+            if task is None:
+                continue
+            if not task.done():
                 task.cancel()
+                continue
+            if task.cancelled():
+                # Future.cancel already cleared the unretrieved-exception
+                # flag. exception() would only raise CancelledError.
+                continue
+            # The loser can finish with TimeoutError in the same beat as the
+            # winner. Nothing else awaits it. exception() returns that error
+            # and marks it retrieved, so the loop does not log it later.
+            task.exception()
 
 
 async def _poll_resolution(request_key: str, timeout: Optional[float]) -> dict:
@@ -1161,7 +1319,8 @@ def stamp_callback_identity(inner, identity: dict):
         return inner
 
     async def tagged(payload):
-        payload = _with_invocation_identity(payload, identity)
+        if not is_foreign_run_frame(payload, identity.get("run_id")):
+            payload = _with_invocation_identity(payload, identity)
         if inner is not None:
             await inner(payload)
 
@@ -1171,14 +1330,14 @@ def stamp_callback_identity(inner, identity: dict):
 def observe_tool_callback(inner, identity: dict):
     """Publish tool frames into the projection, then forward them.
 
-    No-op wrapper when this call has no run identity, so untracked turns keep
-    the payload shape they had before.
+    No-op wrapper when this call has no invocation identity (no run, or an
+    off-record one), so its payload keeps the shape it had before.
     """
     if not identity.get("invocation_id"):
         return inner
 
     async def tagged(payload):
-        if isinstance(payload, dict):
+        if isinstance(payload, dict) and not is_foreign_run_frame(payload, identity.get("run_id")):
             merged = _with_invocation_identity(payload, identity)
             event = dict(merged)
             event["user_email"] = identity.get("user_email")

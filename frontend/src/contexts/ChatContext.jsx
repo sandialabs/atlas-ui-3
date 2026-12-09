@@ -3,20 +3,24 @@ import { createContext, useContext, useEffect, useState, useCallback, useMemo, u
 import { useWS } from './WSContext'
 import { useToast } from '../components/ui/toastContext'
 import { useChatConfig } from '../hooks/chat/useChatConfig'
-import { useSelections, isUserPromptKey, userPromptIdFromKey, isPersonaKey, personaIdFromKey, personaSurvivesComplianceFilter } from '../hooks/chat/useSelections'
+import { useSelections, isUserPromptKey, userPromptIdFromKey, isPersonaKey, personaIdFromKey, personaSurvivesComplianceFilter, isLibraryPromptKey, isLibraryDraftKey, libraryPromptKey } from '../hooks/chat/useSelections'
 import { useComplianceLevels } from '../hooks/chat/useComplianceLevels'
 import { isComplianceAccessible, classificationsOf, complianceLevelsReady, keysExcludedByCompliance, isModelComplianceAccessible, firstCompliantModel, COMPLIANCE_EXEMPT } from '../utils/complianceAccess'
 import { complianceDisplayName } from '../utils/complianceDisplay'
 import { useUserPrompts } from '../hooks/useUserPrompts'
+import { usePromptLibrary } from '../hooks/usePromptLibrary'
+import { resolveLibrarySelection } from '../utils/libraryPromptSelection'
 import { usePersonas } from '../hooks/usePersonas'
 import { useWorkspaces, isStaleWorkspacePointer } from '../hooks/useWorkspaces'
 import { useAgentMode } from '../hooks/chat/useAgentMode'
 import { useMessages } from '../hooks/chat/useMessages'
 import { useFiles } from '../hooks/chat/useFiles'
 import { useSettings } from '../hooks/useSettings'
+import { newRequestId, rememberSteerFrame, takeSteerRetry } from '../utils/steerRetry'
 import { usePersistentState } from '../hooks/chat/usePersistentState'
 import { createWebSocketHandler, cleanupStreamState } from '../handlers/chat/websocketHandlers'
 import { useConversationRuns, isRunActive } from '../hooks/chat/useConversationRuns'
+import { interruptedRunNotice } from '../utils/interruptedRunNotice'
 import { useContextCompaction } from '../hooks/chat/useContextCompaction'
 import { usePollingWithBackoff } from '../hooks/usePollingWithBackoff'
 import { saveConversation as saveLocalConv } from '../utils/localConversationDB'
@@ -31,11 +35,29 @@ import { resolveTurnDataSources } from '../utils/ragSources'
 import { SEARCH_TOOL, ATLAS_SERVER, migrateToolName } from '../constants/atlasTools'
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
+import { clientMayAutoApprove } from '../utils/toolApproval'
+import { authRecovery, PROBE_OK } from '../utils/authRecovery'
+import { discardReauthSnapshot, hasReauthSnapshot, peekReauthSnapshot, saveReauthSnapshot, serverRecordCoversSnapshot } from '../utils/reauthConversationSnapshot'
 
 // Safety timeout for stuck thinking state (no backend response)
 // How long to wait for a `conversation_saved` after a joined run ends before
 // reloading anyway (a run that failed before saving never sends one).
 const RUN_END_RELOAD_GRACE_MS = 2500
+// A socket on a replica that does not own a run gets no frames for it. While
+// the tracker holds such a run (`detached`), ask for the run list this often
+// so its end, or the owner's loss, reaches the view (issue #1219).
+const REMOTE_RUN_POLL_MS = 4000
+// Reads of the conversation record after a reconnect or a remote run's end
+// are retried with this backoff instead of giving up on the first failure
+// (a replica that has not seen the save yet answers 404).
+const RECORD_RETRY_BASE_MS = 1000
+const RECORD_RETRY_MAX_MS = 8000
+const RECORD_RETRY_ATTEMPTS = 6
+// Rounds of those reads after a run's end, each round waiting longer, so a
+// store that is down for a while is still read once it is back.
+const RECORD_RETRY_ROUNDS = 6
+const RECORD_ROUND_BASE_MS = 5000
+const RECORD_ROUND_MAX_MS = 30000
 // How many times the joined-run refresh will re-arm for a conversation whose
 // record still reports itself in flight. Bounded so an untracked run cannot
 // turn the refresh into an open-ended poll; after this the caller's full
@@ -47,6 +69,12 @@ const MAX_JOINED_RUN_REARMS = 4
 // has appeared, so `atlas_sleep`'s row and its siblings show up while the
 // agent is still working instead of only after the final reload.
 const LIVE_REFRESH_INTERVAL_MS = 3000
+// The server copy of a conversation reopened after sign-in (issue #1266) must
+// answer within this long; otherwise the copy kept in the tab is shown.
+const REAUTH_RESTORE_FETCH_TIMEOUT_MS = 10000
+// Shown when a server-saved conversation comes back from the tab's own copy
+// because the server's copy could not be reopened or lacks the latest turns.
+const REAUTH_DISPLAY_ONLY_NOTE = 'Restored the messages shown before you signed in again. The saved copy of this conversation could not be reopened or is missing some of them, so the assistant may not have them in context -- re-state anything it needs.'
 // A poll request that hangs must not stall the refresh with no feedback: it is
 // aborted after this long, which surfaces as a failure and backs off.
 const LIVE_REFRESH_FETCH_TIMEOUT_MS = 15000
@@ -75,9 +103,29 @@ const fetchConversationRecord = async (id, { signal } = {}) => {
 	return res.json()
 }
 
+// How many user and assistant turns a stored record holds. A run's save grows
+// it; the tool rows another replica projects into a live record do not count.
+const savedChatTurns = (record) => (
+	(Array.isArray(record?.messages) ? record.messages : [])
+		.filter(m => (m.role === 'user' || m.role === 'assistant') && (m.message_type || 'chat') === 'chat')
+)
+// What a stored record looked like before a run's save: its turn count and the
+// last turn's identity. A run's save changes either (an edit-and-resubmit can
+// shorten the conversation, so growth alone is not the test).
+const savedChatMark = (record) => {
+	const turns = savedChatTurns(record)
+	const last = turns[turns.length - 1]
+	return { count: turns.length, lastTimestamp: last?.timestamp ?? null, lastContent: last?.content ?? null }
+}
+const savedChatChanged = (record, mark) => {
+	const now = savedChatMark(record)
+	return now.count !== mark.count || now.lastTimestamp !== mark.lastTimestamp || now.lastContent !== mark.lastContent
+}
+
 // Stored metadata is data the store round-tripped, some of it shaped by a
 // model's tool output. The renderer's own flags all start with an underscore
-// (`_streaming`, `_replayed`, `_transcriptRefresh`, `_agentInput`, `_seed`),
+// (`_streaming`, `_replayed`, `_transcriptRefresh`, `_agentInput`, `_seed`,
+// `_seedProgress`, `_stepAdvanced`),
 // and a persisted key of that shape would let stored content hide, reorder or
 // drop rows in the view. Strip them on the way in; nothing legitimately
 // persists them.
@@ -117,10 +165,17 @@ const MUTATING_SELECTION_ACTIONS = [
 	'setRagEnabled', 'toggleRagEnabled',
 ]
 
+// Reconnect announcements of the auto-approve switch retry with backoff up to
+// this many sends; the next connection owes the announcement again.
+const AUTO_APPROVE_ANNOUNCE_MAX_TRIES = 8
+
 export const ChatProvider = ({ children }) => {
 	// State slices
 	const config = useChatConfig()
 	const selections = useSelections(config.user)
+	// Latest selections for callbacks that must stay stable (no re-creation per render).
+	const selectionsRef = useRef(selections)
+	selectionsRef.current = selections
 	const complianceEnabled = !!config.features?.compliance_levels
 	const { complianceLevels, complianceMode, defaultComplianceLevel } = useComplianceLevels(complianceEnabled)
 	// Required-level mode: there is no "All Levels" state; a session always
@@ -129,6 +184,11 @@ export const ChatProvider = ({ children }) => {
 	const customPromptsEnabled = !!config.features?.custom_prompts
 	// User-authored custom prompt library (issue #153)
 	const userPrompts = useUserPrompts(customPromptsEnabled)
+	// Team-shared prompt library (issue #1169): its own flag (features.prompt_library,
+	// off by default), on top of custom prompts. When it is off nothing is
+	// fetched and the library UI is hidden; the server refuses library references.
+	const promptLibraryEnabled = customPromptsEnabled && !!config.features?.prompt_library
+	const promptLibrary = usePromptLibrary(promptLibraryEnabled)
 	// Admin-preconfigured personas loaded from markdown files (issue #880).
 	// Always available: they need no chat history and no per-user storage.
 	const personas = usePersonas()
@@ -139,7 +199,7 @@ export const ChatProvider = ({ children }) => {
 		const agent = useAgentMode(config.agentModeAvailable)
 	const files = useFiles()
 	const { messages, addMessage, bulkAdd, mapMessages, updateToolResult, resetMessages, streamToken, streamEnd, discardReplayPlaceholders, refreshAppend } = useMessages()
-	const { settings, updateSettings } = useSettings()
+	const { settings, updateSettings, isLoaded: settingsLoaded, readLatestSettings } = useSettings()
 
 	// A replayed placeholder (issue #957) is not this tab streaming: it marks a
 	// run whose frames go to another socket, and a live append would have
@@ -251,6 +311,8 @@ export const ChatProvider = ({ children }) => {
 	// a conversation the user is not looking at still has somewhere to live --
 	// and so the history list can mark it as still working.
 	const runs = useConversationRuns()
+	const handleRunFrameRef = useRef(runs.handleRunFrame)
+	handleRunFrameRef.current = runs.handleRunFrame
 	// The delayed joined-run refresh fires from a setTimeout closure, which
 	// would otherwise read the run map as it was when the timer was armed. Read
 	// the live map through a ref so the timer can re-check whether the run is
@@ -263,6 +325,16 @@ export const ChatProvider = ({ children }) => {
 	// it was built.
 	const activeConversationIdRef = useRef(null)
 	activeConversationIdRef.current = activeConversationId
+	// Adopt a conversation id the server announced (`run_started`, or
+	// `conversation_saved`) so the routing sees it at once. The ref above only
+	// catches up when React next renders, and the run's first tagged frames can
+	// arrive before that: they would not match the still-empty id, be filed as
+	// background activity, and leave a new chat's answer out of the transcript
+	// (issue #1216).
+	const adoptConversationId = useCallback((id) => {
+		activeConversationIdRef.current = id
+		setActiveConversationId(id)
+	}, [])
 	// Canvas documents this tab has shown for the open conversation. A
 	// reconnect or joined poll compares the stored artifact with this, not
 	// with the panel text, which a file view clears (issue #1157).
@@ -306,7 +378,7 @@ export const ChatProvider = ({ children }) => {
 		})
 	}, [mapMessages])
 
-		const { sendMessage, addMessageHandler, isConnected } = useWS()
+		const { sendMessage, addMessageHandler, isConnected, navigationState } = useWS()
 	const toast = useToast()
 	const { currentModel } = config
 
@@ -321,6 +393,9 @@ export const ChatProvider = ({ children }) => {
 		save_mode: saveMode,
 		incognito: saveMode !== 'server',
 	}
+	// Chat frames by request id, so a steer the owner did not answer can be
+	// repeated once with the same id (issue #1128).
+	const steerRetryRef = useRef(new Map())
 	const buildContextRequestFields = useCallback(() => ({ ...contextRequestFieldsRef.current }), [])
 	const contextCompaction = useContextCompaction({
 		config: config.contextCompaction,
@@ -375,11 +450,98 @@ export const ChatProvider = ({ children }) => {
 	}, [storedComplianceFilter, complianceLevels, complianceRequired, defaultComplianceLevel, storeComplianceFilter])
 
 	useEffect(() => {
-		if (!config.configReady || customPromptsEnabled) return
-		if (isUserPromptKey(activePromptKey)) {
+		if (!config.configReady) return
+
+		const unavailableUserPrompt =
+			!customPromptsEnabled && isUserPromptKey(activePromptKey)
+		const unavailableLibraryPrompt =
+			!promptLibraryEnabled &&
+			(isLibraryPromptKey(activePromptKey) || isLibraryDraftKey(activePromptKey))
+
+		if (unavailableUserPrompt || unavailableLibraryPrompt) {
 			clearActivePrompt()
 		}
-	}, [config.configReady, customPromptsEnabled, activePromptKey, clearActivePrompt])
+	}, [config.configReady, customPromptsEnabled, promptLibraryEnabled, activePromptKey, clearActivePrompt])
+
+	// A draft under test lives in memory only; after a reload the persisted key
+	// has nothing behind it. Clearing it here is safe: the draft was never a
+	// saved selection, and the send path refuses rather than falls back.
+	// The owner's way out of a conversation whose team-prompt pin blocks it
+	// (issue #1169): the prompt is unavailable to them, or the stored pin is
+	// damaged. DELETE /api/prompts/pins/{id} -- the same route CLI users call --
+	// is deliberately not gated on the library flag. It acts on the conversation
+	// the server named, never on whatever is on screen; only when that is the
+	// conversation shown does the local selection follow the cleared pin, and
+	// the caller tells the user so.
+	// The open conversation's stored team-prompt pin, { promptId, versionId }
+	// or null (issue #1169): what its next turn runs when the picker names the
+	// same entry without a version. The version history uses it so "latest"
+	// never claims a version this conversation will not run.
+	const [conversationTeamPin, setConversationTeamPinState] = useState(null)
+	const setConversationTeamPin = useCallback(pin => {
+		setConversationTeamPinState(
+			(pin && typeof pin.prompt_id === 'string' && typeof pin.version_id === 'string')
+				? { promptId: pin.prompt_id, versionId: pin.version_id }
+				: null,
+		)
+	}, [])
+	const clearConversationTeamPrompt = useCallback(async (conversationId, expectedRevision = null) => {
+		if (typeof conversationId !== 'string' || !conversationId) throw new Error('No conversation to clear.')
+		// With the revision the refusal saw, a pin changed since (another tab)
+		// is not cleared: the server answers 409 instead.
+		const query = Number.isInteger(expectedRevision) ? `?expected_revision=${expectedRevision}` : ''
+		const res = await fetch(`/api/prompts/pins/${encodeURIComponent(conversationId)}${query}`, { method: 'DELETE' })
+		let data = null
+		try { data = await res.json() } catch { data = null }
+		if (!res.ok) {
+			const message = res.status === 404
+				? "Only this conversation's owner can clear its team prompt (or the conversation no longer exists)."
+				: (data && typeof data.detail === 'string' ? data.detail : `Could not clear the team prompt (${res.status}).`)
+			const error = new Error(message)
+			error.status = res.status
+			if (
+				res.status === 409 && data && 'prompt_library' in data
+				&& Number.isInteger(data.prompt_library_pin_revision)
+				&& conversationId === activeConversationIdRef.current
+				// A newer revision already arrived (a turn's prompt_pin_state
+				// overtook this answer): the 409 is older news, adopt nothing.
+				&& !(Number.isInteger(libraryPinRevisionRef.current)
+					&& data.prompt_library_pin_revision < libraryPinRevisionRef.current)
+			) {
+				// The pin changed since the refusal (another window). As with a
+				// pin conflict on a turn, show the stored pin first and only then
+				// adopt its revision: the retry and the next message then act on
+				// the pin the user can see, never on one they did not. Only for
+				// the conversation on screen -- elsewhere nothing is shown, so the
+				// retry keeps the old revision and is refused again (safe).
+				error.currentRevision = data.prompt_library_pin_revision
+				const pin = data.prompt_library
+				const key = (pin && typeof pin.prompt_id === 'string' && typeof pin.version_id === 'string')
+					? libraryPromptKey(pin.prompt_id, pin.version_id)
+					: null
+				conversationLibraryPinRef.current = key
+				setConversationTeamPin(pin)
+				if (key) selectionsRef.current?.makePromptActive?.(key)
+				else selectionsRef.current?.clearActivePrompt?.()
+				libraryPinRevisionRef.current = data.prompt_library_pin_revision
+			}
+			throw error
+		}
+		if (conversationId === activeConversationIdRef.current) {
+			conversationLibraryPinRef.current = null
+			setConversationTeamPin(null)
+			// Follow the revision the clear stored, so the next pin change is
+			// decided on it (not refused as a change made elsewhere).
+			if (Number.isInteger(data?.prompt_library_pin_revision)) libraryPinRevisionRef.current = data.prompt_library_pin_revision
+			const key = selectionsRef.current?.activePromptKey
+			if (isLibraryPromptKey(key) || isLibraryDraftKey(key)) selectionsRef.current.clearActivePrompt()
+		}
+		return { cleared: !!data?.cleared, recovered: !!data?.recovered, classificationUnknown: !!data?.classification_unknown }
+	}, [setConversationTeamPin])
+	const testDraft = promptLibrary.testDraft
+	useEffect(() => {
+		if (isLibraryDraftKey(activePromptKey) && !testDraft) clearActivePrompt()
+	}, [activePromptKey, testDraft, clearActivePrompt])
 
 	// A persisted persona key can outlive the persona itself: the admin deleted or
 	// renamed the file, or the user lost access to its group. Only clear it once a
@@ -396,7 +558,7 @@ export const ChatProvider = ({ children }) => {
 	// Which workspace the current selections came from. Persisted so a refresh
 	// keeps showing the workspace whose selections are still loaded.
 	const [activeWorkspaceId, setActiveWorkspaceId] = usePersistentState('chatui-active-workspace', null)
-	const { applyWorkspace, snapshotSelections } = selections
+	const { applyWorkspace, snapshotSelections, makePromptActive } = selections
 	const { workspaces: workspaceList, updateWorkspace: updateWorkspaceApi, deleteWorkspace: deleteWorkspaceApi } = workspaces
 
 	// Drop a stale pointer: the workspace may have been deleted in another tab,
@@ -423,11 +585,24 @@ export const ChatProvider = ({ children }) => {
 	// (switching, clearing or deleting a workspace, starting a new chat) cancels
 	// it, so a late restore can never overwrite a deliberate choice.
 	const pendingWorkspaceRestoreRef = useRef(null)
+	// The team-library prompt key pinned by the conversation being opened
+	// (issue #1169), or null. A workspace restore triggered by that load --
+	// immediate or deferred until the workspace list arrives -- re-asserts it
+	// after applying the workspace, so the workspace's saved prompt can never
+	// replace the exact version the conversation ran with. An explicit
+	// workspace switch by the user is not a restore and is not affected.
+	const conversationLibraryPinRef = useRef(null)
+	// The stored team-prompt pin revision this client last saw for the
+	// conversation on screen (issue #1169); sent with each turn so a pin
+	// change decided on an older view is refused rather than applied. Null
+	// for a chat the server has not stored yet.
+	const libraryPinRevisionRef = useRef(null)
 
 	// restoreUndoSnapshot is declared after loadSavedConversation, which it
 	// delegates to; clearChat's Undo action reaches it through this ref rather
 	// than reordering the callbacks.
 	const restoreUndoSnapshotRef = useRef(null)
+	const buildViewSnapshotRef = useRef(null)
 
 	// clearChat needs the full transcript to build its Undo snapshot, but must
 	// not take `messages` as a dependency: its identity would then change on
@@ -544,9 +719,10 @@ export const ChatProvider = ({ children }) => {
 		// conversation is already bound to it, so nothing is lost by skipping.
 		if (workspaceId === activeWorkspaceId) return true
 		switchWorkspace(workspaceId)
+		if (conversationLibraryPinRef.current) makePromptActive(conversationLibraryPinRef.current)
 		toast.info(`Switched to the "${ws.name}" workspace this conversation was saved with.`)
 		return true
-	}, [activeWorkspaceId, workspaceList, switchWorkspace, toast])
+	}, [activeWorkspaceId, workspaceList, switchWorkspace, toast, makePromptActive])
 
 	const restoreWorkspace = useCallback(workspaceId => {
 		if (!workspaceId) {
@@ -649,10 +825,16 @@ export const ChatProvider = ({ children }) => {
 			addAttachment,
 			resolvePendingFileEvent,
 			setPendingElicitation,
-			setActiveConversationId,
+			setActiveConversationId: adoptConversationId,
 			streamToken,
 			streamEnd,
 			getVisibleConversationId: () => activeConversationIdRef.current,
+			// One repeat of a steer whose owner did not answer, with the same
+			// request id: the owner applies it at most once (issue #1128).
+			retrySteer: (errorFrame) => {
+				const frame = takeSteerRetry(steerRetryRef.current, errorFrame)
+				return !!frame && !!sendMessageRef.current && !!sendMessageRef.current(frame)
+			},
 			onRunStatus: (data) => {
 				if (data?.type === 'run_started' && !activeConversationIdRef.current) {
 					// The run was just admitted for the chat on screen, which has no
@@ -669,14 +851,20 @@ export const ChatProvider = ({ children }) => {
 					// run would otherwise sit on every tool call until the user
 					// happened to open it -- the opposite of running unattended.
 					// Scoped to runs the user started: a child conversation the
-					// model launched (atlas_launch) runs on model-chosen
+					// model launched (atlas_launch_subagent) runs on model-chosen
 					// arguments, and an on/off toggle must not silently broaden
 					// to approving those unattended.
+					// The server also marks a request it kept on the gate on
+					// purpose (`auto_approvable: false`): a hook escalation, or
+					// a launched child that has no parent_run_id because its
+					// parent turn was not a tracked run.
 					const frame = data.frame
 					const childRun = runs.getRun(frame.conversation_id)?.parent_run_id
+					// Latest persisted settings, not render state: another tab may
+					// have turned the switch off since this one last rendered.
+					const latestSettings = readLatestSettingsRef.current?.() || settingsRef.current
 					if (
-						settingsRef.current?.autoApproveTools &&
-						!frame.admin_required &&
+						clientMayAutoApprove(frame, latestSettings) &&
 						!childRun &&
 						sendMessageRef.current
 					) {
@@ -695,18 +883,82 @@ export const ChatProvider = ({ children }) => {
 						}
 					}
 				}
+				if (
+					data?.type === 'run_status' &&
+					data.run &&
+					!isRunActive(data.run) &&
+					data.run.conversation_id &&
+					data.run.conversation_id === activeConversationIdRef.current
+				) {
+					// A run that ends on screen must not leave the turn looking busy:
+					// one that fails before any token (a start-up failure) sends no
+					// other frame to clear it. Skipped when the tracker holds a
+					// different run for this conversation -- a newer turn is live and
+					// the terminal frame belongs to the older one.
+					const tracked = runs.getRun(data.run.conversation_id)
+					if (!tracked || !tracked.run_id || tracked.run_id === data.run.run_id) {
+						setIsThinking(false)
+						setIsAgentRunning(false)
+						setIsSynthesizing(false)
+					}
+				}
 				runs.handleRunFrame(data)
 			},
 			// The joined conversation's turn is on disk: reload now rather than
 			// on the run's terminal status, which a stopped run reports before
 			// its interrupted turn is persisted.
 			onConversationSaved: finishJoinedRun,
+			onPromptPinState: (data) => {
+				const shown = activeConversationIdRef.current
+				const conflict = data?.error_type === 'prompt_pin_conflict'
+				if (conflict || data?.type === 'prompt_pin_state') {
+					// prompt_pin_state is only sent for a stored conversation
+					// (never a new chat's first turn), so it too must name the
+					// conversation on screen: a late frame from a conversation
+					// the user has left must not land in the new one.
+					// A conflict replaces the user's selection, so it must name
+					// the conversation on screen. One that names none, or another
+					// conversation (the user switched, or started a new chat,
+					// while the turn was in flight), belongs elsewhere: applying
+					// it here would change an unrelated conversation's prompt.
+					if (!data.conversation_id || data.conversation_id !== shown) return
+				} else if (data?.conversation_id && shown && data.conversation_id !== shown) {
+					// conversation_saved for another conversation. (A new chat's
+					// first save names the id it is about to adopt: shown is
+					// still empty then, and the revision is this chat's.)
+					return
+				}
+				if (!Number.isInteger(data?.prompt_library_pin_revision)) return
+				libraryPinRevisionRef.current = data.prompt_library_pin_revision
+				if ('prompt_library' in data) {
+					setConversationTeamPin(data.prompt_library)
+					// Keep the saved-pin reference synchronized with server
+					// updates, not only with conversation loads and conflicts.
+					// A feature-flag change must not silently unpin a prompt
+					// established during this session.
+					const pin = data.prompt_library
+					conversationLibraryPinRef.current =
+						(pin && typeof pin.prompt_id === 'string' && typeof pin.version_id === 'string')
+							? libraryPromptKey(pin.prompt_id, pin.version_id)
+							: null
+				}
+				if (!conflict) return
+				// Another window changed this conversation's team prompt: show
+				// the stored selection so the next send is an informed one.
+				const pin = data.prompt_library
+				const key = (pin && typeof pin.prompt_id === 'string' && typeof pin.version_id === 'string')
+					? libraryPromptKey(pin.prompt_id, pin.version_id)
+					: null
+				conversationLibraryPinRef.current = key
+				if (key) selections.makePromptActive(key)
+				else selections.clearActivePrompt()
+			},
 			onContextUsage: contextCompaction.handleUsage,
 			onContextCompaction: contextCompaction.handleCompaction,
 		})
 		return addMessageHandler(handler)
 	// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [addMessageHandler, addMessage, mapMessages, agent.setCurrentAgentStep, files, triggerFileDownload, addAttachment, addPendingFileEvent, resolvePendingFileEvent, setActiveConversationId, streamToken, streamEnd, runs.handleRunFrame])
+	}, [addMessageHandler, addMessage, mapMessages, agent.setCurrentAgentStep, files, triggerFileDownload, addAttachment, addPendingFileEvent, resolvePendingFileEvent, adoptConversationId, streamToken, streamEnd, runs.handleRunFrame])
 
 	// Refs so the message handler above (rebuilt only when its deps change)
 	// sees the current settings and socket without re-subscribing per change.
@@ -714,6 +966,19 @@ export const ChatProvider = ({ children }) => {
 	settingsRef.current = settings
 	const sendMessageRef = useRef(sendMessage)
 	sendMessageRef.current = sendMessage
+	// A toggle that could not be sent (socket down) is retried on reconnect.
+	// The UI already shows the new value; dropping the frame would leave a
+	// run on this replica approving tools the user just turned off. The
+	// pending ref does not survive a reload, so a fresh connection also
+	// sends the value saved in settings. The server applies it to the user's
+	// runs on its own replica and routes it to the runs other replicas own.
+	const pendingAutoApproveRef = useRef(null)
+	const readLatestSettingsRef = useRef(readLatestSettings)
+	readLatestSettingsRef.current = readLatestSettings
+	const autoApproveNeedsAnnounceRef = useRef(true)
+	// The value this connection last delivered, so a change that arrives from
+	// another tab (a storage event) is forwarded on this tab's socket too.
+	const lastPublishedAutoApproveRef = useRef(null)
 
 	// The run a joined conversation was opened under has ended. Its save
 	// normally arrives first (see onConversationSaved); this is the fallback
@@ -898,6 +1163,8 @@ export const ChatProvider = ({ children }) => {
 			selections.activePromptKey &&
 			!isUserPromptKey(selections.activePromptKey) &&
 			!isPersonaKey(selections.activePromptKey) &&
+			!isLibraryPromptKey(selections.activePromptKey) &&
+			!isLibraryDraftKey(selections.activePromptKey) &&
 			!validPromptKeys.has(selections.activePromptKey)
 		) {
 			// Clear stale active prompt that no longer exists in config
@@ -979,6 +1246,13 @@ export const ChatProvider = ({ children }) => {
 
 	const sendChatMessage = useCallback((content, extraFiles = {}, { rewindToUserIndex = null, selectedToolsOverride = null, captureCorrection = null } = {}) => {
 		if (!content.trim() || !currentModel) return false
+		// Every send path (composer, suggestion chips, retries) stops here while
+		// the login is known to have expired (issue #1266): the banner asks the
+		// user to sign in, and the turn would only be refused.
+		if (authRecovery.isAuthRequired?.()) {
+			toast.error('Your session expired. Sign in again to continue.')
+			return false
+		}
 		if (contextCompaction.isManualCompacting) {
 			toast.error('The conversation is being compacted. Send your message once it has finished.')
 			return false
@@ -1055,6 +1329,31 @@ export const ChatProvider = ({ children }) => {
 			toast.error(`${currentModel} is outside the ${complianceDisplayName(complianceLevels, activeComplianceFilter) || activeComplianceFilter} security level. Choose an allowed model or change the security level.`)
 			return false
 		}
+		// Team prompt library (issue #1169): only a reference goes out, and a
+		// selection that is no longer available is refused here rather than
+		// silently replaced by the default prompt.
+		// Omitting library_prompt preserves the server's stored pin. Unlike
+		// explicit null, omission allows the server to return a recoverable
+		// refusal and display the clear-team-prompt action in chat.
+		const disabledPinnedConversation =
+			!promptLibraryEnabled && !!conversationLibraryPinRef.current
+		const staleDisabledLibrarySelection = !promptLibraryEnabled &&
+			(isLibraryPromptKey(selections.activePromptKey) ||
+			 isLibraryDraftKey(selections.activePromptKey))
+		if (staleDisabledLibrarySelection) {
+			clearActivePrompt()
+			if (!disabledPinnedConversation) {
+				toast.error('The team prompt library is disabled. Choose another prompt before sending.')
+				return false
+			}
+		}
+		const librarySelection = disabledPinnedConversation
+			? { kind: 'none' }
+			: resolveLibrarySelection(selections.activePromptKey, promptLibrary, conversationLibraryPinRef.current)
+		if (librarySelection.kind === 'blocked') {
+			toast.error(librarySelection.message)
+			return false
+		}
 		const toolsToSend = dropExcluded(
 			selectedToolsOverride != null ? selectedToolsOverride : [...selectedTools],
 			mcpKeyLevel(config.tools)
@@ -1111,13 +1410,29 @@ export const ChatProvider = ({ children }) => {
 		// owns the folder.
 		const activeKeyIsPersona = isPersonaKey(activeKey)
 
-		const sent = sendMessage({
+		// Every chat frame carries a fresh request id: if it lands as a steer,
+		// the run's owner applies it at most once, so the single retry below
+		// (same id) cannot queue the message twice (issue #1128).
+		const requestId = newRequestId()
+		const chatFrame = {
 			type: 'chat',
+			request_id: requestId,
 			content,
 			model: currentModel,
 			selected_tools: toolsToSend,
-			selected_prompts: (activeKeyIsUserPrompt || activeKeyIsPersona) ? [] : dropExcluded(activePrompts, mcpKeyLevel(config.prompts)),
-			custom_system_prompt: activeUserPrompt ? activeUserPrompt.content : undefined,
+			selected_prompts: (activeKeyIsUserPrompt || activeKeyIsPersona || staleDisabledLibrarySelection || librarySelection.kind !== 'none') ? [] : dropExcluded(activePrompts, mcpKeyLevel(config.prompts)),
+			custom_system_prompt: librarySelection.kind === 'draft'
+				? librarySelection.content
+				: (activeUserPrompt ? activeUserPrompt.content : undefined),
+			// A library draft under test is team text: the server runs it below
+			// the platform system prompt, as the published version will run.
+			custom_system_prompt_source: librarySelection.kind === 'draft' ? 'library_draft' : undefined,
+			library_draft_title: librarySelection.kind === 'draft' ? (librarySelection.title || undefined) : undefined,
+			// Explicit null (not omitted) when no library prompt is selected:
+			// the server keeps a conversation's pinned version only while the
+			// client keeps naming it, so choosing another prompt unpins.
+			...(disabledPinnedConversation ? {} : { library_prompt: librarySelection.kind === 'library' ? librarySelection.ref : null }),
+			library_prompt_revision: typeof libraryPinRevisionRef.current === 'number' ? libraryPinRevisionRef.current : undefined,
 			persona_id: activeKeyIsPersona ? personaIdFromKey(activeKey) : undefined,
 			selected_data_sources: dataSourcesToSend,
 			data_sources_auto: dataSourcesAuto,
@@ -1138,6 +1453,13 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 				? Math.min(settings.maxIterations || agent.agentMaxSteps, config.agentMaxStepsLimit || 10)
 				: (settings.maxIterations || agent.agentMaxSteps),
 			temperature: settings.llmTemperature || 0.7,
+			// User-level auto-approve. The server stores this on the run and
+			// applies it itself, so closing the browser cannot leave a tool
+			// call parked on the approval gate. Only a real boolean true opts in.
+			// Read from the latest persisted settings, as the announcement and
+			// the cross-tab forward do: render state can lag another tab's
+			// off-toggle and would admit the run with the older bit.
+			auto_approve_tools: (readLatestSettingsRef.current?.() || settings)?.autoApproveTools === true,
 			compliance_level_filter: selections.complianceLevelFilter,
 			save_mode: saveMode,
 			// Backward compat: backend still checks incognito for older clients
@@ -1162,14 +1484,23 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			workspace_id: pendingWorkspaceRestoreRef.current ?? activeWorkspaceId ?? null,
 			// Per-conversation automatic compaction (issue #877).
 			auto_compact: contextCompaction.enabled ? contextCompaction.autoCompact : undefined,
-		})
+		}
+		const sent = sendMessage(chatFrame)
 		// Guard against a stale isConnected: if the socket dropped between the
 		// check above and the send, bail out without mutating the UI so we don't
 		// hang on "Thinking...".
 		if (!sent) {
-			toast.error('Not connected. Waiting to reconnect before sending.')
+			const navState = typeof navigationState === 'function' ? navigationState() : null
+			if (navState === 'pending') {
+				toast.error('Waiting for the server to confirm the conversation switch. Send your message again in a moment.')
+			} else if (navState === 'failed') {
+				toast.error('The server did not confirm the conversation switch, so this message was not sent. Start a new chat or reopen the conversation.')
+			} else {
+				toast.error('Not connected. Waiting to reconnect before sending.')
+			}
 			return false
 		}
+		rememberSteerFrame(steerRetryRef.current, requestId, chatFrame)
 		// A reconnect snapshot fetched before this turn must not erase it.
 		reconnectResyncGenerationRef.current += 1
 		// Sending a turn is the only user action that re-binds a conversation to
@@ -1238,7 +1569,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// without another `agent_start`, so clearing the flag would drop the
 		// agent Stop button and block further steering mid-run (#849 review).
 		return true
-	}, [addMessage, mapMessages, currentModel, selectedTools, activePrompts, selectedDataSources, ragEnabled, config, selections, agent, files, isWelcomeVisible, isConnected, toast, sendMessage, settings, getAllRagSourceIds, saveMode, activeConversationId, customPromptsEnabled, userPrompts.prompts, activeWorkspaceId, cancelPendingWorkspaceRestore, invalidateUndoOffer, discardReplayPlaceholders, complianceLevels, complianceRequired, activeComplianceFilter, complianceEnabled, mcpKeyLevel, ragKeyLevel, dropExcluded, contextCompaction.enabled, contextCompaction.autoCompact, contextCompaction.isManualCompacting])
+	}, [addMessage, mapMessages, currentModel, selectedTools, activePrompts, selectedDataSources, ragEnabled, config, selections, agent, files, isWelcomeVisible, isConnected, toast, sendMessage, settings, getAllRagSourceIds, saveMode, activeConversationId, customPromptsEnabled, userPrompts.prompts, activeWorkspaceId, cancelPendingWorkspaceRestore, invalidateUndoOffer, discardReplayPlaceholders, complianceLevels, complianceRequired, activeComplianceFilter, complianceEnabled, mcpKeyLevel, ragKeyLevel, dropExcluded, navigationState, contextCompaction.enabled, contextCompaction.autoCompact, contextCompaction.isManualCompacting, promptLibrary, promptLibraryEnabled, clearActivePrompt])
 
 	// Rewind to a previous user prompt and resubmit it (optionally edited).
 	// Overwrite-in-place: the targeted prompt and everything after it are dropped
@@ -1284,13 +1615,41 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		})
 	}, [sendChatMessage, isThinking, isSynthesizing, isStreaming, toast])
 
+	// What the view would lose: the transcript, canvas and the conversation's
+	// bindings. Undo (New Chat) and the sign-in round trip (issue #1266) put it
+	// back through restoreUndoSnapshot. Rebuilt every render, read through a
+	// ref so callbacks always see the current view.
+	buildViewSnapshotRef.current = () => ({
+		id: activeConversationId || null,
+		// Replayed placeholder bubbles (issue #957) are transient -- a
+		// mid-answer fragment the run's stored transcript supersedes --
+		// so they are not part of what Undo puts back.
+		messages: latestMessagesRef.current.filter(m => !isReplayPlaceholder(m)).map(m => buildPersistedMessage(m)),
+		canvasContent: files.canvasContent || '',
+		metadata: {
+			workspace_id: conversationWorkspaceIdRef.current || null,
+			// The conversation's recorded classification (issue #1042):
+			// Undo reloads through loadSavedConversation, which reads it
+			// back, so the restored view keeps its level instead of being
+			// read as legacy (and the local autosave keeps the record).
+			...(conversationClassificationRef.current?.recorded
+				? { data_classification: conversationClassificationRef.current.level }
+				// An unreadable record stays unreadable (any non-string,
+				// non-null value reads back as invalid), never legacy.
+				: conversationClassificationRef.current?.invalid ? { data_classification: { invalid: true } } : {}),
+		},
+	})
+
 	const clearChat = useCallback(({ skipConfirm = false } = {}) => {
 		const isGenerating = isThinking || isSynthesizing || isStreaming
 		// Issue #884: when the current conversation is a tracked run, New Chat is
 		// pure navigation -- the run keeps going in the background and shows up
 		// as an indicator in history. Only an untracked turn still has to be
 		// stopped, because nothing else can own it once the view is cleared.
-		const hasBackgroundRun = isRunActive(runs.getRun(activeConversationId))
+		// (A plain turn is a run too, issue #1128, but it ends with the view's
+		// session, so it is not a background run.)
+		const currentRun = runs.getRun(activeConversationId)
+		const hasBackgroundRun = isRunActive(currentRun) && !currentRun?.connection_bound
 		const mustStopCurrentTurn = isGenerating && !hasBackgroundRun
 		const hasContent = messages.length > 0
 		// Snapshot what the view is about to lose. Held
@@ -1303,26 +1662,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// frame and no re-seed while the UI happily shows the transcript back.
 		// With no id we skip the backend round-trip entirely and say so.
 		const undoSnapshot = (!skipConfirm && hasContent && !mustStopCurrentTurn)
-			? {
-				id: activeConversationId || null,
-				// Replayed placeholder bubbles (issue #957) are transient -- a
-				// mid-answer fragment the run's stored transcript supersedes --
-				// so they are not part of what Undo puts back.
-				messages: latestMessagesRef.current.filter(m => !isReplayPlaceholder(m)).map(m => buildPersistedMessage(m)),
-				canvasContent: files.canvasContent || '',
-				metadata: {
-					workspace_id: conversationWorkspaceIdRef.current || null,
-					// The conversation's recorded classification (issue #1042):
-					// Undo reloads through loadSavedConversation, which reads it
-					// back, so the restored view keeps its level instead of being
-					// read as legacy (and the local autosave keeps the record).
-					...(conversationClassificationRef.current?.recorded
-						? { data_classification: conversationClassificationRef.current.level }
-						// An unreadable record stays unreadable (any non-string,
-						// non-null value reads back as invalid), never legacy.
-						: conversationClassificationRef.current?.invalid ? { data_classification: { invalid: true } } : {}),
-				},
-			}
+			? buildViewSnapshotRef.current()
 			: null
 
 		// A second New Chat supersedes any offer still on screen.
@@ -1361,11 +1701,16 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		if (agent?.setCurrentAgentStep) agent.setCurrentAgentStep(0)
 		if (agent?.setAgentPendingQuestion) agent.setAgentPendingQuestion(null)
 		setIsWelcomeVisible(true)
-		setActiveConversationId(null)
+		// Through the adopt helper so frames from the abandoned conversation
+		// that land before the next render are not routed to the fresh chat.
+		adoptConversationId(null)
 		setFollowUpSuggestions([])
 		// A deferred workspace restore queued by a previous load must not
 		// fire into the fresh chat once the workspace list finishes loading.
 		pendingWorkspaceRestoreRef.current = null
+		conversationLibraryPinRef.current = null
+		libraryPinRevisionRef.current = null
+		setConversationTeamPin(null)
 		conversationWorkspaceIdRef.current = null
 		conversationClassificationRef.current = null
 		setActiveConversationClassification(null)
@@ -1406,7 +1751,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			undoOfferRef.current = { token, toastId }
 		}
 		return true
-	}, [resetMessages, files, sendMessage, isThinking, isSynthesizing, isStreaming, messages.length, agent, streamEnd, runs, activeConversationId, toast, invalidateUndoOffer])
+	}, [resetMessages, files, sendMessage, isThinking, isSynthesizing, isStreaming, messages.length, agent, streamEnd, runs, activeConversationId, toast, invalidateUndoOffer, adoptConversationId, setConversationTeamPin])
 
 	// Load a saved conversation from history into the chat view
 	const loadSavedConversation = useCallback(async (conversationData, { origin = 'open' } = {}) => {
@@ -1563,9 +1908,13 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// the reply starts at its first word, not the token that happened to
 		// be current when the user came back. The restore below replays the
 		// same segment again (a newer snapshot), which replaces this seed, and
-		// the live stream continues from there. Runs until the turn ends, so
-		// the bubble keeps its "in progress" marker (Message.jsx) until the
-		// reload that replaces it with the stored transcript.
+		// the live stream continues from there. The placeholder itself lasts
+		// until the turn ends -- the mid-run poll is gated on it and fills it
+		// with each later segment -- but its "in progress" notice does not
+		// (issue #1193): that describes one unfinished answer segment, not the
+		// run. A text bubble keeps it while its segment is open; the reducer
+		// marks an empty seed `_stepAdvanced` as soon as the transcript moves
+		// past the snapshot loaded here, and the notice goes with it.
 		if (conversationData.streaming_text) {
 			streamToken(conversationData.streaming_text, true)
 		} else if (conversationData.in_flight === true) {
@@ -1573,7 +1922,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// tools, parked on an approval). The transcript still needs a sign
 			// of life: an empty bubble carrying the marker, which the next
 			// segment's first token fills in this run's own tab, and the
-			// run-end reload replaces everywhere.
+			// run-end reload replaces everywhere. The marker is for this
+			// first view only; the next step the view shows retires it.
 			streamToken('', true)
 		}
 
@@ -1637,7 +1987,23 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			if (complianceEnabled && recordedBound) {
 				selections.setComplianceLevelFilter(recorded.level)
 			}
+			// The exact team-library version this conversation ran with (issue
+			// #1169) becomes the active prompt, so continuing it keeps that
+			// version rather than whatever the picker last held. Recorded before
+			// the workspace restore so that restore (now or deferred) keeps it.
+			const pin = meta.prompt_library
+			setConversationTeamPin(pin)
+			libraryPinRevisionRef.current = Number.isInteger(meta.prompt_library_pin_revision)
+				? meta.prompt_library_pin_revision
+				: 0
+			conversationLibraryPinRef.current =
+				(pin && typeof pin.prompt_id === 'string' && typeof pin.version_id === 'string')
+					? libraryPromptKey(pin.prompt_id, pin.version_id)
+					: null
 			restoreWorkspace(meta.workspace_id)
+			if (conversationLibraryPinRef.current) {
+				selections.makePromptActive(conversationLibraryPinRef.current)
+			}
 		}
 		if (!reconnecting && !refreshFallback) setConversationNavigationVersion(n => n + 1)
 		// Stable members only: `runs` and `agent` are unmemoised objects that a
@@ -1717,20 +2083,243 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		const id = activeConversationId
 		const generation = reconnectResyncGenerationRef.current
 		const controller = new AbortController()
+		let retryTimer = null
+		const wait = (ms) => new Promise(resolve => { retryTimer = setTimeout(resolve, ms) })
 		const resync = async () => {
-			try {
-				const data = await fetchConversationRecord(id, { signal: controller.signal })
-				if (cancelled || reconnectResyncGenerationRef.current !== generation ||
-					activeConversationIdRef.current !== id || data?.id !== id || data.error) return
-				if (!reconnectSnapshotChanged(data, id)) return
-				await loadSavedConversationRef.current(data, { origin: 'reconnect' })
-			} catch (error) {
-				if (!cancelled) console.error('Could not resync conversation after reconnect:', error)
+			for (let attempt = 0; attempt < RECORD_RETRY_ATTEMPTS && !cancelled; attempt++) {
+				try {
+					const data = await fetchConversationRecord(id, { signal: controller.signal })
+					if (cancelled || reconnectResyncGenerationRef.current !== generation ||
+						activeConversationIdRef.current !== id || data?.id !== id || data.error) return
+					if (data.run_elsewhere === true) {
+						// The run lives on another replica, so this record is the last
+						// saved turn, not the live one. Replacing the view with it would
+						// drop the prompt and rows on screen. Keep the view, mark the
+						// run active and let the remote-run poll report its end.
+						handleRunFrameRef.current?.({
+							type: 'run_status',
+							run: {
+								run_id: data.run_id,
+								conversation_id: id,
+								status: data.run_status || 'running',
+								detached: true,
+							},
+						})
+						return
+					}
+					if (!reconnectSnapshotChanged(data, id)) return
+					await loadSavedConversationRef.current(data, { origin: 'reconnect' })
+					return
+				} catch (error) {
+					if (cancelled) return
+					console.error('Could not resync conversation after reconnect:', error)
+				}
+				await wait(Math.min(RECORD_RETRY_BASE_MS * 2 ** attempt, RECORD_RETRY_MAX_MS))
 			}
 		}
 		resync()
-		return () => { cancelled = true; controller.abort() }
+		return () => { cancelled = true; controller.abort(); if (retryTimer) clearTimeout(retryTimer) }
 	}, [isConnected, config.features?.chat_history, saveMode, activeConversationId, reconnectSnapshotChanged])
+
+	// A run another replica owns (issue #1219). This socket gets none of its
+	// frames, so its end is learned by asking: while the tracker holds a
+	// `detached` active run, re-send `list_runs` (naming the open conversation
+	// and asking for its ended run) on an interval. The reply replaces the
+	// tracker; a remote run that has ended is then terminal or absent.
+	const hasRemoteRun = Object.values(runs.runsByConversation).some(r => isRunActive(r) && r.detached === true)
+	const pollRemoteRuns = useCallback(async () => {
+		// `watch_end` names the conversation whose ended run to keep, and the
+		// server refuses it without one. The open conversation when it holds the
+		// remote run, otherwise the conversation of a remote run this tab tracks;
+		// with none, a plain list.
+		const tracked = runsByConversationRef.current
+		const isRemote = (conversationId) => (
+			!!conversationId && isRunActive(tracked[conversationId]) && tracked[conversationId].detached === true
+		)
+		const open = activeConversationIdRef.current
+		const watched = isRemote(open) ? open : Object.keys(tracked).find(isRemote)
+		const sent = sendMessageRef.current?.(
+			watched
+				? { type: 'list_runs', conversation_id: watched, watch_end: true }
+				: { type: 'list_runs', conversation_id: open || undefined },
+		)
+		// An unsent frame is a failed attempt: the hook backs off with jitter.
+		if (!sent) throw new Error('list_runs not sent')
+	}, [])
+	usePollingWithBackoff(pollRemoteRuns, {
+		normalInterval: REMOTE_RUN_POLL_MS,
+		backoffBase: REMOTE_RUN_POLL_MS,
+		maxBackoffDelay: LIVE_REFRESH_MAX_BACKOFF_MS,
+		pauseWhenHidden: true,
+		enabled: !!(isConnected && hasRemoteRun && config.features?.chat_history),
+		deps: [],
+	})
+
+	// The remote run on screen ended: stop the running state, close tool rows
+	// that never reported, and read the stored conversation. The saved turn can
+	// lag the run's end on the replica that answers, so the read is retried.
+	const remoteWatchRef = useRef(null)
+	const remoteBaselineRef = useRef(null)
+	const remoteBaselineLoadingRef = useRef(false)
+	// The watch's waits and retries stop with the provider: nothing it started
+	// may reload a view the user has left.
+	const unmountedRef = useRef(false)
+	const remoteTimersRef = useRef(new Set())
+	useEffect(() => {
+		const timers = remoteTimersRef.current
+		unmountedRef.current = false
+		return () => {
+			unmountedRef.current = true
+			timers.forEach(clearTimeout)
+			timers.clear()
+		}
+	}, [])
+	const waitRemote = useCallback((ms) => new Promise(resolve => {
+		const timer = setTimeout(() => { remoteTimersRef.current.delete(timer); resolve() }, ms)
+		remoteTimersRef.current.add(timer)
+	}), [])
+	useEffect(() => {
+		const id = activeConversationId
+		const run = id ? runs.runsByConversation[id] : null
+		if (id && isRunActive(run) && run.detached === true) {
+			const watching = remoteWatchRef.current
+			if (!watching || watching.id !== id || watching.runId !== run.run_id) {
+				remoteWatchRef.current = { id, runId: run.run_id }
+				remoteBaselineRef.current = null
+			}
+			// What the store holds while the run is live: the turns before it. A
+			// failed or too-late read is tried again on the next run-list reply,
+			// so the guard below is not left without a baseline.
+			if (remoteBaselineRef.current == null && !remoteBaselineLoadingRef.current) {
+				remoteBaselineLoadingRef.current = true
+				fetchConversationRecord(id).then(data => {
+					// Only a response that still reports the run live predates its save.
+					if (remoteWatchRef.current?.id === id && data?.id === id && data.run_elsewhere === true) {
+						remoteBaselineRef.current = savedChatMark(data)
+					}
+				}).catch(() => {}).finally(() => { remoteBaselineLoadingRef.current = false })
+			}
+			return
+		}
+		// Still running, now tracked by this socket (it reconnected to the
+		// owner): a handoff, not an end.
+		if (id && isRunActive(run)) {
+			remoteWatchRef.current = null
+			return
+		}
+		const watched = remoteWatchRef.current
+		if (!watched) return
+		remoteWatchRef.current = null
+		if (watched.id !== id) return
+		// A terminal status for the watched run that arrived as this socket's
+		// own `run_status` frame is handled by the frame handlers (including the
+		// interrupted-run notice). Anything else in the slot -- nothing, or an
+		// older finished run this tab still holds -- means the watched run left
+		// the list, which is its end.
+		if (run && run.run_id === watched.runId && run.detached !== true) return
+		// The record of how it ended only counts when it is the watched run's.
+		const endedRun = run && run.run_id === watched.runId ? run : null
+		const baseline = remoteBaselineRef.current
+		const hasNewTurn = (record) => {
+			// No baseline (its read never answered): a record counts only when it
+			// holds a turn the screen does not already show.
+			const shown = new Set(latestMessagesRef.current.map(m => `${m.role}\u0000${m.content}`))
+			return savedChatTurns(record).some(m => !shown.has(`${m.role}\u0000${m.content}`))
+		}
+		// Sending a turn bumps this; a read that predates it must not replace
+		// the transcript the new turn is building.
+		const generation = reconnectResyncGenerationRef.current
+		const finish = async () => {
+			cleanupStreamState()
+			streamEnd()
+			setIsThinking(false)
+			setIsSynthesizing(false)
+			setIsAgentRunning(false)
+			mapMessages(prev => prev.map(m => (
+				m.type === 'tool_call' && (m.status === 'calling' || m.status === 'in_progress')
+					? { ...m, status: 'interrupted' }
+					: m
+			)))
+			// The same notice a run's own socket shows for a fenced run, else a
+			// plain one for any other failure; a stop by the user needs none.
+			if (endedRun && endedRun.status === 'failed') {
+				addMessage({
+					role: 'system',
+					content: interruptedRunNotice(endedRun)
+						|| 'This response was interrupted before it finished. Send your message again to retry.',
+					type: 'warning',
+					timestamp: new Date().toISOString(),
+				})
+			}
+			// A stopped or failed run reports its status before the owner has
+			// written the interrupted turn; give that save time to land, as the
+			// joined-run reload does.
+			// A completed run can also be reported before its save is readable
+			// on the replica that answers, so every end waits.
+			await waitRemote(RUN_END_RELOAD_GRACE_MS)
+			// The finish stays pending until the record loads: rounds of reads, each
+			// round backed off further, so a store outage that outlasts one round is
+			// still covered once the store is back (bounded, and stopped by unmount, a
+			// newer turn or leaving the conversation).
+			for (let round = 0; round < RECORD_RETRY_ROUNDS; round++) {
+				for (let attempt = 0; attempt < RECORD_RETRY_ATTEMPTS; attempt++) {
+					if (unmountedRef.current) return
+					try {
+						const data = await fetchConversationRecord(id)
+						if (unmountedRef.current || reconnectResyncGenerationRef.current !== generation ||
+							activeConversationIdRef.current !== id || data?.id !== id || data.error) return
+						// A newer turn already holds the conversation: its own tracking
+						// takes over, and this record is not the final one.
+						if (data.in_flight === true) return
+						if (data.run_elsewhere === true) {
+							// A different run: its own tracking takes over. The same run
+							// still reported live: the shared record has not caught up with
+							// the end yet, so ask again.
+							if (!watched.runId || data.run_id !== watched.runId) {
+								handleRunFrameRef.current?.({
+									type: 'run_status',
+									run: {
+										run_id: data.run_id,
+										conversation_id: id,
+										status: data.run_status || 'running',
+										detached: true,
+									},
+								})
+								return
+							}
+							throw new Error('run still reported live')
+						}
+						// The record must hold the run's own save. One that still has only
+						// the turns from before the run is the store lagging the end.
+						if (baseline != null ? !savedChatChanged(data, baseline) : !hasNewTurn(data)) {
+							throw new Error('record predates the run save')
+						}
+						// This is now the newest read: an older reconnect read still in
+						// the air must not replace it with an earlier turn.
+						reconnectResyncGenerationRef.current += 1
+						await loadSavedConversationRef.current(data, { origin: 'reconnect' })
+						return
+					} catch (error) {
+						console.error('Could not load conversation after its run ended:', error)
+					}
+					await waitRemote(Math.min(RECORD_RETRY_BASE_MS * 2 ** attempt, RECORD_RETRY_MAX_MS))
+				}
+				await waitRemote(Math.min(RECORD_ROUND_BASE_MS * 2 ** round, RECORD_ROUND_MAX_MS))
+				if (unmountedRef.current || reconnectResyncGenerationRef.current !== generation ||
+					activeConversationIdRef.current !== id) return
+			}
+			// Gave up without the final record. The run state was already cleared,
+			// so ask the server again: a run still live is tracked again, and one
+			// that ended is reported as ended, instead of being forgotten until a
+			// manual reload.
+			if (!unmountedRef.current && reconnectResyncGenerationRef.current === generation &&
+				activeConversationIdRef.current === id) {
+				sendMessageRef.current?.({ type: 'list_runs', conversation_id: id, watch_end: true })
+			}
+		}
+		finish()
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [runs.runsByConversation, activeConversationId, waitRemote])
 
 	const refreshJoinedConversation = useCallback((conversationData, { live = false } = {}) => {
 		if (!conversationData || !conversationData.messages) return false
@@ -1859,6 +2448,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 
 		// A live pass keeps the open bubble showing the segment the run is
 		// streaming now, or the marker-only seed while it is between segments.
+		// A segment that has closed empties its bubble into a seed that is
+		// already past its notice (useMessages.js, issue #1193): the run being
+		// in flight is not the same as this answer segment being incomplete.
 		// It runs only here -- after the active-conversation guard above and a
 		// successful alignment -- because a stale poll that resolves after the
 		// user switched conversations (or a diverged record) must not touch the
@@ -2031,7 +2623,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// `text` -- set both so the row is actually visible. A note nobody can
 		// read is worse than no note: it would leave Undo looking like a full
 		// recovery, which is the thing this row exists to prevent.
-		const undoNote = 'Restored the previous messages. This conversation is not saved anywhere, so the assistant does not have them in context -- re-state anything it needs.'
+		const undoNote = typeof snapshot.note === 'string' && snapshot.note
+			? snapshot.note
+			: 'Restored the previous messages. This conversation is not saved anywhere, so the assistant does not have them in context -- re-state anything it needs.'
 		addMessage({
 			role: 'system',
 			type: 'system',
@@ -2046,6 +2640,133 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	}, [loadSavedConversation, resetMessages, bulkAdd, addMessage, complianceEnabled, selections])
 
 	restoreUndoSnapshotRef.current = restoreUndoSnapshot
+
+	// Issue #1266: signing in again is a full-page navigation. Keep the open
+	// conversation in this tab's sessionStorage just before it, for this user
+	// only (see reauthConversationSnapshot.js).
+	const reauthUserRef = useRef(config.user)
+	reauthUserRef.current = config.user
+	// The user this page was loaded for is the identity baseline: a later
+	// probe naming someone else reloads the page (see authRecovery).
+	useEffect(() => {
+		// Only a server-reported user: 'Unknown' and 'Unauthenticated' are the
+		// hook's placeholders before (or instead of) a config response.
+		if (config.user && config.user !== 'Unknown' && config.user !== 'Unauthenticated') {
+			authRecovery.setBaselineUser?.(config.user)
+		}
+	}, [config.user])
+	const reauthSaveModeRef = useRef(saveMode)
+	reauthSaveModeRef.current = saveMode
+	useEffect(() => authRecovery.onBeforeReauth(() => {
+		if (!latestMessagesRef.current?.length || !buildViewSnapshotRef.current) return
+		const kept = saveReauthSnapshot({
+			...buildViewSnapshotRef.current(),
+			// Only a server-saved conversation can be reopened by id: in the
+			// other modes the id has no record behind it and a restore by id
+			// would be refused, leaving the navigation unconfirmed.
+			serverStored: reauthSaveModeRef.current === 'server' && !!activeConversationIdRef.current,
+		}, reauthUserRef.current)
+		// Storage full or disabled: the sign-in still goes ahead, but say so,
+		// since the banner told the user the conversation would be kept.
+		if (!kept) console.warn('[auth] Could not keep the open conversation in this tab before signing in again (storage full or unavailable); it will not be restored.')
+	}), [])
+
+	// ...and put it back once the tab returns signed in. The identity is the
+	// server's answer to the session probe, not the cached config, so a
+	// different person signing in on the same tab never sees it. Retried each
+	// time the socket (re)connects, so a probe that failed right after the
+	// sign-in does not lose the conversation; a conversation the user started
+	// in the meantime wins, and the stored copy is dropped.
+	const reauthRestoreBusyRef = useRef(false)
+	const restoreAfterReauth = useCallback(async () => {
+		if (reauthRestoreBusyRef.current || !hasReauthSnapshot()) return
+		if (latestMessagesRef.current.length > 0) {
+			discardReauthSnapshot()
+			return
+		}
+		reauthRestoreBusyRef.current = true
+		try {
+			const { result, user } = await authRecovery.probe()
+			if (result !== PROBE_OK || !user) return
+			// Read without removing: the stored copy is dropped only once the
+			// conversation is back on screen, so a restore that fails part-way
+			// is retried on the next (re)connect instead of losing it.
+			const snapshot = peekReauthSnapshot(user)
+			if (!snapshot) return
+			if (latestMessagesRef.current.length > 0) {
+				discardReauthSnapshot()
+				return
+			}
+			if (snapshot.serverStored && snapshot.id) {
+				// A run may have finished while the user was signing in: open
+				// the server's current copy, as the sidebar would. Bounded, so a
+				// stalled response cannot hold the restore (and its busy flag)
+				// for the life of the tab.
+				const level = snapshot.metadata?.data_classification
+				const query = typeof level === 'string' ? `?${new URLSearchParams({ compliance_level: level })}` : ''
+				const controller = new AbortController()
+				const timer = setTimeout(() => controller.abort(), REAUTH_RESTORE_FETCH_TIMEOUT_MS)
+				try {
+					const res = await fetch(`/api/conversations/${encodeURIComponent(snapshot.id)}${query}`, { signal: controller.signal })
+					if (res.ok) {
+						const fullConv = await res.json()
+						// Only a record that actually holds the conversation replaces
+						// the kept copy; an empty or blank one falls back to it.
+						const usable = Array.isArray(fullConv?.messages) && fullConv.messages.some(
+							(m) => typeof m?.content === 'string' ? m.content.trim() !== '' : m?.content != null
+						)
+						if (!usable) throw new Error('the saved record holds no messages')
+						// ...and only one that holds every turn the kept copy has. The
+						// turn that met the expired login may never have been saved;
+						// reopening the record would then drop the only copy of it.
+						if (!serverRecordCoversSnapshot(fullConv, snapshot.messages)) {
+							throw new Error('the saved record is missing turns the tab still has')
+						}
+						// Awaited: the stored copy goes only once the reopen has
+						// actually succeeded. A reopen that fails falls back to it.
+						if (latestMessagesRef.current.length === 0) await loadSavedConversationRef.current(fullConv)
+						discardReauthSnapshot()
+						return
+					}
+				} catch (error) {
+					// Fall back to the copy kept in the tab.
+					console.warn('[auth] Could not reopen the saved conversation after sign-in; showing the copy kept in the tab:', error)
+				} finally {
+					clearTimeout(timer)
+				}
+			}
+			if (latestMessagesRef.current.length > 0) {
+				discardReauthSnapshot()
+				return
+			}
+			const restore = restoreUndoSnapshotRef.current
+			if (!restore) return
+			// Everything that was not reopened from the server comes back
+			// display-only. Without a fetched record there is no proof the id
+			// exists (the save mode may have been switched to server after the
+			// conversation started), and a restore by an unknown id is refused,
+			// leaving navigation out of sync.
+			await Promise.resolve(restore({
+				...snapshot,
+				id: null,
+				// The default note says the conversation is not saved anywhere,
+				// which is wrong for one the server holds (a shorter copy of).
+				...(snapshot.serverStored ? { note: REAUTH_DISPLAY_ONLY_NOTE } : {}),
+			}))
+			if (snapshot.canvasContent) files.setCanvasContent(snapshot.canvasContent)
+			discardReauthSnapshot()
+		} catch (error) {
+			console.error('[auth] Could not restore the conversation after sign-in; will retry on reconnect:', error)
+		} finally {
+			reauthRestoreBusyRef.current = false
+		}
+	// Stable on purpose: it probes, so it must run on (re)connect only, never
+	// on every render.
+	// eslint-disable-next-line react-hooks/exhaustive-deps
+	}, [])
+	useEffect(() => {
+		restoreAfterReauth()
+	}, [isConnected, restoreAfterReauth])
 
 	// Ask the backend for the file by name and let it answer. The name a chat
 	// or canvas download control carries is the one the tool advertised, while
@@ -2085,42 +2806,60 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// the terminal agent_completion event will also clear this. A question
 			// the stopped run asked goes with it, or the waiting row and Stop
 			// would stay up with nothing left to answer.
+			if (sendMessage) {
+				const run = runs.getRun(activeConversationId)
+				const sent = sendMessage({
+					type: 'agent_control',
+					action: 'stop',
+					conversation_id: activeConversationId || undefined,
+					run_id: run?.run_id || undefined,
+				})
+				// A dropped Stop leaves the run going on the server (issue #1223):
+				// keep the Stop control up so it can be pressed again.
+				if (sent !== true) {
+					toast.error('Stop was not sent: not connected. Press Stop again once the connection is back.')
+					return
+				}
+			}
 			setIsAgentRunning(false)
 			clearAgentQuestion(null)
-			if (!sendMessage) return
-			const run = runs.getRun(activeConversationId)
-			sendMessage({
-				type: 'agent_control',
-				action: 'stop',
-				conversation_id: activeConversationId || undefined,
-				run_id: run?.run_id || undefined,
-			})
-		}, [sendMessage, runs, activeConversationId, clearAgentQuestion])
+		}, [sendMessage, runs, activeConversationId, clearAgentQuestion, toast])
 
 		// Stop non-agent streaming
 		const stopStreaming = useCallback(() => {
+			if (sendMessage) {
+				const run = runs.getRun(activeConversationId)
+				const sent = sendMessage({
+					type: 'stop_streaming',
+					conversation_id: activeConversationId || undefined,
+					run_id: run?.run_id || undefined,
+				})
+				if (sent !== true) {
+					toast.error('Stop was not sent: not connected. Press Stop again once the connection is back.')
+					return
+				}
+			}
 			cleanupStreamState()
 			streamEnd()
 			setIsThinking(false)
 			clearPendingCompaction()
-			if (!sendMessage) return
-			const run = runs.getRun(activeConversationId)
-			sendMessage({
-				type: 'stop_streaming',
-				conversation_id: activeConversationId || undefined,
-				run_id: run?.run_id || undefined,
-			})
-		}, [sendMessage, streamEnd, runs, activeConversationId, clearPendingCompaction])
+		}, [sendMessage, streamEnd, runs, activeConversationId, clearPendingCompaction, toast])
 
 			const answerAgentQuestion = useCallback((content) => {
-			if (!content || !content.trim()) return
+			if (!content || !content.trim()) return false
 				// Show immediately in UI. _agentInput marks this as an agent-loop
 				// answer: the backend consumes it inside the transient agent loop and
 				// never appends it to ConversationHistory, so it must NOT count toward
 				// the rewind ordinal (see utils/userMessageOrdinal). #142
+				// Send first: an answer that never reached the server must not
+				// look delivered, and the question stays open for a retry.
+				if (!sendMessage || sendMessage({ type: 'agent_user_input', content }) !== true) {
+					toast.error('Your answer was not sent: not connected. Try again once the connection is back.')
+					return false
+				}
 				addMessage({ role: 'user', content, timestamp: new Date().toISOString(), _agentInput: true })
-				if (sendMessage) sendMessage({ type: 'agent_user_input', content })
-			}, [sendMessage, addMessage])
+				return true
+			}, [sendMessage, addMessage, toast])
 
 	const deleteFile = useCallback((filename) => {
 		if (!confirm(`Delete ${filename}?`)) return
@@ -2221,7 +2960,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// The active prompt: an MCP prompt the level hides, or a persona it
 		// hides (the server refuses to resolve one, so keeping it selected
 		// would silently run the default prompt).
-		if (activePromptKey && !isUserPromptKey(activePromptKey)) {
+		if (activePromptKey && !isUserPromptKey(activePromptKey) && !isLibraryPromptKey(activePromptKey) && !isLibraryDraftKey(activePromptKey)) {
 			if (isPersonaKey(activePromptKey)) {
 				const persona = personas.personas.find(p => p.id === personaIdFromKey(activePromptKey))
 				const allowed = level => isComplianceAccessible(complianceLevels, activeComplianceFilter, level)
@@ -2381,6 +3120,80 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		return () => clearTimeout(timer)
 	}, [activeConversationId, currentModel, isConnected, requestContextUsage])
 
+	// Tell the server when the switch changes, so a run already in flight
+	// picks it up before the user navigates away. The chat frame carries the
+	// same bit at admission; this covers the toggle with no new message.
+	// A failed send stays pending. A reload drops that ref, so each new
+	// connection also sends the saved setting and retries until the socket
+	// accepts it. Either way the frame only updates runs on this process.
+	const publishAutoApprove = useCallback((enabled) => {
+		const sent = sendMessageRef.current?.({
+			type: 'auto_approve_tools',
+			enabled: enabled === true,
+		}) === true
+		pendingAutoApproveRef.current = sent ? null : enabled === true
+		if (sent) lastPublishedAutoApproveRef.current = enabled === true
+		return sent
+	}, [])
+	const updateSettingsAndPublish = useCallback((patch) => {
+		const next = updateSettings(patch)
+		if (patch && Object.prototype.hasOwnProperty.call(patch, 'autoApproveTools')) {
+			publishAutoApprove(patch.autoApproveTools === true)
+		}
+		return next
+	}, [updateSettings, publishAutoApprove])
+	useEffect(() => {
+		if (!isConnected) {
+			autoApproveNeedsAnnounceRef.current = true
+			return undefined
+		}
+		// Wait for the saved setting. Sending the default first would turn
+		// the switch off on the server for a user who had it on.
+		if (!settingsLoaded || !autoApproveNeedsAnnounceRef.current) return undefined
+		let cancelled = false
+		let timer = null
+		let tries = 0
+		const attempt = () => {
+			if (cancelled) return
+			// The latest persisted choice, not this tab's state: another tab
+			// may have turned the switch off since this one last rendered,
+			// and announcing the older value would turn it back on.
+			const latest = readLatestSettingsRef.current?.() || settingsRef.current
+			const enabled = latest?.autoApproveTools === true
+			if (publishAutoApprove(enabled)) {
+				autoApproveNeedsAnnounceRef.current = false
+				return
+			}
+			// Exponential backoff with jitter, capped. After the last try the
+			// announcement stays owed and the next reconnect sends it.
+			tries += 1
+			if (tries >= AUTO_APPROVE_ANNOUNCE_MAX_TRIES) return
+			const base = Math.min(250 * 2 ** (tries - 1), 10000)
+			timer = window.setTimeout(attempt, base / 2 + Math.random() * (base / 2))
+		}
+		attempt()
+		return () => {
+			cancelled = true
+			if (timer != null) window.clearTimeout(timer)
+		}
+	}, [isConnected, settingsLoaded, publishAutoApprove])
+	// Another tab changed the switch: useSettings adopted it from the storage
+	// event, but only that tab's socket was told. Forward it on this socket so
+	// an untracked turn on this connection's session follows it too. A change
+	// made in this tab was already sent, so it matches and nothing goes out.
+	// The value sent is the latest persisted one, as for the announcement,
+	// so a render that lags behind another tab's off-toggle cannot send the
+	// older bit back.
+	const autoApproveSetting = settings?.autoApproveTools === true
+	useEffect(() => {
+		if (!isConnected || !settingsLoaded || autoApproveNeedsAnnounceRef.current) return
+		if (lastPublishedAutoApproveRef.current === null) return
+		const latest = readLatestSettingsRef.current?.() || settingsRef.current
+		const enabled = latest?.autoApproveTools === true
+		if (lastPublishedAutoApproveRef.current === enabled) return
+		publishAutoApprove(enabled)
+	}, [autoApproveSetting, isConnected, settingsLoaded, publishAutoApprove])
+
 	const value = {
 		// Context meter and compaction controls (issue #877).
 		contextCompaction,
@@ -2402,6 +3215,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		user: config.user,
 		models: config.models,
 		llmGateways: config.llmGateways,
+		modelPickerOrder: config.modelPickerOrder,
 		tools: config.tools,
 		prompts: config.prompts,
 		dataSources: config.dataSources,
@@ -2412,6 +3226,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// How the Help page gets its content (issue #1107): the local
 		// Markdown, a remotely hosted document, or an external link.
 		help: config.help,
+		// Dictation and read-aloud availability and limits (issue #1251).
+		audio: config.audio,
 		currentModel: config.currentModel,
 		setCurrentModel: config.setCurrentModel,
 		selectedTools: selections.selectedTools,
@@ -2434,6 +3250,11 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		personasError: personas.error,
 		fetchPersonas: personas.fetchPersonas,
 		// User-authored custom prompt library (issue #153)
+		// Team-shared prompt library (issue #1169)
+		promptLibrary: promptLibraryEnabled ? promptLibrary : null,
+		clearConversationTeamPrompt,
+		conversationTeamPin,
+		libraryPrompts: promptLibraryEnabled ? promptLibrary.entries : [],
 		userPrompts: userPrompts.prompts,
 		userPromptsLoading: userPrompts.loading,
 		userPromptsError: userPrompts.error,
@@ -2501,7 +3322,12 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		isThinking,
 		// A run rediscovered after a reconnect has no streaming state behind it,
 		// but it is still running and must still be stoppable (issue #884).
-		isAgentRunning: isAgentRunning || isRunActive(runs.runsByConversation[activeConversationId]),
+		// A plain turn is a run too (issue #1128), but it ends with the socket,
+		// so it is never rediscovered and keeps the plain Stop-streaming control.
+		isAgentRunning: isAgentRunning || (
+			isRunActive(runs.runsByConversation[activeConversationId])
+			&& !runs.runsByConversation[activeConversationId]?.connection_bound
+		),
 		isSynthesizing,
 		sendChatMessage,
 		rewindAndResubmit,
@@ -2537,7 +3363,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		ensureSession,
 		addSystemEvent,
 		settings,
-		updateSettings,
+		updateSettings: updateSettingsAndPublish,
 		sendMessage,
 		sendApprovalResponse: sendMessage,
 		pendingElicitation,

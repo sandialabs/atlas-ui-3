@@ -8,7 +8,7 @@
  *
  * - Auto-approve answers a background run's tool approval request when the
  *   setting is on, never when it is off or the tool is admin-pinned.
- * - It does not answer for a conversation the model launched (atlas_launch
+ * - It does not answer for a conversation the model launched (atlas_launch_subagent
  *   child run): those arguments are model-chosen, and the on/off toggle must
  *   not silently broaden to approving them unattended.
  * - A failed send surfaces as a toast instead of leaving the run parked
@@ -208,6 +208,20 @@ describe('background auto-approve of tool approvals', () => {
     act(() => handler(runStarted({ parent_run_id: 'parent-1' })))
     act(() => { result.current.loadSavedConversation({ id: 'other', messages: [] }) })
     act(() => handler(approvalFrame()))
+
+    expect(approvalSends()).toHaveLength(0)
+  })
+
+  // A child launched from an untracked turn has no parent_run_id, so the
+  // tab cannot tell it is a child; the server marks the request instead.
+  // A policy hook escalation arrives the same way.
+  it('answers nothing for a request the server marked not auto-approvable', () => {
+    const { result } = renderChat()
+    const handler = runHandler()
+
+    act(() => handler(runStarted()))
+    act(() => { result.current.loadSavedConversation({ id: 'other', messages: [] }) })
+    act(() => handler(approvalFrame({ auto_approvable: false })))
 
     expect(approvalSends()).toHaveLength(0)
   })

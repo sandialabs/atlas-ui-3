@@ -14,6 +14,7 @@ import {
 } from '../utils/searchToolAvailability'
 import { useEscapeKey } from '../hooks/useEscapeKey'
 import { FOCUS_RING } from '../utils/focusRing'
+import { subagentToolLabel } from '../constants/atlasTools'
 import ToolsSettingsIcon from './ToolsSettingsIcon'
 
 // Descriptions are the point of this menu -- the reviewer's complaint was a
@@ -122,11 +123,13 @@ const ToolSelector = () => {
       .map(server => {
         const detailed = server.tools_detailed || []
         const rows = (server.tools || []).map(name => ({
-          name,
+          // Subagent tools are listed by what they do (#1141).
+          name: subagentToolLabel(`${server.server}_${name}`) || name,
           key: `${server.server}_${name}`,
           description: summarize(detailed.find(t => t.name === name)?.description),
         })).filter(row => !needle
           || row.name.toLowerCase().includes(needle)
+          || row.key.toLowerCase().includes(needle)
           || row.description.toLowerCase().includes(needle)
           || String(server.server).toLowerCase().includes(needle))
         return { server: server.server, rows }
@@ -172,10 +175,15 @@ const ToolSelector = () => {
         aria-controls={isOpen ? popoverId : undefined}
       >
         <Wrench className="w-3 h-3" aria-hidden="true" />
-        <span className="underline decoration-dotted">
-          {selectedCount > 0 ? `${selectedCount} tool${selectedCount === 1 ? '' : 's'}` : 'Tools'}
+        {/* In a narrow composer the count stands alone ("3"); the word stays
+            for screen readers (composer-narrow-sr in index.css), so the
+            pill does not wrap onto two lines or squeeze the model name. */}
+        <span className="underline decoration-dotted whitespace-nowrap">
+          {selectedCount > 0
+            ? <>{selectedCount}<span className="composer-narrow-sr">{` tool${selectedCount === 1 ? '' : 's'}`}</span></>
+            : 'Tools'}
         </span>
-        <ChevronDown aria-hidden="true" className={`w-3 h-3 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+        <ChevronDown aria-hidden="true" className={`composer-xnarrow-hide w-3 h-3 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
       {isOpen && (

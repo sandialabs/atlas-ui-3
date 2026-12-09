@@ -137,9 +137,12 @@ def test_atlas_pseudo_server_has_tools_panel_info():
     assert "content" in detailed["canvas"]["inputSchema"]["properties"]
     assert "seconds" in detailed["sleep"]["inputSchema"]["properties"]
 
-    # The pseudo-server must carry a non-falsy compliance level so it is not
-    # hidden by the tools-panel strict compliance filter when a level is active.
-    assert tools_info["compliance_level"] == "Public"
+    # The built-in server is permitted under every classification (#1261),
+    # not pinned to one level.
+    assert tools_info["all_data_classifications"] is True
+    assert tools_info["compliance_level"] is None
+    # Without compliance levels there is no level list to enumerate.
+    assert tools_info["allowed_data_classifications"] is None
 
     # User identity must never be advertised as a model-facing parameter.
     for tool in tools_info["tools_detailed"]:
@@ -151,7 +154,7 @@ def test_atlas_pseudo_server_includes_observation_tools_when_launch_is_enabled()
         sleep_enabled=True, search_enabled=True, launch_enabled=True
     )
 
-    assert {"launch", "get_runs", "result"} <= set(tools_info["tools"])
+    assert {"launch_subagent", "get_subagent_runs", "get_subagent_result"} <= set(tools_info["tools"])
 
 
 def test_atlas_pseudo_server_drops_disabled_tools():
@@ -161,3 +164,52 @@ def test_atlas_pseudo_server_drops_disabled_tools():
     assert tools_info["server"] == "atlas"
     assert tools_info["tools"] == ["canvas"]
     assert tools_info["tool_count"] == 1
+
+
+def test_atlas_pseudo_server_lists_every_configured_classification():
+    """With levels enabled, every configured level is allowed (#1261).
+
+    A client that filters on ``allowed_data_classifications`` keeps the
+    built-in server under any level, matching the policy exemption.
+    """
+    levels = ["Public", "Internal", "CUI"]
+    tools_info = _atlas_tools_info(
+        sleep_enabled=True, search_enabled=True, all_classifications=levels
+    )
+
+    assert tools_info["all_data_classifications"] is True
+    assert tools_info["allowed_data_classifications"] == levels
+    assert tools_info["allowed_data_classifications"] is not levels
+    assert tools_info["compliance_level"] is None
+
+
+def test_all_compliance_level_names_follows_the_feature_flag(monkeypatch):
+    from types import SimpleNamespace
+
+    import atlas.core.compliance as compliance
+    from atlas.routes.config_routes import _all_compliance_level_names
+
+    manager = SimpleNamespace(get_all_levels=lambda: ["Public", "Internal"])
+    monkeypatch.setattr(compliance, "get_compliance_manager", lambda: manager)
+
+    enabled = SimpleNamespace(feature_compliance_levels_enabled=True)
+    disabled = SimpleNamespace(feature_compliance_levels_enabled=False)
+    assert _all_compliance_level_names(enabled) == ["Public", "Internal"]
+    assert _all_compliance_level_names(disabled) is None
+
+    # No levels defined: no list rather than an empty one, which a client
+    # filtering on the list would read as "permitted for nothing".
+    manager.get_all_levels = lambda: []
+    assert _all_compliance_level_names(enabled) is None
+
+    # A malformed answer degrades to no list instead of failing /api/config.
+    manager.get_all_levels = lambda: None
+    assert _all_compliance_level_names(enabled) is None
+    manager.get_all_levels = lambda: 42
+    assert _all_compliance_level_names(enabled) is None
+
+    def boom():
+        raise RuntimeError("levels unavailable")
+
+    monkeypatch.setattr(compliance, "get_compliance_manager", boom)
+    assert _all_compliance_level_names(enabled) is None

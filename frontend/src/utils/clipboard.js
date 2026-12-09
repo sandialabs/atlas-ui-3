@@ -39,7 +39,9 @@ const restoreAfter = (button, original) => {
 // too: the pointer is still over the button right after the click, and
 // `hover:bg-gray-600` would otherwise paint over the green/red flash so only
 // the thin border changed colour (#1151).
-const NEUTRAL_CLASSES = ['bg-gray-700', 'hover:bg-gray-600', 'border-gray-600']
+// The muted icon colours of the message action buttons (#1268) go too, so
+// the icon reads white on the flash rather than gray.
+const NEUTRAL_CLASSES = ['bg-gray-700', 'hover:bg-gray-600', 'border-gray-600', 'border-transparent', 'text-gray-400', 'hover:text-gray-100', 'text-gray-200']
 
 // Screen-reader announcement of the copy outcome. A live region only
 // announces *changes* to a region that already exists in the accessibility
@@ -93,8 +95,8 @@ const flashButton = (button, flashClasses, { iconPath = null, srText = '', extra
   restoreAfter(button, original)
 }
 
-const SUCCESS_CLASSES = ['bg-green-600', 'hover:bg-green-700', 'border-green-500']
-const ERROR_CLASSES = ['bg-red-600', 'hover:bg-red-700', 'border-red-500']
+const SUCCESS_CLASSES = ['bg-green-600', 'hover:bg-green-700', 'border-green-500', 'text-white']
+const ERROR_CLASSES = ['bg-red-600', 'hover:bg-red-700', 'border-red-500', 'text-white']
 const CHECK_ICON = 'M5 13l4 4L19 7'
 const CROSS_ICON = 'M6 18L18 6M6 6l12 12'
 

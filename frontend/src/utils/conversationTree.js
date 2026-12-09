@@ -4,7 +4,7 @@
  *
  * The relationship is an id only: a conversation may carry
  * `parent_conversation_id`, either from its saved metadata (durable) or from a
- * live run record (a child launched by `atlas_launch` that has not been saved
+ * live run record (a child launched by `atlas_launch_subagent` that has not been saved
  * yet). The backend only publishes a parent id when the parent belongs to the
  * same user, so the UI never has to decide whether a link is allowed.
  *
@@ -63,9 +63,11 @@ function aggregateRunFor(rowIndex, rows, runsByConversation) {
     const priority = priorityOf(run?.status)
     if (!priority) return
     if (!aggregate || priority > priorityOf(aggregate.status)) {
-      aggregate = { status: run.status, count: 1, error: run.error || null }
+      aggregate = { status: run.status, count: 1, error: run.error || null, end_reason: run.end_reason || null }
     } else if (priority === priorityOf(aggregate.status)) {
       aggregate.count += 1
+      // Children that ended differently read as a plain failure.
+      if (aggregate.end_reason !== (run.end_reason || null)) aggregate.end_reason = null
       if (!aggregate.error && run.error) aggregate.error = run.error
     }
   }

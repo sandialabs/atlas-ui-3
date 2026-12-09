@@ -1,7 +1,7 @@
 """Registry of conversation-scoped chat/agent runs (issue #884).
 
 Before this module the transport tracked exactly one in-flight turn per
-WebSocket connection (a single ``active_chat_task`` slot). That made
+WebSocket connection (a single per-socket task slot, since removed). That made
 "navigate away" and "stop executing" the same action: starting a new chat, or
 restoring another conversation, cancelled whatever was running.
 
@@ -45,10 +45,17 @@ from atlas.application.chat.runs.admission_errors import (
     ConcurrencyLimitError,
     ConversationBusyError,
 )
-from atlas.application.chat.runs.coordination import release_claim_soon
+from atlas.application.chat.runs.coordination import RUN_RETENTION_SECONDS, release_claim_soon
 from atlas.application.chat.runs.stream_replay import StreamReplay
+from atlas.core.coordination_metrics import (
+    EndReason,
+    coordination_metrics,
+    default_end_reason,
+    outcome_for,
+)
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.user_identity import normalize_user_email
+from atlas.domain.conversation_origin import origin_for_run_source
 
 logger = logging.getLogger(__name__)
 
@@ -63,16 +70,19 @@ def _current_task() -> Optional[asyncio.Task]:
 # them here keeps each task alive until its write lands.
 _PROJECTION_TASKS: "set[asyncio.Task]" = set()
 
-# How long a run that reached a terminal state stays queryable. Long enough
-# that a browser reopened a few minutes later still learns "that finished" /
-# "that failed" instead of silently showing nothing; short enough that an
-# always-on server does not accumulate run records forever.
-TERMINAL_RETENTION_SECONDS = 30 * 60
-
+# A run that reached a terminal state stays queryable for RUN_RETENTION_SECONDS
+# (coordination.py): long enough that a browser reopened a few minutes later
+# still learns "that finished" / "that failed", short enough that an always-on
+# server does not accumulate run records forever.
 # Cap on retained terminal runs per user, so a scripted client that starts and
 # finishes thousands of runs inside the retention window cannot grow the
 # registry without bound.
 MAX_RETAINED_TERMINAL_RUNS_PER_USER = 50
+
+# How far down (and, in the shared record's scripts, up) the launch tree
+# liveness and retention look. ATLAS_LAUNCH_MAX_DEPTH has no upper bound, so
+# this is a safety cap, not the depth limit itself.
+MAX_SUBTREE_DEPTH = 64
 
 # Matches the title length ConversationRepository stores for a conversation.
 RUN_TITLE_MAX_CHARS = 200
@@ -109,6 +119,43 @@ _TERMINAL_STATUSES = frozenset(
 )
 
 
+STEER_QUEUED = "steering_queued"
+STEER_QUEUE_FULL = "steering_queue_full"
+STEER_RUN_FINISHED = "run_finished"
+STEER_NOT_DRAINING = "not_draining"
+
+BUSY_MESSAGE = (
+    "This conversation already has a run in progress. Wait for it to "
+    "reach its next step, or stop it, before sending another message."
+)
+NO_STEERING_BUSY_MESSAGE = (
+    "This conversation already has a run in progress. Wait for it to "
+    "finish, or stop it, before sending another message."
+)
+LAUNCHED_RUN_BUSY_MESSAGE = (
+    "This conversation is running on its own (it was launched by another "
+    "conversation or by the API); it cannot take messages while it runs. "
+    "Wait for it to finish, or stop it, then send your message."
+)
+
+
+def busy_message_for(record: Any) -> str:
+    """The refusal text for a message sent to a run that is not draining steers.
+
+    "Wait for its next step" is true only for a run whose loop holds a live
+    steering channel. A launched run is started without one, and a plain turn
+    that is not an agent loop never has one, so for those the advice could not
+    come true and the text promises no step boundary.
+    """
+    follows = getattr(record, "follows_user_auto_approve", None)
+    if callable(follows) and follows() is False:
+        return LAUNCHED_RUN_BUSY_MESSAGE
+    steering = getattr(record, "steering", None)
+    if steering is not None and getattr(steering, "active", False):
+        return BUSY_MESSAGE
+    return NO_STEERING_BUSY_MESSAGE
+
+
 @dataclass
 class RunRecord:
     """One tracked run.
@@ -124,19 +171,34 @@ class RunRecord:
     status: RunStatus = RunStatus.QUEUED
     task: Optional["asyncio.Task"] = None
     steering: Optional[Any] = None
+    # Request ids a steer queued on this run (id -> outcome), kept after the
+    # channel is released at the end so a late retry still gets its remembered
+    # answer. Ids only: the queued text is not retained.
+    steer_seen: Optional[Any] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     ended_at: Optional[float] = None
     error: Optional[str] = None
+    # Why the run reached its terminal state (issue #1129): an
+    # ``EndReason`` value. It is what lets operators tell a run that failed
+    # on its own from one that was interrupted because its replica went away;
+    # both are ``FAILED`` on the public run API.
+    end_reason: Optional[str] = None
     # Set once the socket that started the run goes away. Purely informational
     # -- a detached run keeps executing; this is what distinguishes "still
     # running for a user who is watching" from "still running unattended" in
     # logs and in the wall-clock reaper.
     detached: bool = False
+    # The user's auto-approve switch, captured when the turn was admitted and
+    # updated when they change it. The tool gate reads this on the owning
+    # replica, so a closed browser does not leave a user-level tool waiting.
+    # Server-side only: not part of the public dict. Never set on a launched
+    # child; those tools are covered by the launch approval, not this switch.
+    auto_approve_user_tools: bool = False
     # Free-form label for what the run is waiting on (e.g. "tool_approval"),
     # surfaced to the client alongside WAITING_FOR_INPUT.
     waiting_on: Optional[str] = None
-    # Set when this run was started by ``atlas_launch`` from another run
+    # Set when this run was started by ``atlas_launch_subagent`` from another run
     # (issue #925). ``parent_run_id`` is what makes stopping a parent stop its
     # children, and ``depth`` is what bounds recursion: a launched run is one
     # deeper than the run that launched it.
@@ -150,15 +212,20 @@ class RunRecord:
     # stored until the turn ends, so this is the only name the history list
     # can give it in the meantime -- in this tab and in every other one.
     title: Optional[str] = None
+    # The launch source given at admission (``atlas_launch``,
+    # ``agent_runs_api``, or empty for a turn the user sent). Known before
+    # ``launch_spec`` is attached, so the first public dict already says how
+    # the run's conversation was launched (issue #1187).
+    source: str = ""
     # What a launched run was started with -- model, tools, data sources,
-    # workspace, compliance level -- so ``atlas_follow_up`` can continue the
+    # workspace, compliance level -- so ``atlas_follow_up_subagent`` can continue the
     # sub-conversation on the same capability surface without the model
     # re-choosing it. Server-side only: never part of the public dict.
     launch_spec: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
     # The final assistant reply of *this* run, captured when it completes. A
     # sub-conversation that has received follow-ups holds several runs on one
     # conversation, so "the conversation's last assistant message" answers for
-    # the newest run only; ``atlas_result`` on an older run id reads this.
+    # the newest run only; ``atlas_get_subagent_result`` on an older run id reads this.
     result: Optional[str] = field(default=None, repr=False, compare=False)
     # The exact frames that asked for input, kept so they can be re-sent.
     # A request emitted while the user was looking at another conversation (or
@@ -179,6 +246,7 @@ class RunRecord:
     # when the run reaches a terminal state; renewed by the lease heartbeat
     # while it is live. Server-side only.
     claim: Optional[Any] = field(default=None, repr=False, compare=False)
+    api_admission_pending: bool = field(default=False, repr=False, compare=False)
     # The claim lease renewal refused, moved out of ``claim`` the first time
     # (so it is neither renewed nor reported again). Kept for fencing: its
     # ``generation`` is the one this replica held.
@@ -187,10 +255,50 @@ class RunRecord:
     # another replica declared it interrupted, so nothing this process does
     # for the run may reach shared state any more.
     fenced: bool = False
+    # An incognito or not-saved turn (issue #1128). The run still claims its
+    # conversation cluster-wide, but nothing about the turn is shared: the
+    # claim carries owner, generation and status, and no snapshot, title,
+    # error text, launch spec, projection row or approval outcome is written.
+    off_record: bool = False
+    # The turn executes on the socket's own session, so it ends with the
+    # socket (a plain chat turn, or an agent turn without history). A run with
+    # its own session is detached when the socket closes and keeps going.
+    connection_bound: bool = False
 
     @property
     def is_terminal(self) -> bool:
         return self.status.is_terminal
+
+    def follows_user_auto_approve(self) -> bool:
+        """Whether the user's switch applies to this run.
+
+        A launched child does not follow it. A child started from a plain
+        turn has no ``parent_run_id``, but its depth is greater than zero and
+        it carries a launch spec. An agent-runs API run also carries a launch
+        spec: the browser switch does not approve its tools.
+        """
+        if self.parent_run_id:
+            return False
+        if (self.depth or 0) > 0:
+            return False
+        if self.launch_spec:
+            return False
+        return True
+
+    def note_auto_approve(self, frame: Any) -> None:
+        """Record an explicit ``auto_approve_tools`` bit from an admission frame.
+
+        Absent means the client did not say, so the run keeps what it had.
+        Only a real boolean ``True`` opts in. A launched child is left alone:
+        its tools run on model-chosen arguments, and the launch approval is
+        what covers them. Call this when the run is admitted, not when a later
+        chat or steer frame arrives: that frame can be a stale tab.
+        """
+        if not self.follows_user_auto_approve() or self.is_terminal:
+            return
+        if not isinstance(frame, dict) or "auto_approve_tools" not in frame:
+            return
+        self.auto_approve_user_tools = frame.get("auto_approve_tools") is True
 
     def to_public_dict(self) -> Dict[str, Any]:
         """The shape sent to the client for conversation-history indicators."""
@@ -203,14 +311,23 @@ class RunRecord:
             "updated_at": self.updated_at,
             "ended_at": self.ended_at,
             "error": self.error,
+            # completed | user_cancelled | error | wall_clock_limit |
+            # replica_shutdown (issue #1129); None while the run is live.
+            "end_reason": self.end_reason,
             "detached": self.detached,
             "parent_run_id": self.parent_run_id,
             # The conversation that launched this run (issue #1081). The sidebar
             # draws the tree from conversation ids, so it needs this while the
             # child is still only an in-memory run and has no stored record yet.
             "parent_conversation_id": self.parent_conversation_id,
+            # Set for a run started by the Agent Runs REST API (issue #1187),
+            # so the history list can mark its conversation before the first
+            # save records the same value in the conversation's metadata.
+            "launch_origin": origin_for_run_source(self.source),
             "depth": self.depth,
             "title": self.title,
+            # Ends with the socket that started it: nothing to rediscover.
+            "connection_bound": self.connection_bound,
         }
 
 
@@ -271,6 +388,66 @@ class RunRegistry:
             return None
         return record
 
+    @staticmethod
+    def _release_steering(record: "RunRecord") -> None:
+        """Drop the channel at the end of a run but keep its remembered ids."""
+        if record.steering is not None:
+            record.steer_seen = record.steering.seen_ids()
+        record.steering = None
+
+    def prior_steer(self, run_id: Optional[str], request_id: Optional[str]) -> Optional[str]:
+        """The outcome an earlier steer with this ``request_id`` had, or None."""
+        record = self.get(run_id)
+        if record is None:
+            return None
+        if record.steering is not None:
+            return record.steering.recall_outcome(request_id)
+        if isinstance(request_id, str) and record.steer_seen:
+            return record.steer_seen.get(request_id)
+        return None
+
+    def steer(self, run_id: Optional[str], text: str, request_id: Optional[str] = None) -> str:
+        """Queue a steering message on a run this replica owns: the only way in.
+
+        Returns ``STEER_QUEUED``, ``STEER_QUEUE_FULL``, ``STEER_RUN_FINISHED``
+        or ``STEER_NOT_DRAINING``. A ``request_id`` already queued on this run
+        answers ``STEER_QUEUED`` again, even once the run has ended, and queues
+        nothing; refusals changed nothing, so they are not remembered, so a
+        client retry, a replayed bus command and a local resend all land once. Callers check
+        ownership and refusals first; this checks the run's state at the moment
+        of queueing, after any of their awaits.
+        """
+        record = self.get(run_id)
+        if record is None:
+            return STEER_RUN_FINISHED
+        steering = record.steering
+        # The remembered outcome wins over the terminal guard: a retry of an
+        # id that was queued answers the same even after the run ends.
+        seen = self.prior_steer(run_id, request_id)
+        if seen is not None:
+            return seen
+        if record.is_terminal:
+            return STEER_RUN_FINISHED
+        if steering is None:
+            return STEER_NOT_DRAINING
+        if not steering.active:
+            return STEER_NOT_DRAINING
+        try:
+            # Imported here: the agent package imports this module's run state.
+            from atlas.application.chat.agent.steering import QueuedSteer
+
+            # A non-text payload (a null frame) goes in as it came, so the
+            # loop skips it as before.
+            steering.queue.put_nowait(
+                QueuedSteer(text, request_id) if isinstance(text, str) else text
+            )
+        except asyncio.QueueFull:
+            # Nothing was queued, so nothing is remembered: a retry of this
+            # request may succeed once the loop has drained.
+            return STEER_QUEUE_FULL
+        steering.remember_outcome(request_id, STEER_QUEUED)
+        return STEER_QUEUED
+
     def active_for_conversation(
         self, conversation_id: Optional[str], user_email: str
     ) -> Optional[RunRecord]:
@@ -286,6 +463,34 @@ class RunRegistry:
             ):
                 return record
         return None
+
+    def stoppable_for_conversation(
+        self, conversation_id: Optional[str], user_email: str
+    ) -> List[RunRecord]:
+        """Every run of the user's conversation that a stop must reach.
+
+        The conversation's live run, and any finished run of it that still has
+        a live descendant (stopping it cascades to the sub-conversations it
+        launched, which usually outlive the turn that started them).
+        """
+        if not conversation_id:
+            return []
+        owner = normalize_user_email(user_email)
+        found = []
+        for record in list(self._runs.values()):
+            if record.conversation_id != conversation_id or record.user_email != owner:
+                continue
+            if not record.is_terminal or self._has_live_descendant(record.run_id, 0):
+                found.append(record)
+        return found
+
+    def _has_live_descendant(self, run_id: str, depth: int) -> bool:
+        if depth > MAX_SUBTREE_DEPTH:
+            return False
+        return any(
+            not child.is_terminal or self._has_live_descendant(child.run_id, depth + 1)
+            for child in self.children_of(run_id, include_terminal=True)
+        )
 
     def active_for_conversation_any_owner(
         self, conversation_id: Optional[str]
@@ -332,12 +537,43 @@ class RunRegistry:
             and (include_terminal or not self._runs[child_id].is_terminal)
         ]
 
+    def set_auto_approve_user_tools(self, user_email: str, enabled: bool) -> int:
+        """Apply the user's switch to the user-started runs this process owns.
+
+        Returns how many records changed. Launched children are skipped, and
+        another user's runs are never touched. The executor reads the flag on
+        the replica that owns the run; a socket attached to a different
+        replica can only update runs that replica itself is executing.
+        """
+        owner = normalize_user_email(user_email)
+        opted_in = enabled is True
+        changed = 0
+        for record in self._runs.values():
+            if (
+                record.user_email != owner
+                or record.is_terminal
+                or not record.follows_user_auto_approve()
+            ):
+                continue
+            if record.auto_approve_user_tools is opted_in:
+                continue
+            record.auto_approve_user_tools = opted_in
+            changed += 1
+        return changed
+
     def active_for_user(self, user_email: str) -> List[RunRecord]:
         owner = normalize_user_email(user_email)
         return [
             r
             for r in self._runs.values()
             if r.user_email == owner and not r.is_terminal
+        ]
+
+    def active_bound_to(self, session_id: Any) -> List[RunRecord]:
+        """Live runs executing on this connection's own session."""
+        return [
+            r for r in self._runs.values()
+            if r.connection_bound and r.session_id == session_id and not r.is_terminal
         ]
 
     def records_for_user(self, user_email: str) -> List[RunRecord]:
@@ -382,12 +618,14 @@ class RunRegistry:
         self.reap_terminal()
 
         if self.active_for_conversation(conversation_id, user_email) is not None:
+            coordination_metrics().run_rejected("conversation_busy")
             raise ConversationBusyError(
                 "This conversation already has a run in progress."
             )
 
         active = self.active_for_user(user_email)
         if len(active) >= self._max_concurrent:
+            coordination_metrics().run_rejected("user_concurrency_limit")
             raise ConcurrencyLimitError(self._max_concurrent)
         return active
 
@@ -403,6 +641,9 @@ class RunRegistry:
         depth: int = 0,
         title: Optional[str] = None,
         run_id: Optional[str] = None,
+        off_record: bool = False,
+        connection_bound: bool = False,
+        source: str = "",
     ) -> RunRecord:
         """Admit a new run, or raise if it would violate an invariant.
 
@@ -429,7 +670,13 @@ class RunRegistry:
             parent_run_id=parent_run_id,
             parent_conversation_id=parent_conversation_id,
             depth=max(0, int(depth or 0)),
-            title=(str(title)[:RUN_TITLE_MAX_CHARS] or None) if title else None,
+            # An off-record run has no title: it is the prompt.
+            title=(str(title)[:RUN_TITLE_MAX_CHARS] or None) if title and not off_record else None,
+            # Set here, not after the insert: listeners are notified at the
+            # end of this method and their first frame must carry the origin.
+            source=str(source or ""),
+            off_record=bool(off_record),
+            connection_bound=bool(connection_bound),
         )
         self._runs[record.run_id] = record
         if record.parent_run_id:
@@ -444,16 +691,20 @@ class RunRegistry:
             sanitize_for_logging(str(conversation_id)),
             len(active) + 1,
         )
+        coordination_metrics().run_admitted(
+            record.run_id, kind="launched" if record.parent_run_id else "top_level", depth=record.depth
+        )
         # A previous run's projection may never have received its terminal
         # write (a lost publish, a dead replica). This run replaces it, so a
         # text-only run that publishes no tool frame still clears a stale
         # pending card. The store ignores it when there is no document.
-        self._publish_projection({
-            "type": "run_started",
-            "run_id": record.run_id,
-            "conversation_id": record.conversation_id,
-            "user_email": record.user_email,
-        })
+        if not record.off_record:
+            self._publish_projection({
+                "type": "run_started",
+                "run_id": record.run_id,
+                "conversation_id": record.conversation_id,
+                "user_email": record.user_email,
+            })
         self._notify(record)
         return record
 
@@ -481,8 +732,12 @@ class RunRegistry:
         *,
         error: Optional[str] = None,
         waiting_on: Optional[str] = None,
+        reason: Optional[str] = None,
     ) -> Optional[RunRecord]:
         """Move a run to a new state and notify listeners.
+
+        ``reason`` is the ``EndReason`` recorded with a terminal state; it
+        defaults from the status (completed / user_cancelled / error).
 
         Terminal is sticky: once a run is cancelled/failed/completed, a late
         status update from the unwinding task cannot resurrect it. Without this
@@ -496,6 +751,7 @@ class RunRegistry:
         if record.is_terminal:
             return record
 
+        old_status = record.status
         record.status = status
         record.updated_at = time.time()
         record.error = error
@@ -505,7 +761,8 @@ class RunRegistry:
             record.pending_requests.clear()
         if status.is_terminal:
             record.ended_at = record.updated_at
-            record.steering = None
+            record.end_reason = reason or default_end_reason(status.value)
+            self._release_steering(record)
             record.task = None
             # Whatever the run was streaming closed with it (issue #957): the
             # turn's text is in the stored transcript now, and a stale buffer
@@ -513,6 +770,15 @@ class RunRegistry:
             record.stream.clear()
             self._publish_terminal(record)
             self._release_claim(record)
+        if old_status != status:
+            coordination_metrics().run_transition(
+                record.run_id,
+                old_status.value,
+                status.value,
+                end_reason=record.end_reason if status.is_terminal else None,
+                duration_s=(record.ended_at - record.created_at) if status.is_terminal else None,
+                detached=record.detached,
+            )
         self._notify(record)
         return record
 
@@ -526,7 +792,7 @@ class RunRegistry:
         claim, record.claim = record.claim, None
         if claim is None:
             return
-        release_claim_soon(claim, record.status.value)
+        release_claim_soon(claim, "admission_refused" if record.api_admission_pending else record.status.value)
 
     def _publish_terminal(self, record: "RunRecord") -> None:
         """Tell every replica this run finished.
@@ -536,7 +802,7 @@ class RunRegistry:
         until the document expired. A fenced run's outcome was already
         published by the replica that took it over.
         """
-        if not record.status.is_terminal or record.fenced:
+        if not record.status.is_terminal or record.fenced or record.off_record:
             return
         event = {
             "type": "run_status",
@@ -547,6 +813,8 @@ class RunRegistry:
         }
         if record.error:
             event["error"] = record.error
+        if record.end_reason:
+            event["end_reason"] = record.end_reason
         self._publish_projection(event)
 
     @staticmethod
@@ -770,6 +1038,7 @@ class RunRegistry:
         *,
         status: RunStatus = RunStatus.CANCELLED,
         error: Optional[str] = None,
+        reason: Optional[str] = None,
     ) -> bool:
         """Cancel one run, addressed by id and checked for ownership.
 
@@ -785,7 +1054,7 @@ class RunRegistry:
         # alone would leave them working -- and billing -- with nobody
         # watching.
         #
-        # This is deliberately *above* the terminal check. ``atlas_launch``
+        # This is deliberately *above* the terminal check. ``atlas_launch_subagent``
         # returns a handle rather than an answer, so the parent turn normally
         # finishes while its children are still working: by the time a user
         # stops the conversation, the parent run is usually already terminal.
@@ -798,14 +1067,16 @@ class RunRegistry:
         # whole branch from the stop. Cancelling a terminal record is a no-op
         # beyond its own cascade.
         for child in self.children_of(run_id, include_terminal=True):
-            cascaded = self.cancel(child.run_id, user_email, status=status, error=error) or cascaded
+            cascaded = self.cancel(
+                child.run_id, user_email, status=status, error=error, reason=reason
+            ) or cascaded
         if record.is_terminal:
             return cascaded
         task = record.task
         # Mark first: the cancellation propagates asynchronously, and the run
         # must never be observable as still running once the user has stopped
         # it.
-        self.set_status(run_id, status, error=error)
+        self.set_status(run_id, status, error=error, reason=reason)
         if task is not None and not task.done():
             task.cancel()
             return True
@@ -823,19 +1094,30 @@ class RunRegistry:
         if record is None:
             return None
         task = record.task
+        old_status = record.status
         record.fenced = True
         record.status = RunStatus.FAILED
+        record.end_reason = EndReason.FENCED.value
         record.error = error
         record.waiting_on = None
         record.pending_requests.clear()
         record.updated_at = time.time()
         record.ended_at = record.ended_at or record.updated_at
-        record.steering = None
+        self._release_steering(record)
         record.task = None
         # The claim belongs to whoever took the run over; never renew or
         # release it from here (the scripts would refuse anyway).
         record.claim = None
         record.stream.clear()
+        if not old_status.is_terminal:
+            coordination_metrics().run_transition(
+                record.run_id,
+                old_status.value,
+                record.status.value,
+                end_reason=record.end_reason,
+                duration_s=record.ended_at - record.created_at,
+                detached=record.detached,
+            )
         self._notify(record)
         if task is not None and not task.done() and task is not _current_task():
             # A run that fences itself is already unwinding with the
@@ -888,8 +1170,10 @@ class RunRegistry:
                 # no record and cascade to nothing. Descendants, not just direct
                 # children -- a finished child can itself have a live one.
                 continue
-            ended = record.ended_at or record.updated_at
-            if now - ended > TERMINAL_RETENTION_SECONDS:
+            # The window starts when the last descendant ended, as the shared
+            # record's does (coordinator scripts), so both expire together.
+            ended = max(self._ended_at(record), self._latest_end_below(run_id))
+            if now - ended > RUN_RETENTION_SECONDS:
                 self.remove(run_id)
                 removed += 1
             else:
@@ -905,9 +1189,23 @@ class RunRegistry:
 
         return removed
 
+    @staticmethod
+    def _ended_at(record: RunRecord) -> float:
+        return record.ended_at or record.updated_at
+
+    def _latest_end_below(self, run_id: str, _depth: int = 0) -> float:
+        """When the last run below ``run_id`` in the launch tree ended (0 if none)."""
+        if _depth > MAX_SUBTREE_DEPTH:  # pragma: no cover - depth is capped far below this
+            return 0.0
+        latest = 0.0
+        for child in self.children_of(run_id, include_terminal=True):
+            latest = max(latest, self._ended_at(child) if child.is_terminal else 0.0,
+                         self._latest_end_below(child.run_id, _depth + 1))
+        return latest
+
     def _has_live_descendants(self, run_id: str, _depth: int = 0) -> bool:
         """Whether anything below ``run_id`` in the launch tree is still running."""
-        if _depth > 10:  # pragma: no cover - depth is capped far below this
+        if _depth > MAX_SUBTREE_DEPTH:  # pragma: no cover - depth is capped far below this
             return False
         for child in self.children_of(run_id, include_terminal=True):
             if not child.is_terminal:
@@ -951,8 +1249,14 @@ class RunRegistry:
                     child.user_email,
                     status=RunStatus.FAILED,
                     error=timeout_error,
+                    reason=EndReason.WALL_CLOCK_LIMIT.value,
                 )
-            self.set_status(record.run_id, RunStatus.FAILED, error=timeout_error)
+            self.set_status(
+                record.run_id,
+                RunStatus.FAILED,
+                error=timeout_error,
+                reason=EndReason.WALL_CLOCK_LIMIT.value,
+            )
             if task is not None and not task.done():
                 task.cancel()
             expired.append(record.run_id)
@@ -961,6 +1265,44 @@ class RunRegistry:
     def active_for_user_all(self) -> List[RunRecord]:
         """Every non-terminal run, across all users."""
         return [r for r in self._runs.values() if not r.is_terminal]
+
+    def interrupt_active(self, reason: str = EndReason.REPLICA_SHUTDOWN.value) -> List[str]:
+        """Mark every non-terminal run on this replica interrupted, and cancel it.
+
+        Called when the replica shuts down (issue #1129). Without it the event
+        loop cancels the run tasks as it closes and their own handlers record
+        ``CANCELLED`` -- indistinguishable from a user pressing stop -- or the
+        process exits before any terminal state is published at all. The run
+        is recorded ``FAILED`` with an interrupted ``end_reason``; completed
+        steps stay in history and nothing is retried.
+        """
+        error = (
+            "This run was interrupted because the server running it shut down "
+            "(restart, rollout or scale-in). Completed steps were kept; it was not retried."
+        )
+        interrupted: List[str] = []
+        for record in list(self.active_for_user_all()):
+            if record.is_terminal:  # a cascade above may have ended it already
+                continue
+            task = record.task
+            self.set_status(record.run_id, RunStatus.FAILED, error=error, reason=reason)
+            if task is not None and not task.done():
+                task.cancel()
+            interrupted.append(record.run_id)
+        return interrupted
+
+    def status_counts(self) -> Dict[str, int]:
+        """Runs on this replica by status, plus detached and interrupted counts."""
+        counts: Dict[str, int] = {s.value: 0 for s in RunStatus.__members__.values()}
+        counts["detached"] = 0
+        counts["interrupted"] = 0
+        for record in self._runs.values():
+            counts[record.status.value] += 1
+            if record.detached and not record.is_terminal:
+                counts["detached"] += 1
+            if record.is_terminal and outcome_for(record.status.value, record.end_reason) == "interrupted":
+                counts["interrupted"] += 1
+        return counts
 
     # ------------------------------------------------------------------
     # Status notifications

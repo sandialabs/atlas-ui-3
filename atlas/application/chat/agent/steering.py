@@ -21,7 +21,8 @@ be silently lost.
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, Optional
+from collections import OrderedDict
+from typing import Any, Optional
 
 # Bound on how many steering messages may be queued for one agent turn. The
 # channel is drained at each iteration boundary, so in normal use this holds at
@@ -29,6 +30,26 @@ from typing import Any, Dict, Optional
 # flooded with queued turns that all land in history and in every subsequent
 # prompt (issue #824 review).
 STEERING_QUEUE_MAXSIZE = 8
+
+# How many client request ids one channel remembers (least recently used goes
+# first). A retry arrives within seconds of the send it repeats, so this only
+# has to outlast a handful of messages in one turn.
+STEERING_SEEN_MAXSIZE = 256
+
+
+class QueuedSteer(str):
+    """Steering text that remembers the client request id it was queued under.
+
+    A plain ``str`` to the loop; ``drain_leftovers`` reads ``request_id`` to
+    forget the id of a message it discards.
+    """
+
+    request_id: Optional[str] = None
+
+    def __new__(cls, text: str, request_id: Optional[str] = None) -> "QueuedSteer":
+        obj = super().__new__(cls, text)
+        obj.request_id = request_id if isinstance(request_id, str) and request_id else None
+        return obj
 
 
 class SteeringChannel:
@@ -42,8 +63,29 @@ class SteeringChannel:
     """
 
     def __init__(self) -> None:
-        self.queue: "asyncio.Queue[Any]" = asyncio.Queue(maxsize=STEERING_QUEUE_MAXSIZE)
+        self.queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=STEERING_QUEUE_MAXSIZE)
         self.active: bool = False
+        self._seen: "OrderedDict[str, str]" = OrderedDict()
+
+    def recall_outcome(self, request_id: Optional[str]) -> Optional[str]:
+        """The outcome remembered for ``request_id`` (it was queued), or None."""
+        if not isinstance(request_id, str) or request_id not in self._seen:
+            return None
+        self._seen.move_to_end(request_id)
+        return self._seen[request_id]
+
+    def remember_outcome(self, request_id: Optional[str], outcome: str) -> None:
+        """Remember that ``request_id`` was queued so a repeat is not queued again."""
+        if not isinstance(request_id, str) or not request_id:
+            return
+        self._seen[request_id] = outcome
+        self._seen.move_to_end(request_id)
+        while len(self._seen) > STEERING_SEEN_MAXSIZE:
+            self._seen.popitem(last=False)
+
+    def seen_ids(self) -> "OrderedDict[str, str]":
+        """The remembered ids, without the queue: what a finished run keeps."""
+        return self._seen
 
     def activate(self) -> None:
         """Mark a loop as actively consuming this channel.
@@ -75,36 +117,13 @@ class SteeringChannel:
         leftovers = []
         while True:
             try:
-                leftovers.append(self.queue.get_nowait())
+                item = self.queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            leftovers.append(item)
+            # The text is discarded, so a retry of its id must not be told it
+            # is queued: forget the id and let the retry be judged afresh.
+            request_id = getattr(item, "request_id", None)
+            if request_id:
+                self._seen.pop(request_id, None)
         return leftovers
-
-
-def should_steer(
-    active_chat_task: Dict[str, Any],
-    frame_conversation_id: Optional[str],
-) -> bool:
-    """Whether a new chat frame should be routed into the running agent's channel.
-
-    Pure and transport-agnostic so the routing decision is unit-testable. The
-    transport keys ``active_chat_task`` with ``task`` (an ``asyncio.Task`` or
-    ``None``), ``steering`` (a ``SteeringChannel`` or ``None``), and
-    ``conversation_id`` (the running turn's conversation id, or ``None``).
-
-    Only steer when a loop is genuinely consuming (task live, channel active)
-    AND the frame is for the same conversation the loop is running in -- so a
-    message typed after the user switched conversations starts a fresh turn in
-    the new conversation instead of being injected into the old one's context
-    and persisted in its transcript (issue #824 review).
-    """
-    task = active_chat_task.get("task")
-    steering = active_chat_task.get("steering")
-    if task is None or steering is None or not steering.active:
-        return False
-    done = getattr(task, "done", None)
-    if done is not None and done():
-        return False
-    if active_chat_task.get("conversation_id") != frame_conversation_id:
-        return False
-    return True

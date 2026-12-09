@@ -11,6 +11,7 @@ import logging
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from atlas.core.capabilities import create_download_url
+from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.domain.chat.citation_register import CITATION_REGISTER_KEY
 from atlas.domain.errors import ToolError
 from atlas.domain.messages.models import ToolCall, ToolResult
@@ -20,6 +21,7 @@ from atlas.modules.mcp_tools.atlas_server import (
     ATLAS_SERVER_NAME,
     CANVAS_TOOL_NAME,
     LEGACY_SERVER_NAMES,
+    matcher_candidates,
     normalize_tool_name,
 )
 from atlas.modules.mcp_tools.mcp_discovery import UNSCOPED
@@ -165,6 +167,22 @@ def _same_arguments(edited: Any, original: Any) -> bool:
         return edited == original
 
 
+def _hook_tool_identity(called_name: Any) -> Dict[str, Any]:
+    """How a tool call names its tool in a hook payload.
+
+    ``tool_name`` is the tool's current name even when the call used a retired
+    one. A retired name still executes, so a policy script that compares
+    ``tool_name`` against ``atlas_launch_subagent`` has to see that name for a
+    model that called ``atlas_launch`` -- otherwise the alias is a way around
+    the policy (#1141). ``tool_name_called`` keeps the spelling actually used,
+    for audit. The two are equal for every tool that has no retired name.
+    """
+    return {
+        "tool_name": normalize_tool_name(called_name),
+        "tool_name_called": called_name,
+    }
+
+
 def requires_approval(tool_name: str, config_manager) -> tuple[bool, bool, bool]:
     """
     Check if a tool requires approval before execution.
@@ -178,6 +196,11 @@ def requires_approval(tool_name: str, config_manager) -> tuple[bool, bool, bool]
         - requires_approval: Whether approval is needed (always True)
         - allow_edit: Whether arguments can be edited (always True)
         - admin_required: Whether this is admin-mandated (True) or user-level (False)
+
+    Note: with ``config_manager=None`` this reports a user-level requirement
+    (``admin_required=False``) for a normal turn, which has no policy to
+    consult. Code that pre-approves unattended work must use
+    ``is_admin_gated``, which treats a missing policy as gated.
 
     Admin-required (True) means user CANNOT toggle auto-approve:
         - FORCE_TOOL_APPROVAL_GLOBALLY=true
@@ -201,11 +224,15 @@ def requires_approval(tool_name: str, config_manager) -> tuple[bool, bool, bool]
 
         approvals_config = config_manager.tool_approvals_config
 
-        # Per-tool explicit requirement (admin-enforced)
-        if tool_name in approvals_config.tools:
-            tool_config = approvals_config.tools[tool_name]
+        # Per-tool explicit requirement (admin-enforced). A built-in tool is
+        # looked up under every name it answers to: a rule written for
+        # ``atlas_launch`` must keep covering ``atlas_launch_subagent`` after
+        # the rename, and a rule on the new name must cover a call made under
+        # the deprecated one, which still executes (#1141).
+        for spelling in matcher_candidates(tool_name) or (tool_name,):
+            tool_config = approvals_config.tools.get(spelling)
             # Only treat as admin-required if explicitly required
-            if getattr(tool_config, "require_approval", False):
+            if tool_config is not None and getattr(tool_config, "require_approval", False):
                 return (True, True, True)
             # Explicit false falls through to default behavior
 
@@ -215,7 +242,78 @@ def requires_approval(tool_name: str, config_manager) -> tuple[bool, bool, bool]
 
     except Exception as e:
         logger.warning(f"Error checking approval requirements for {tool_name}: {e}")
-    return (True, True, False)  # Default to user-level approval on error
+    # Fail closed: when the policy cannot be read, treat the tool as
+    # admin-mandated so nothing unattended runs on a guess.
+    return (True, True, True)
+
+
+def is_admin_gated(tool_name: str, config_manager) -> bool:
+    """Whether an administrator made this tool's approval mandatory.
+
+    The one answer the launcher advertises (``tools_needing_approval``) and the
+    executor enforces for a pre-approved child. Fails closed: with no config
+    manager, or when the policy lookup raises, the tool counts as gated.
+    """
+    if config_manager is None:
+        return True
+    try:
+        return bool(requires_approval(tool_name, config_manager)[2])
+    except Exception:
+        return True
+
+
+def user_switch_covers_turn() -> bool:
+    """Whether the user's auto-approve switch may answer for this turn at all.
+
+    False for a launched child, judged by launch lineage on its run record
+    (``RunRecord.follows_user_auto_approve``), so a child of a plain
+    turn, which has no ``parent_run_id``, is excluded too. The approval
+    frame carries this so the browser does not answer a request the server
+    deliberately left on the gate.
+    """
+    from atlas.application.chat.runs.context import get_current_run
+    from atlas.application.chat.runs.registry import get_run_registry
+
+    run = get_current_run()
+    if run is None:
+        return True
+    record = get_run_registry().get(run.run_id)
+    if record is None:
+        # A run id with no record here cannot be checked for lineage, so it
+        # is not the user's switch to answer.
+        return False
+    return record.follows_user_auto_approve()
+
+
+def server_auto_approves_user_tool(session_context: Optional[Dict[str, Any]]) -> bool:
+    """Whether this call can skip the browser approval gate.
+
+    A run stores the switch on its record, which outlives the socket, so a
+    closed browser does not park a user-level tool and a toggle reaches a turn
+    already in flight. Admin-mandated tools are filtered by the caller (they
+    stay on the gate). A launched child is excluded even when the flag is set:
+    its arguments are model-chosen, and only the launch approval covers its
+    user-level tools.
+
+    A call with no run (a direct service call, the CLI) reads the bit the
+    service copied onto the session.
+    """
+    from atlas.application.chat.runs.context import get_current_run
+    from atlas.application.chat.runs.registry import get_run_registry
+
+    run = get_current_run()
+    if run is not None:
+        record = get_run_registry().get(run.run_id)
+        if record is None:
+            # Bound to a run this process has no record of: not the user's
+            # switch to answer.
+            return False
+        if not record.follows_user_auto_approve():
+            return False
+        return record.auto_approve_user_tools is True
+    if not session_context:
+        return False
+    return session_context.get("auto_approve_tools") is True
 
 
 def tool_accepts_mcp_data(tool_name: str, tool_manager) -> bool:
@@ -499,7 +597,14 @@ async def execute_single_tool(
             needs_approval = False
             allow_edit = True
             admin_required = False
-            if skip_approval:
+            if skip_approval and not user_switch_covers_turn():
+                # A launched child is pre-approved by the launch call, but that
+                # approval never covers a tool an administrator made mandatory:
+                # only those stay on the gate; every other tool runs. A missing
+                # or failing policy lookup counts as mandatory.
+                admin_required = is_admin_gated(tool_call.function.name, config_manager)
+                needs_approval = admin_required
+            elif skip_approval:
                 needs_approval = False
             elif config_manager:
                 needs_approval, allow_edit, admin_required = requires_approval(tool_call.function.name, config_manager)
@@ -516,7 +621,7 @@ async def execute_single_tool(
             # Publish the invocation before the first await that can block
             # (hooks, approval). Parallel tools in one step are all visible
             # before any of them finishes. The wrapper is a no-op when this
-            # call has no run, so untracked turns keep their payload shape.
+            # call has no run (or an off-record one), so its payload keeps its shape.
             identity = execution_identity(
                 session_context, tool_call.id, tool_call.function.name,
             )
@@ -552,6 +657,10 @@ async def execute_single_tool(
             # approval no longer covers what will actually run, so it is revoked and
             # the gate falls back to the pre-hook decision.
             _perm_auto_approved = False
+            # A hook that escalates to "ask" wants a person to look at this
+            # call. The user's auto-approve switch, on the server or in the
+            # browser, does not answer it.
+            _hook_forced_approval = False
             _needs_approval_before_hooks = bool(needs_approval)
             if hook_mgr is not None:
                 _sc = {
@@ -563,7 +672,7 @@ async def execute_single_tool(
                     perm_outcome = await hook_mgr.run_event(
                         HookEvent.PERMISSION_REQUEST,
                         {
-                            "tool_name": tool_call.function.name,
+                            **_hook_tool_identity(tool_call.function.name),
                             "tool_args": dict(filtered_args),
                             "tool_call_id": tool_call.id,
                             "needs_approval": bool(needs_approval),
@@ -596,6 +705,7 @@ async def execute_single_tool(
                             # approve", which a non-admin user cannot satisfy. The
                             # tool's own admin_required stays authoritative.
                             needs_approval = True
+                            _hook_forced_approval = True
                         elif perm_outcome.modified and perm_outcome.payload.get("needs_approval") is False:
                             needs_approval = False
                             _perm_auto_approved = True
@@ -604,7 +714,7 @@ async def execute_single_tool(
                     pre_outcome = await hook_mgr.run_event(
                         HookEvent.PRE_TOOL_USE,
                         {
-                            "tool_name": tool_call.function.name,
+                            **_hook_tool_identity(tool_call.function.name),
                             "tool_args": dict(filtered_args),
                             "tool_call_id": tool_call.id,
                         },
@@ -643,10 +753,38 @@ async def execute_single_tool(
                             # As above: escalate to the gate without escalating to
                             # admin-only.
                             needs_approval = True
+                            _hook_forced_approval = True
 
             if _hook_denied_result is not None:
                 await event_notifier.notify_tool_error(tool_call, _hook_denied_result.error or "blocked", update_callback)
                 return _finalize_span(_hook_denied_result)
+
+            # The browser used to be the only thing that could answer a
+            # user-level approval. Once the turn has opted in, approve here
+            # so closing the page cannot park the run on the gate. Admin
+            # mandated tools, calls a policy hook escalated to "ask", and
+            # tools a launched child still has to ask about keep the wait
+            # below. The same verdict goes out on the approval frame, so the
+            # browser's auto-approve does not answer what the server kept.
+            user_auto_approvable = (
+                not admin_required
+                and not _hook_forced_approval
+                and user_switch_covers_turn()
+            )
+            if (
+                needs_approval
+                and user_auto_approvable
+                and server_auto_approves_user_tool(session_context)
+            ):
+                logger.info(
+                    "Tool %s auto-approved on the server for user %s "
+                    "(run_id=%s, conversation_id=%s); no client is required",
+                    sanitize_for_logging(tool_call.function.name),
+                    sanitize_for_logging(session_context.get("user_email") or ""),
+                    sanitize_for_logging(identity.get("run_id") or ""),
+                    sanitize_for_logging(session_context.get("conversation_id") or ""),
+                )
+                needs_approval = False
 
             # If approval is required, request it from the user
             if needs_approval:
@@ -686,7 +824,11 @@ async def execute_single_tool(
                             "tool_name": tool_call.function.name,
                             "arguments": display_args,
                             "allow_edit": allow_edit,
-                            "admin_required": admin_required
+                            "admin_required": admin_required,
+                            # False when the user's auto-approve switch must
+                            # not answer this request: an admin-required
+                            # tool, a hook escalation, or a launched child.
+                            "auto_approvable": user_auto_approvable,
                         })
 
                     try:
@@ -823,7 +965,7 @@ async def execute_single_tool(
                     # or remove it.
                     "compliance_level": session_context.get("compliance_level"),
                     # Whether this turn's transcript is kept off the server.
-                    # atlas_launch refuses to start a sub-conversation from an
+                    # atlas_launch_subagent refuses to start a sub-conversation from an
                     # incognito turn, since the child would persist one (#925).
                     "incognito": session_context.get("incognito", False),
                     # pass update callback so MCP client can emit progress
@@ -856,7 +998,7 @@ async def execute_single_tool(
                 post_outcome = await hook_mgr.run_event(
                     HookEvent.POST_TOOL_USE,
                     {
-                        "tool_name": tool_call.function.name,
+                        **_hook_tool_identity(tool_call.function.name),
                         "tool_args": dict(filtered_args),
                         "tool_call_id": tool_call.id,
                         "result_content": result.content if isinstance(result.content, str) else str(result.content),

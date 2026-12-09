@@ -10,7 +10,8 @@ export default function AgentQuestionPrompt({ question, onAnswer }) {
   const submit = () => {
     const trimmed = answer.trim()
     if (!trimmed) return
-    onAnswer(trimmed)
+    // onAnswer returns false when the answer could not be sent; keep it.
+    if (onAnswer(trimmed) === false) return
     setAnswer('')
   }
   return (

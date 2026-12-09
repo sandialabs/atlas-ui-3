@@ -20,6 +20,11 @@ import warnings
 from collections import defaultdict
 from typing import Any, Dict, List, NoReturn, Optional, Tuple
 
+from atlas.domain.team_prompt import (
+    is_team_prompt_message,
+    restore_team_prompt_marker,
+    strip_team_prompt_marker,
+)
 from atlas.hooks import HookBlockedError, HookEvent, get_hook_manager
 
 # Suppress Pydantic deprecation warnings from litellm's response processing.
@@ -63,6 +68,7 @@ from atlas.modules.config.models import LLMConfig, lookup_model_config
 from .litellm_gateway_client import get_gateway_client, mint_delegated_llm_token
 from .litellm_streaming import KNOWN_FINISH_REASONS, LiteLLMStreamingMixin
 from .models import LLMResponse, PlainCompletion, split_provider
+from .reasoning_capture import extract_reasoning, reattach_reasoning, strip_reasoning
 from .retry_config import _llm_retry_settings, _retry_backoff_delay
 from .usage_tracking import record_response_usage
 
@@ -320,7 +326,10 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
             logger.debug("hooks: no active compliance context for PreLlmCall", exc_info=True)
         payload: Dict[str, Any] = {
             "model": model_name,
-            "messages": messages,
+            # Hide reasoning and internal team markers from external hooks.
+            "messages": strip_team_prompt_marker(
+                [strip_reasoning(m) if isinstance(m, dict) else m for m in messages]
+            ),
             "user_email": user_email,
         }
         if tools_schema is not None:
@@ -371,7 +380,10 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
                 )
         new_messages = mod.get("messages")
         if isinstance(new_messages, list):
-            messages = new_messages
+            # Restore internal markers and reasoning after hook modifications.
+            messages = reattach_reasoning(
+                restore_team_prompt_marker(messages, new_messages), messages
+            )
         if tools_schema is not None:
             new_tools = mod.get("tools")
             if isinstance(new_tools, list):
@@ -1388,6 +1400,23 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
             if last_role == "tool" and role not in ("tool", "assistant"):
                 result.append({"role": "assistant", "content": "(continuing)"})
                 logger.debug("strict_role_ordering: inserted bridging assistant message")
+            # A team-prompt block (issue #1169) followed by the user's turn
+            # would be two user messages in a row: fold them into one user
+            # message, team block first. Both are user-role already, so
+            # nothing changes trust.
+            if role == "user" and result and is_team_prompt_message(result[-1]):
+                team, content = result[-1], msg.get("content")
+                if isinstance(content, str):
+                    result[-1] = {**msg, "content": f"{team['content']}\n\n{content}"}
+                    last_role = role
+                    continue
+                if isinstance(content, list):
+                    # A multimodal turn (image or file blocks): the team text
+                    # becomes the first text block and every block of the
+                    # user's message follows unchanged, in order.
+                    result[-1] = {**msg, "content": [{"type": "text", "text": team["content"]}, *content]}
+                    last_role = role
+                    continue
             result.append(msg)
             last_role = role
         return result
@@ -1401,7 +1430,8 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
         if model_config is not None:
             if model_config.strict_role_ordering:
                 messages = self._enforce_strict_role_ordering(messages)
-        return messages
+        # Last: the team-prompt marker is internal and never sent.
+        return strip_team_prompt_marker(messages)
 
     async def call_plain(
         self,
@@ -1738,6 +1768,9 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
                 model_used=model_name,
                 dropped_tool_calls=dropped_tool_calls or None,
                 dropped_tool_calls_truncated=dropped_were_truncated,
+                # Sent back on the follow-up request of this turn (#1230);
+                # never logged or persisted.
+                reasoning=extract_reasoning(message),
             )
 
         except HookBlockedError:

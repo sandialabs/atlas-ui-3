@@ -12,6 +12,8 @@ import {
   levelDisplayLabel,
   complianceDisplayName,
   classificationsDisplayLabel,
+  permitsAllClassifications,
+  ALL_CLASSIFICATIONS_LABEL,
 } from '../utils/complianceDisplay'
 
 const LEVELS = [
@@ -87,5 +89,24 @@ describe('classificationsDisplayLabel', () => {
   it('is null when the resource declares nothing', () => {
     expect(classificationsDisplayLabel({}, LEVELS)).toBeNull()
     expect(classificationsDisplayLabel(null, LEVELS)).toBeNull()
+  })
+  it('reads "All classifications" for a resource permitted under every level (#1261)', () => {
+    // The built-in atlas server: the whole level list, never one level.
+    const atlas = {
+      all_data_classifications: true,
+      compliance_level: null,
+      allowed_data_classifications: ['CUI_no_ECI_no_ITAR_no_PII', 'Public'],
+    }
+    expect(classificationsDisplayLabel(atlas, LEVELS)).toBe(ALL_CLASSIFICATIONS_LABEL)
+    expect(ALL_CLASSIFICATIONS_LABEL).toBe('All classifications')
+  })
+})
+
+describe('permitsAllClassifications', () => {
+  it('is true only for an explicit all_data_classifications: true', () => {
+    expect(permitsAllClassifications({ all_data_classifications: true })).toBe(true)
+    expect(permitsAllClassifications({ all_data_classifications: 'true' })).toBe(false)
+    expect(permitsAllClassifications({ allowed_data_classifications: ['Public'] })).toBe(false)
+    expect(permitsAllClassifications(null)).toBe(false)
   })
 })
