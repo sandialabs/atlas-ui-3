@@ -366,25 +366,34 @@ async def _publish_revocation(repo, user_email: str) -> None:
     raise OIDCSessionStoreUnavailable("revocation could not be published")
 
 
-async def end_session_and_revoke(session_id: Optional[str], user_email: str) -> None:
-    """Logout: drop this replica's delegated credentials, then end the session
-    and start a new revocation generation in one atomic store step.
+async def end_session_and_revoke(
+    session_id: Optional[str], user_email: str, *, expected_version: Optional[int] = None
+) -> bool:
+    """End a session and revoke the user's delegated credentials everywhere.
 
-    Atomic so that no delegated exchange on another replica can observe the
-    new generation while the session still exists (and so mint from it), and
-    so that a failure leaves the session in place for a retry. Raises
-    ``OIDCSessionStoreUnavailable`` when the store step fails.
+    The session is deleted and the revocation generation replaced in one
+    atomic store step, so no delegated exchange on another replica can see
+    the new generation while the session still exists (and mint from it),
+    and the revocation can never be lost after the session is gone. Then
+    this replica's own copies are dropped. With ``expected_version`` nothing
+    happens (False) unless the session is still at that version. Raises
+    ``OIDCSessionStoreUnavailable`` when the store step fails, leaving the
+    session in place for a retry.
     """
+    repo = get_session_repository()
+    generation = await repo.end_session_and_revoke(
+        session_id, user_email, _revocation_ttl_seconds(), expected_version=expected_version
+    )
+    if generation is None:
+        return False
+    _record_applied(user_email, generation)
     try:
         await _revoke_local_delegated_credentials(user_email)
     except Exception:
-        # A local credential store failing must not keep the login alive.
-        logger.exception("OIDC logout: dropping this replica's delegated credentials failed")
-    repo = get_session_repository()
-    generation = await repo.end_session_and_revoke(
-        session_id, user_email, _revocation_ttl_seconds()
-    )
-    _record_applied(user_email, generation)
+        # The shared step is done; other replicas will drop theirs. A local
+        # credential store failing must not undo the sign-out.
+        logger.exception("Dropping this replica's delegated credentials failed")
+    return True
 
 
 async def _revoke_local_delegated_credentials(user_email: str) -> int:
@@ -420,3 +429,4 @@ async def _revoke_local_delegated_credentials(user_email: str) -> int:
             logger.debug("Could not evict MCP user clients after revocation", exc_info=True)
 
     return removed
+

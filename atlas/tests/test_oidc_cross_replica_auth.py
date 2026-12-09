@@ -144,7 +144,7 @@ async def test_refused_rotated_token_does_not_end_the_session(replicas, refresh)
         raise OIDCFlowError("refused", error_code="invalid_grant", status_code=400)
 
     refresh.side_effect = rotated_elsewhere
-    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+    with patch("atlas.core.oidc.mcp_delegation._revoke_local_delegated_credentials", AsyncMock()) as revoke:
         assert await session_refresh.ensure_fresh_access_token(session, SETTINGS) == "b-access"
     revoke.assert_not_awaited()
     assert (await b.get(session.session_id)).refresh_token == "b-refresh"
@@ -154,7 +154,7 @@ async def test_refused_current_grant_ends_the_session_on_every_replica(replicas,
     a, b = replicas
     session = await _expired_session(a)
     refresh.side_effect = OIDCFlowError("refused", error_code="invalid_grant", status_code=400)
-    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+    with patch("atlas.core.oidc.mcp_delegation._revoke_local_delegated_credentials", AsyncMock()) as revoke:
         assert await session_refresh.get_refreshed_session(session.session_id, SETTINGS) is None
     assert await b.get(session.session_id) is None
     revoke.assert_awaited_once_with(USER)
@@ -165,7 +165,7 @@ async def test_refused_grant_spares_a_session_made_on_another_replica(replicas, 
     session = await _expired_session(a)
     await _expired_session(b, access_token_expires_at=time.time() + 300)
     refresh.side_effect = OIDCFlowError("refused", error_code="invalid_grant", status_code=400)
-    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+    with patch("atlas.core.oidc.mcp_delegation._revoke_local_delegated_credentials", AsyncMock()) as revoke:
         assert await session_refresh.get_refreshed_session(session.session_id, SETTINGS) is None
     revoke.assert_not_awaited()
 
@@ -431,7 +431,7 @@ async def test_refused_grant_revokes_when_other_sessions_cannot_be_listed(replic
         raise OIDCSessionStoreUnavailable("down")
 
     monkeypatch.setattr(a, "list_user_sessions", down)
-    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+    with patch("atlas.core.oidc.mcp_delegation._revoke_local_delegated_credentials", AsyncMock()) as revoke:
         assert await session_refresh.ensure_fresh_access_token(session, SETTINGS) is None
     revoke.assert_awaited_once_with(USER)
 
@@ -538,7 +538,7 @@ async def test_refused_grant_does_not_end_a_session_another_replica_just_updated
         raise OIDCFlowError("refused", error_code="invalid_grant", status_code=400)
 
     refresh.side_effect = updated_elsewhere
-    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+    with patch("atlas.core.oidc.mcp_delegation._revoke_local_delegated_credentials", AsyncMock()) as revoke:
         assert await session_refresh.ensure_fresh_access_token(session, SETTINGS) == "b-access"
     revoke.assert_not_awaited()
     assert await b.get(session.session_id) is not None
@@ -593,3 +593,29 @@ async def test_llm_gateway_reports_a_store_outage_as_retry_not_sign_in(replicas,
     assert getattr(raised.value, "code", None) != gateway.SIGN_IN_REQUIRED
     manager.get_token.assert_not_awaited()
 
+
+
+async def test_refused_grant_cleanup_is_never_half_done(replicas, refresh, monkeypatch):
+    """If the store fails at the atomic end-and-revoke step, the session stays
+    (its next use retries the cleanup); it is never deleted without the
+    revocation reaching the other replicas."""
+    a, b = replicas
+    session = await _expired_session(a)
+    refresh.side_effect = OIDCFlowError("refused", error_code="invalid_grant", status_code=400)
+
+    async def down(*args, **kwargs):
+        raise OIDCSessionStoreUnavailable("down")
+
+    monkeypatch.setattr(a, "end_session_and_revoke", down)
+    with pytest.raises(OIDCSessionStoreUnavailable):
+        await session_refresh.ensure_fresh_access_token(session, SETTINGS)
+    assert await b.get(session.session_id) is not None
+    assert await b.user_revoked_at(USER) is None
+
+    monkeypatch.undo()
+    refresh.side_effect = OIDCFlowError("refused", error_code="invalid_grant", status_code=400)
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock()) as local:
+        assert await session_refresh.get_refreshed_session(session.session_id, SETTINGS) is None
+    local.assert_awaited_once_with(USER)
+    assert await b.get(session.session_id) is None
+    assert await b.user_revoked_at(USER) is not None

@@ -280,18 +280,27 @@ class RedisOIDCSessionRepository:
         return result == 1
 
     async def end_session_and_revoke(
-        self, session_id: Optional[str], user_id: str, ttl_seconds: int
-    ) -> str:
-        """Delete the session and start a new revocation generation, atomically."""
+        self,
+        session_id: Optional[str],
+        user_id: str,
+        ttl_seconds: int,
+        *,
+        expected_version: Optional[int] = None,
+    ) -> Optional[str]:
+        """Delete the session and start a new revocation generation, atomically.
+
+        Returns the generation, or None (nothing changed) on a version conflict.
+        """
         generation = secrets.token_hex(16)
         sid = self._sid(session_id) if session_id else self._sid(secrets.token_hex(8))
         try:
-            await self._remove_by_sid(
-                sid, self._uid(user_id), generation=generation, revoke_ttl=ttl_seconds
+            result = await self._remove_by_sid(
+                sid, self._uid(user_id), expected_version=expected_version,
+                generation=generation, revoke_ttl=ttl_seconds,
             )
         except _store_errors() as exc:
             raise self._unavailable(exc, "logout") from exc
-        return generation
+        return None if result == -2 else generation
 
     async def update_tokens(
         self,

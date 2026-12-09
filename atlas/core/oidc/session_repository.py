@@ -74,9 +74,17 @@ class OIDCSessionRepository(Protocol):
         """Delete a session; with ``expected_version`` only while still at it."""
 
     async def end_session_and_revoke(
-        self, session_id: Optional[str], user_id: str, ttl_seconds: int
-    ) -> str:
-        """Delete the session and start a new revocation generation, atomically."""
+        self,
+        session_id: Optional[str],
+        user_id: str,
+        ttl_seconds: int,
+        *,
+        expected_version: Optional[int] = None,
+    ) -> Optional[str]:
+        """Delete the session and start a new revocation generation, atomically.
+
+        Returns the generation, or None (nothing changed) on a version conflict.
+        """
 
     async def update_tokens(
         self,
@@ -156,8 +164,18 @@ class InMemoryOIDCSessionRepository:
         return self._store.remove(session_id)
 
     async def end_session_and_revoke(
-        self, session_id: Optional[str], user_id: str, ttl_seconds: int
-    ) -> str:
+        self,
+        session_id: Optional[str],
+        user_id: str,
+        ttl_seconds: int,
+        *,
+        expected_version: Optional[int] = None,
+    ) -> Optional[str]:
+        if expected_version is not None:
+            current = self._store.get(session_id)
+            # Gone already: revoke anyway (fail safe), as the shared store does.
+            if current is not None and current.version != expected_version:
+                return None
         await self.remove(session_id)
         return await self.mark_user_revoked(user_id, ttl_seconds)
 

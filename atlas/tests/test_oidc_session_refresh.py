@@ -54,7 +54,7 @@ def refresh():
 
 @pytest.fixture
 def revoke():
-    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+    with patch("atlas.core.oidc.mcp_delegation._revoke_local_delegated_credentials", AsyncMock()) as revoke:
         yield revoke
 
 

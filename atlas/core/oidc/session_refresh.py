@@ -262,15 +262,16 @@ async def _end_session_after_refused_grant(session: OIDCSession) -> bool:
     Returns False, changing nothing, when the session is no longer at the
     version the refused refresh read: a replica whose lock lapsed may have
     committed rotated tokens in between, and that refresh succeeded.
+
+    When the user's credentials are revoked, the session is deleted and the
+    revocation generation replaced in one atomic store step, so the
+    revocation can never be lost between them (the deleted session could not
+    trigger the cleanup again). If that step fails the session stays, and
+    its next use retries the whole cleanup.
     """
-    from atlas.core.oidc.mcp_delegation import revoke_delegated_credentials
+    from atlas.core.oidc.mcp_delegation import end_session_and_revoke
 
     repo = get_session_repository()
-    # Remove first: cleanup must never leave an authenticatable session
-    # behind, even if a credential store is unavailable.
-    if not await repo.remove(session.session_id, expected_version=session.version):
-        return False
-    forget_refresh_state(session.session_id)
     # A session with a refresh token and a known access-token expiry refreshes
     # on use and would be refused the same way. A session that cannot refresh
     # can never observe the refusal, so it must not keep the cleanup waiting --
@@ -290,16 +291,20 @@ async def _end_session_after_refused_grant(session: OIDCSession) -> bool:
         and other.access_token_expires_at is not None
     ]
     if others:
+        if not await repo.remove(session.session_id, expected_version=session.version):
+            return False
+        forget_refresh_state(session.session_id)
         logger.info(
             "OIDC session ended because the IdP refused its refresh grant;"
             " %d other live session(s) keep the user's delegated credentials",
             len(others),
         )
         return True
-    try:
-        await revoke_delegated_credentials(session.user_id)
-    except Exception:
-        logger.exception("Could not revoke delegated credentials after OIDC session ended")
+    if not await end_session_and_revoke(
+        session.session_id, session.user_id, expected_version=session.version
+    ):
+        return False
+    forget_refresh_state(session.session_id)
     logger.info(
         "OIDC session ended because the IdP refused its refresh grant;"
         " delegated credentials revoked"
