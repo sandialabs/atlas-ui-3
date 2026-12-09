@@ -103,7 +103,11 @@ function waitFor(link, adopted) {
       link.removeEventListener('error', onError)
       resolve(ok)
     }
-    const onLoad = () => done(true)
+    // A load event only means the response arrived. An empty or non-CSS
+    // body (a proxy error page served as 200) leaves no rules, so check the
+    // parsed sheet the same way the settled branch above does; otherwise
+    // the theme is cached as loaded without its styles and never retried.
+    const onLoad = () => done(Boolean(link.sheet && sheetHasRules(link)))
     const onError = () => done(false)
     link.addEventListener('load', onLoad)
     link.addEventListener('error', onError)

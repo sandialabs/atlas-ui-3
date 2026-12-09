@@ -122,7 +122,9 @@ export function ThemeProvider({ children }) {
   const setTheme = useCallback(id => {
     const next = typeof id === 'function' ? id(selectedTheme) : id
     // An injected UI event cannot write a disallowed retro selection or
-    // initiate a stylesheet fetch for it.
+    // initiate a stylesheet fetch for it. The allowlist is presentation
+    // policy, not access control: the stylesheets stay publicly served and a
+    // user can still restyle their own tab through devtools.
     if (!isKnownThemeId(next) ||
         !isThemePermitted(next, retroThemesAvailable, allowedThemeIds)) return
     forgetFailedRetroThemeCss(next)

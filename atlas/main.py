@@ -1876,7 +1876,9 @@ def _spa_index_response() -> HTMLResponse:
     """index.html with the live retro-themes flag for the first-paint bootstrap."""
     settings = app_factory.get_config_manager().app_settings
     # This HTML embeds live administrator theme policy and must never be
-    # replayed from a browser or intermediary cache after a revocation.
+    # replayed from a browser or intermediary cache after a revocation. The
+    # policy governs presentation only; it is not an authorization boundary
+    # (the retro stylesheets under /assets stay publicly served).
     return HTMLResponse(
         render_spa_index(
             static_dir / "index.html",

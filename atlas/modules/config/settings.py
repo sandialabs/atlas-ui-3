@@ -9,8 +9,8 @@ from pydantic_settings import BaseSettings
 from sqlalchemy.engine import make_url
 
 from atlas.core.dotenv_policy import dotenv_loading_disabled
-from atlas.core.theme_policy import parse_allowed_themes
 from atlas.core.security_config import validate_capability_secret
+from atlas.core.theme_policy import parse_allowed_themes
 
 logger = logging.getLogger(__name__)
 
@@ -1235,6 +1235,10 @@ class AppSettings(BaseSettings):
         description="Show the 53 Retro Design System themes in Settings (Light/Dark are always available)",
         validation_alias=AliasChoices("FEATURE_RETRO_THEMES_ENABLED"),
     )
+    # Presentation policy, not an authorization boundary: it limits what the
+    # gallery offers and what a normal page load applies, but every bundled
+    # retro stylesheet is still served. VITE_FEATURE_RETRO_THEMES=false is the
+    # way to keep the styles out of a deployment entirely.
     atlas_allowed_themes: str = Field(
         "light,dark",
         description="Comma-separated, administrator-permitted theme IDs; Light/Dark are always available",

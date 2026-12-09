@@ -16,9 +16,17 @@ import { THEME_REGISTRY } from '../themes/themeRegistry'
 const retroIds = THEME_REGISTRY.filter(theme => theme.reference).map(theme => theme.id)
 const links = () => [...document.head.querySelectorAll(`link[${RETRO_CSS_ATTRIBUTE}]`)]
 const linkFor = id => links().find(link => link.getAttribute(RETRO_CSS_ATTRIBUTE) === id)
-const settle = async (id, event) => {
+// jsdom does not fetch stylesheets, so a simulated load also attaches the
+// parsed sheet a browser would expose (one rule unless told otherwise).
+const withSheet = (link, rules = [{}]) => {
+  Object.defineProperty(link, 'sheet', { value: { cssRules: rules }, configurable: true })
+  return link
+}
+const settle = async (id, event, rules) => {
   await act(async () => {
-    links().filter(link => link.getAttribute(RETRO_CSS_ATTRIBUTE) === id).at(-1).dispatchEvent(new Event(event))
+    const link = links().filter(l => l.getAttribute(RETRO_CSS_ATTRIBUTE) === id).at(-1)
+    if (event === 'load') withSheet(link, rules)
+    link.dispatchEvent(new Event(event))
     await Promise.resolve()
   })
 }
@@ -192,6 +200,33 @@ describe('retro theme CSS loader', () => {
     expect(retroThemeCssStatus('vaporwave')).toBe('pending')
     link.dispatchEvent(new Event('error'))
     expect(await result).toBe(false)
+  })
+
+  it('a pending bootstrap link whose load leaves an empty sheet fails and can be retried', async () => {
+    const link = document.createElement('link')
+    link.rel = 'stylesheet'
+    link.setAttribute(RETRO_CSS_ATTRIBUTE, 'vaporwave')
+    link.setAttribute('blocking', 'render')
+    link.setAttribute('data-atlas-theme-css-first-paint', 'true')
+    Object.defineProperty(link, 'sheet', { value: null, configurable: true })
+    document.head.appendChild(link)
+    const result = loadRetroThemeCss('vaporwave')
+    await Promise.resolve()
+    expect(retroThemeCssStatus('vaporwave')).toBe('pending')
+    // A 200 whose body parsed to nothing (e.g. an HTML error page).
+    withSheet(link, [])
+    link.dispatchEvent(new Event('load'))
+    expect(await result).toBe(false)
+    expect(retroThemeCssStatus('vaporwave')).toBe('failed')
+    expect(linkFor('vaporwave')).toBeUndefined()
+  })
+
+  it('a theme whose requested sheet loads empty falls back to its base', async () => {
+    mount()
+    act(() => api.setTheme('windows-xp-luna'))
+    await settle('windows-xp-luna', 'load', [])
+    expect(retroThemeCssStatus('windows-xp-luna')).toBe('failed')
+    expect(applied()).toBe('light')
   })
 
   it('re-loads a first-paint sheet at the end of <head> when app styles follow it (dev server)', async () => {

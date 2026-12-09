@@ -77,6 +77,16 @@ rebuild is not required. The server stamps its authoritative permitted IDs in
 `data-allowed-themes` before first paint, so a stale cached browser config
 cannot briefly show a revoked theme.
 
+`ATLAS_ALLOWED_THEMES` is a presentation policy, not an authorization or
+security boundary. It decides what the Settings gallery offers and what a
+normal page load applies, so a deployment can keep its branding and keep
+classification banners prominent. It does not stop a determined user from
+styling their own browser: every bundled retro stylesheet is still served
+from `/assets/retro/`, and anyone can set `data-atlas-theme` or the
+`atlas-theme` local-storage key in their own tab. Classification banners do
+not depend on theme styling. To remove the retro styles from the served
+assets entirely, build with `VITE_FEATURE_RETRO_THEMES=false`.
+
 When either flag is off, a user whose saved theme is a retro theme sees its base
 Light or Dark mode. The inline bootstrap script applies that fallback before
 React mounts (it reads the build flag from its `data-retro-themes` attribute and
