@@ -1,5 +1,8 @@
 """index.html carries the live FEATURE_RETRO_THEMES_ENABLED for first paint (PR #1175)."""
 
+import logging
+
+from atlas.core import spa_index
 from atlas.core.spa_index import BOOTSTRAP_TAG, render_spa_index
 
 INDEX = (
@@ -28,6 +31,26 @@ def test_page_without_bootstrap_tag_is_unchanged(tmp_path):
     path.write_text("<html><body>custom</body></html>")
     assert render_spa_index(path, False) == "<html><body>custom</body></html>"
     assert BOOTSTRAP_TAG not in path.read_text()
+
+
+def test_missing_bootstrap_tag_is_logged_once(tmp_path, caplog, monkeypatch):
+    monkeypatch.setattr(spa_index, "_missing_tag_reported", set())
+    path = tmp_path / "index.html"
+    path.write_text("<html><body>custom</body></html>")
+    with caplog.at_level(logging.WARNING, logger="atlas.core.spa_index"):
+        render_spa_index(path, True)
+        render_spa_index(path, True)
+    warnings = [r for r in caplog.records if "no theme bootstrap tag" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_stamped_index_logs_nothing(tmp_path, caplog, monkeypatch):
+    monkeypatch.setattr(spa_index, "_missing_tag_reported", set())
+    path = tmp_path / "index.html"
+    path.write_text(INDEX)
+    with caplog.at_level(logging.WARNING, logger="atlas.core.spa_index"):
+        render_spa_index(path, False)
+    assert not [r for r in caplog.records if r.name == "atlas.core.spa_index"]
 
 
 def test_spa_routes_serve_stamped_index(monkeypatch, tmp_path):
