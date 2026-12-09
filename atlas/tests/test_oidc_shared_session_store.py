@@ -1,0 +1,333 @@
+"""Shared, encrypted OIDC session store in Redis (issue #1292).
+
+Two repositories over one fake Redis server stand in for two API replicas.
+"""
+
+import time
+
+import fakeredis
+import pytest
+
+from atlas.core.oidc.session_crypto import (
+    OIDCSessionCipher,
+    OIDCSessionCipherError,
+    build_cipher_from_settings,
+)
+from atlas.core.oidc.session_repository import (
+    InMemoryOIDCSessionRepository,
+    OIDCSessionStoreUnavailable,
+    resolve_session_store_type,
+)
+from atlas.infrastructure.redis import RedisClientManager, RedisSettings
+from atlas.infrastructure.redis.oidc_session_store import RedisOIDCSessionRepository
+
+SECRET = "shared-session-secret-for-tests-0123456789"
+ACCESS = "access-token-plaintext-marker"
+REFRESH = "refresh-token-plaintext-marker"
+USER = "Alice@Example.gov"
+
+
+def _replica(server, secret=SECRET, keys=None, prefix="atlas"):
+    manager = RedisClientManager(
+        RedisSettings(url="redis://fake:6379/0", key_prefix=prefix),
+        client=fakeredis.FakeAsyncRedis(server=server),
+    )
+    return manager, RedisOIDCSessionRepository(manager, OIDCSessionCipher(secret, keys))
+
+
+@pytest.fixture
+def server():
+    return fakeredis.FakeServer()
+
+
+async def _login(repo, user=USER, **overrides):
+    values = dict(
+        user_id=user, subject="sub-1", id_token_claims={"email": user},
+        access_token=ACCESS, refresh_token=REFRESH,
+        access_token_expires_at=time.time() + 300, scope="openid", max_age_seconds=3600,
+    )
+    values.update(overrides)
+    return await repo.create(**values)
+
+
+async def _raw_dump(server) -> bytes:
+    client = fakeredis.FakeAsyncRedis(server=server)
+    out = b""
+    for key in await client.keys("*"):
+        out += key
+        kind = await client.type(key)
+        if kind == b"hash":
+            for field, value in (await client.hgetall(key)).items():
+                out += field + value
+        elif kind == b"set":
+            out += b"".join(await client.smembers(key))
+        elif kind == b"string":
+            out += await client.get(key) or b""
+    return out
+
+
+async def test_session_created_on_one_replica_resolves_on_another(server):
+    _, a = _replica(server)
+    _, b = _replica(server)
+    session = await _login(a)
+
+    seen = await b.get(session.session_id)
+    assert seen is not None
+    assert seen.user_id == USER
+    assert seen.access_token == ACCESS
+    assert seen.refresh_token == REFRESH
+    assert seen.id_token_claims == {"email": USER}
+    assert seen.version == 0
+
+
+async def test_tokens_session_ids_and_users_never_stored_in_clear(server):
+    _, a = _replica(server)
+    session = await _login(a)
+    raw = await _raw_dump(server)
+
+    assert ACCESS.encode() not in raw
+    assert REFRESH.encode() not in raw
+    assert session.session_id.encode() not in raw
+    assert USER.lower().encode() not in raw
+    assert b"Example.gov" not in raw
+
+
+async def test_session_key_expires_with_the_login(server):
+    manager, a = _replica(server)
+    session = await _login(a, max_age_seconds=120)
+    ttl = await manager.client.ttl(a._session_key(a._sid(session.session_id)))
+    assert 0 < ttl <= 120
+
+
+async def test_replica_with_a_different_secret_fails_closed(server):
+    _, a = _replica(server)
+    _, wrong = _replica(server, secret="another-secret-entirely-0123456789")
+    session = await _login(a)
+    # Different key names: the session is simply not found under that secret.
+    assert await wrong.get(session.session_id) is None
+    # Same names but a different encryption key: refused loudly, not "no session".
+    _, wrong_key = _replica(server, keys="some-other-encryption-passphrase")
+    with pytest.raises(OIDCSessionStoreUnavailable):
+        await wrong_key.get(session.session_id)
+
+
+async def test_encryption_key_rotation_keeps_old_sessions_readable(server):
+    _, old = _replica(server, keys="first-key-passphrase")
+    session = await _login(old)
+    _, rotated = _replica(server, keys="second-key-passphrase,first-key-passphrase")
+    assert (await rotated.get(session.session_id)).access_token == ACCESS
+    await rotated.update_tokens(session.session_id, access_token="rotated-access")
+    # Written with the new key now; a replica with only the new key reads it.
+    _, new_only = _replica(server, keys="second-key-passphrase")
+    assert (await new_only.get(session.session_id)).access_token == "rotated-access"
+
+
+async def test_a_record_copied_under_another_session_name_is_refused(server):
+    manager, a = _replica(server)
+    first = await _login(a)
+    second = await _login(a)
+    client = manager.client
+    blob = await client.hget(a._session_key(a._sid(first.session_id)), "d")
+    await client.hset(a._session_key(a._sid(second.session_id)), "d", blob)
+    with pytest.raises(OIDCSessionStoreUnavailable):
+        await a.get(second.session_id)
+
+
+async def test_update_is_compare_and_set_and_visible_everywhere(server):
+    _, a = _replica(server)
+    _, b = _replica(server)
+    session = await _login(a)
+
+    updated = await b.update_tokens(
+        session.session_id, access_token="new-access", refresh_token="new-refresh",
+        access_token_expires_at=time.time() + 600, expected_version=0,
+    )
+    assert updated.version == 1
+    # A writer holding the old version is refused instead of overwriting.
+    assert await a.update_tokens(
+        session.session_id, access_token="stale", expected_version=0,
+    ) is None
+    seen = await a.get(session.session_id)
+    assert (seen.access_token, seen.refresh_token, seen.version) == ("new-access", "new-refresh", 1)
+    # An omitted refresh token keeps the stored one.
+    await a.update_tokens(session.session_id, access_token="third")
+    assert (await b.get(session.session_id)).refresh_token == "new-refresh"
+
+
+async def test_update_of_a_removed_session_does_not_resurrect_it(server):
+    _, a = _replica(server)
+    _, b = _replica(server)
+    session = await _login(a)
+    assert await b.remove(session.session_id) is True
+    assert await a.update_tokens(session.session_id, access_token="x") is None
+    assert await a.get(session.session_id) is None
+
+
+async def test_user_index_lists_every_replicas_sessions_and_prunes(server):
+    _, a = _replica(server)
+    _, b = _replica(server)
+    one = await _login(a)
+    two = await _login(b, user=USER.upper())
+    await _login(b, user="someone-else@example.gov")
+
+    ids = {s.session_id for s in await a.list_user_sessions("alice@example.gov")}
+    assert ids == {one.session_id, two.session_id}
+
+    await b.remove(one.session_id)
+    ids = {s.session_id for s in await a.list_user_sessions(USER)}
+    assert ids == {two.session_id}
+
+
+async def test_refresh_lock_is_exclusive_across_replicas_and_released_by_owner(server):
+    _, a = _replica(server)
+    _, b = _replica(server)
+    session = await _login(a)
+
+    token = await a.acquire_refresh_lock(session.session_id, 30)
+    assert token is not None
+    assert await b.acquire_refresh_lock(session.session_id, 30) is None
+    await b.release_refresh_lock(session.session_id, "not-the-holder")
+    assert await b.acquire_refresh_lock(session.session_id, 30) is None
+    await a.release_refresh_lock(session.session_id, token)
+    assert await b.acquire_refresh_lock(session.session_id, 30) is not None
+
+
+async def test_refresh_cooldown_is_shared(server):
+    _, a = _replica(server)
+    _, b = _replica(server)
+    session = await _login(a)
+    await a.set_refresh_cooldown(session.session_id, 30)
+    assert await b.refresh_cooldown_active(session.session_id)
+    await b.clear_refresh_cooldown(session.session_id)
+    assert not await a.refresh_cooldown_active(session.session_id)
+
+
+async def test_revocation_marker_is_shared_and_never_moves_backwards(server):
+    _, a = _replica(server)
+    _, b = _replica(server)
+    assert await b.user_revoked_at(USER) is None
+    first = await a.mark_user_revoked(USER, 3600)
+    assert await b.user_revoked_at("alice@example.gov") == pytest.approx(first)
+    # A replica with a slower clock cannot pull the marker back.
+    later = await b.mark_user_revoked(USER, 3600)
+    assert later >= first
+
+
+async def test_outage_raises_store_unavailable_everywhere(server):
+    manager, a = _replica(server)
+    session = await _login(a)
+    server.connected = False
+    for call in (
+        lambda: a.get(session.session_id),
+        lambda: _login(a),
+        lambda: a.remove(session.session_id),
+        lambda: a.update_tokens(session.session_id, access_token="x"),
+        lambda: a.list_user_sessions(USER),
+        lambda: a.acquire_refresh_lock(session.session_id, 5),
+        lambda: a.refresh_cooldown_active(session.session_id),
+        lambda: a.mark_user_revoked(USER, 60),
+        lambda: a.user_revoked_at(USER),
+    ):
+        with pytest.raises(OIDCSessionStoreUnavailable):
+            await call()
+    assert manager.stats.command_errors >= 9
+    server.connected = True
+    assert (await a.get(session.session_id)).access_token == ACCESS
+
+
+def test_cipher_round_trip_and_tamper_detection():
+    cipher = OIDCSessionCipher(SECRET)
+    blob = cipher.encrypt({"session_id": "x", "access_token": ACCESS})
+    assert ACCESS.encode() not in blob
+    assert cipher.decrypt(blob)["access_token"] == ACCESS
+    with pytest.raises(OIDCSessionCipherError):
+        cipher.decrypt(blob[:-4] + b"AAAA")
+    # Key names are stable for a secret and differ between secrets.
+    assert cipher.key_id("x") == OIDCSessionCipher(SECRET).key_id("x")
+    assert cipher.key_id("x") != OIDCSessionCipher("other-secret-0123456789").key_id("x")
+
+
+def test_cipher_accepts_a_fernet_key_and_refuses_no_key_material():
+    from cryptography.fernet import Fernet
+
+    key = Fernet.generate_key().decode()
+    cipher = OIDCSessionCipher(SECRET, key)
+    assert Fernet(key.encode()).decrypt(cipher.encrypt({"a": 1})) == b'{"a":1}'
+    with pytest.raises(ValueError):
+        OIDCSessionCipher("", None)
+
+
+def test_cipher_from_settings_uses_dedicated_key_when_set():
+    from types import SimpleNamespace
+
+    derived = build_cipher_from_settings(SimpleNamespace(oidc_session_secret=SECRET))
+    dedicated = build_cipher_from_settings(
+        SimpleNamespace(oidc_session_secret=SECRET, oidc_session_encryption_key="dedicated-key")
+    )
+    blob = dedicated.encrypt({"a": 1})
+    with pytest.raises(OIDCSessionCipherError):
+        derived.decrypt(blob)
+
+
+@pytest.mark.parametrize("configured,redis,expected", [
+    ("auto", True, "redis"), ("auto", False, "memory"), ("memory", True, "memory"),
+    ("redis", True, "redis"), ("REDIS", True, "redis"),
+])
+def test_store_type_resolution(configured, redis, expected):
+    from types import SimpleNamespace
+
+    assert resolve_session_store_type(
+        SimpleNamespace(oidc_session_store=configured), redis_available=redis
+    ) == expected
+
+
+@pytest.mark.parametrize("configured", ["redis", "postgres"])
+def test_store_type_refuses_redis_without_a_pool_or_unknown_values(configured):
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError):
+        resolve_session_store_type(SimpleNamespace(oidc_session_store=configured), redis_available=False)
+
+
+def test_app_factory_installs_the_redis_store_only_with_a_pool():
+    from types import SimpleNamespace
+
+    from atlas.core.oidc import session_repository
+    from atlas.infrastructure.app_factory import AppFactory
+
+    factory = AppFactory.__new__(AppFactory)
+    settings = SimpleNamespace(
+        oidc_session_store="auto", feature_oidc_auth_enabled=True,
+        oidc_session_secret=SECRET, oidc_session_encryption_key=None,
+    )
+    try:
+        factory.redis = RedisClientManager(
+            RedisSettings(url="redis://fake:6379/0"), client=fakeredis.FakeAsyncRedis()
+        )
+        factory._configure_oidc_session_store(settings)
+        assert isinstance(session_repository.get_session_repository(), RedisOIDCSessionRepository)
+        factory.redis = None
+        factory._configure_oidc_session_store(settings)
+        assert isinstance(
+            session_repository.get_session_repository(), InMemoryOIDCSessionRepository
+        )
+    finally:
+        session_repository.set_session_repository(None)
+
+
+async def test_in_memory_repository_honours_the_same_contract():
+    from atlas.core.oidc.session import OIDCSessionStore
+
+    repo = InMemoryOIDCSessionRepository(OIDCSessionStore())
+    session = await _login(repo)
+    assert (await repo.get(session.session_id)) is session
+    assert await repo.update_tokens(session.session_id, access_token="n", expected_version=5) is None
+    assert (await repo.update_tokens(session.session_id, access_token="n", expected_version=0)).version == 1
+    assert [s.session_id for s in await repo.list_user_sessions("alice@example.gov")] == [session.session_id]
+    token = await repo.acquire_refresh_lock(session.session_id, 30)
+    assert token and await repo.acquire_refresh_lock(session.session_id, 30) is None
+    await repo.release_refresh_lock(session.session_id, token)
+    assert await repo.acquire_refresh_lock(session.session_id, 30)
+    assert await repo.remove(session.session_id)
+    assert await repo.get(session.session_id) is None
+    repo.reset()

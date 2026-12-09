@@ -277,7 +277,18 @@ class UserClientMixin:
         Returns:
             FastMCP Client configured with user's token, or None if no token available
         """
+        from atlas.core.oidc.mcp_delegation import (
+            apply_pending_revocation,
+            is_delegated_server,
+        )
         from atlas.modules.mcp_tools.token_storage import get_token_storage
+
+        # A logout handled by another replica leaves this replica's delegated
+        # token and client for the user alive until it checks the shared
+        # revocation marker; check it before either is reused (issue #1292).
+        if is_delegated_server(self.servers_config.get(server_name, {})):
+            if not await apply_pending_revocation(user_email):
+                return None
 
         token_storage = get_token_storage()
         cache_key = (normalize_user_email(user_email), server_name, conversation_id)

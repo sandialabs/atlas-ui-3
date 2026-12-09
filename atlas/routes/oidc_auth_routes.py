@@ -10,7 +10,9 @@ JSON API:
 - ``DELETE /api/auth/oidc/delegated-tokens``  drop cached delegated credentials
 
 Token material never reaches the browser: the cookie holds an opaque session
-id and everything else lives in the server-side session store.
+id and everything else lives in the server-side session store -- in-process
+on one replica, or shared (encrypted) through Redis so that any replica can
+serve the callback, later requests and logout (issue #1292).
 """
 
 import logging
@@ -40,8 +42,18 @@ from atlas.core.oidc.oidc_client import (
     normalize_scopes,
     validate_id_token,
 )
-from atlas.core.oidc.session import SESSION_COOKIE_KEY, get_session_store
+from atlas.core.oidc.session import SESSION_COOKIE_KEY
+from atlas.core.oidc.session_refresh import forget_refresh_state
+from atlas.core.oidc.session_repository import (
+    OIDCSessionStoreUnavailable,
+    get_session_repository,
+)
 from atlas.infrastructure.app_factory import app_factory
+from atlas.routes.oidc_login_guard import (
+    clear_login_attempts,
+    login_loop_detected,
+    login_loop_response,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +128,15 @@ def _error_redirect(code: str) -> RedirectResponse:
 
 
 @browser_router.get("/login")
-async def oidc_login(request: Request, next: Optional[str] = None):
+async def oidc_login(request: Request, next: Optional[str] = None, retry: Optional[str] = None):
     """Start the Authorization Code flow with PKCE."""
     settings = _oidc_settings()
+
+    # Several sign-ins in a row that never completed means something keeps
+    # failing after the IdP; stop bouncing the browser and let the user retry.
+    if login_loop_detected(request.session, retry=retry == "1"):
+        logger.warning("[AUTH] Repeated OIDC sign-ins did not complete; pausing the redirect loop")
+        return login_loop_response(_safe_return_to(next))
 
     try:
         metadata = await get_provider_metadata(settings.oidc_issuer)
@@ -230,17 +248,22 @@ async def oidc_callback(
         else None
     )
 
-    oidc_session = get_session_store().create(
-        user_id=user_id,
-        subject=claims.get("sub"),
-        id_token_claims=claims,
-        access_token=token_response.get("access_token"),
-        refresh_token=token_response.get("refresh_token"),
-        access_token_expires_at=access_token_expires_at,
-        scope=str(token_response.get("scope") or ""),
-        max_age_seconds=settings.oidc_session_max_age_seconds,
-    )
+    try:
+        oidc_session = await get_session_repository().create(
+            user_id=user_id,
+            subject=claims.get("sub"),
+            id_token_claims=claims,
+            access_token=token_response.get("access_token"),
+            refresh_token=token_response.get("refresh_token"),
+            access_token_expires_at=access_token_expires_at,
+            scope=str(token_response.get("scope") or ""),
+            max_age_seconds=settings.oidc_session_max_age_seconds,
+        )
+    except OIDCSessionStoreUnavailable:
+        logger.error("OIDC login could not be saved: the session store is unavailable")
+        return _error_redirect("session_store_unavailable")
     request.session[SESSION_COOKIE_KEY] = oidc_session.session_id
+    clear_login_attempts(request.session)
 
     logger.info("OIDC login completed and session established")
     return RedirectResponse(return_to, status_code=302)
@@ -252,17 +275,28 @@ async def oidc_logout(request: Request):
     if not _oidc_enabled():
         return RedirectResponse("/?oidc_auth=logged_out", status_code=302)
 
-    store = get_session_store()
+    repo = get_session_repository()
     session_id = request.session.pop(SESSION_COOKIE_KEY, None)
-    existing = store.get(session_id)
-    if existing:
-        # Reaches the delegation cache, the encrypted token store, and any MCP
-        # client already built around a delegated credential -- clearing only
-        # the first would leave the credential usable after logout.
-        await revoke_delegated_credentials(existing.user_id)
-    store.remove(session_id)
-    from atlas.core.oidc.session_refresh import forget_refresh_state
-
+    try:
+        existing = await repo.get(session_id)
+        # Remove first, so no replica can authenticate the session again even
+        # if revoking the delegated credentials below fails part way.
+        await repo.remove(session_id)
+        if existing:
+            # Reaches the delegation cache, the encrypted token store, and any
+            # MCP client already built around a delegated credential -- on
+            # this replica now, and on every other one through the shared
+            # revocation marker -- since clearing only the first would leave
+            # the credential usable after logout.
+            await revoke_delegated_credentials(existing.user_id)
+    except OIDCSessionStoreUnavailable:
+        # The cookie is already cleared, so this browser is signed out; the
+        # stored session lapses at its maximum age. Say so loudly: the
+        # session could not be revoked for other holders of the cookie.
+        logger.error(
+            "[AUTH] OIDC logout could not remove the stored session: the session"
+            " store is unavailable; it expires at its maximum age"
+        )
     forget_refresh_state(session_id)
 
     settings = app_factory.get_config_manager().app_settings
@@ -304,7 +338,14 @@ async def oidc_status(request: Request):
     except (AssertionError, KeyError):  # pragma: no cover - session middleware absent
         session_id = None
 
-    oidc_session = get_session_store().get(session_id)
+    try:
+        oidc_session = await get_session_repository().get(session_id)
+    except OIDCSessionStoreUnavailable:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication service temporarily unavailable",
+            headers={"Retry-After": "5", "Cache-Control": "no-store"},
+        )
     return {
         "enabled": True,
         "authenticated": oidc_session is not None,

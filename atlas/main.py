@@ -1978,6 +1978,9 @@ def _websocket_origin_allowed(websocket: WebSocket, app_settings) -> bool:
     )
 
 
+_AUTH_STORE_UNAVAILABLE_REASON = "Authentication service temporarily unavailable"
+
+
 async def _resolve_oidc_websocket_user(websocket, app_settings) -> Optional[str]:
     """Refresh and resolve the OIDC login behind a handshake or incoming frame.
 
@@ -1986,7 +1989,8 @@ async def _resolve_oidc_websocket_user(websocket, app_settings) -> Optional[str]
     authenticates the socket without a second mechanism. Returns None whenever
     OIDC login is disabled, the session middleware is absent, or the cookie
     does not resolve to a live session -- the caller then falls through to the
-    header-based path unchanged.
+    header-based path unchanged. Raises ``OIDCSessionStoreUnavailable`` when
+    the session store cannot answer, so the caller can fail closed.
     """
     if not getattr(app_settings, "feature_oidc_auth_enabled", False):
         return None
@@ -2016,8 +2020,18 @@ async def _enforce_oidc_frame_session(
     """
     if not established_user:
         return
-    if await _resolve_oidc_websocket_user(websocket, app_settings) == established_user:
-        return
+    from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+    try:
+        if await _resolve_oidc_websocket_user(websocket, app_settings) == established_user:
+            return
+    except OIDCSessionStoreUnavailable:
+        # Fail closed, but not as "session ended": 1013 (try again later)
+        # makes the client reconnect with backoff instead of sending the user
+        # to sign in, so a store outage cannot start a login loop.
+        logger.warning("[AUTH] OIDC session store unavailable behind an open WebSocket; closing with 1013")
+        await websocket.close(code=1013, reason=_AUTH_STORE_UNAVAILABLE_REASON)
+        raise WebSocketDisconnect(code=1013, reason=_AUTH_STORE_UNAVAILABLE_REASON)
     logger.warning("[AUTH] OIDC session behind an open WebSocket ended; closing with 4401")
     try:
         await websocket.send_json({
@@ -2095,7 +2109,15 @@ async def websocket_endpoint(websocket: WebSocket):
     # An established OIDC login session authenticates the socket on its own,
     # exactly as it does for HTTP in AuthMiddleware. Checked before the proxy
     # secret because an OIDC deployment may have no reverse proxy at all.
-    oidc_ws_user = await _resolve_oidc_websocket_user(websocket, config_manager.app_settings)
+    from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+    try:
+        oidc_ws_user = await _resolve_oidc_websocket_user(websocket, config_manager.app_settings)
+    except OIDCSessionStoreUnavailable:
+        # Fail closed without falling through to any other credential; 1013
+        # tells the client to retry later rather than sign in again.
+        logger.warning("[AUTH] WebSocket refused: OIDC session store unavailable")
+        raise WebSocketException(code=1013, reason=_AUTH_STORE_UNAVAILABLE_REASON)
 
     # OIDC-only mode: the OIDC session above is the only credential, so a
     # socket without one is rejected here, before the proxy secret, the

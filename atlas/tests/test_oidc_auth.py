@@ -745,6 +745,41 @@ class TestOIDCRoutes:
         assert "code_challenge_method=S256" in location
         assert "client_id=atlas" in location
 
+    def test_repeated_logins_stop_redirecting_until_the_user_retries(self, oidc_app, metadata):
+        """A sign-in that keeps failing after the IdP must not loop forever (#1292)."""
+        from atlas.routes.oidc_login_guard import MAX_LOGIN_ATTEMPTS
+
+        with _patch_settings(_Settings()), patch(
+            "atlas.routes.oidc_auth_routes.get_provider_metadata",
+            AsyncMock(return_value=metadata),
+        ):
+            client = TestClient(oidc_app)
+            for _ in range(MAX_LOGIN_ATTEMPTS):
+                assert client.get("/auth/oidc/login", follow_redirects=False).status_code == 302
+            paused = client.get("/auth/oidc/login?next=/c/1", follow_redirects=False)
+            assert paused.status_code == 429
+            assert "location" not in paused.headers
+            assert "retry=1" in paused.text and "%2Fc%2F1" in paused.text
+            retried = client.get("/auth/oidc/login?retry=1", follow_redirects=False)
+            assert retried.status_code == 302
+            assert retried.headers["location"].startswith("https://idp.example.gov/authorize?")
+
+    def test_status_is_503_when_the_session_store_is_unavailable(self, oidc_app, monkeypatch):
+        from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+        class _Down:
+            backend = "redis"
+            shared = True
+
+            async def get(self, session_id):
+                raise OIDCSessionStoreUnavailable("down")
+
+        monkeypatch.setattr("atlas.core.oidc.session_repository._repository", _Down())
+        with _patch_settings(_Settings()):
+            response = TestClient(oidc_app).get("/api/auth/oidc/status")
+        assert response.status_code == 503
+        assert response.headers["retry-after"]
+
     def test_login_with_malformed_issuer_redirects_instead_of_500(self, oidc_app):
         clear_metadata_cache()
         with _patch_settings(_Settings(oidc_issuer="http://[::1")):
@@ -775,8 +810,11 @@ class TestOIDCRoutes:
         from atlas.core.oidc import session_refresh
         requested = discovery_stub(dict(DISCOVERY_DOC, token_endpoint="http://idp.example.gov/token"))
         refresh = AsyncMock()
+        from atlas.core.oidc.session_repository import InMemoryOIDCSessionRepository
         store = OIDCSessionStore()
-        monkeypatch.setattr(session_refresh, "get_session_store", lambda: store)
+        monkeypatch.setattr(
+            "atlas.core.oidc.session_repository._repository", InMemoryOIDCSessionRepository(store)
+        )
         session = store.create(
             user_id="user@example.gov", access_token="old",
             refresh_token="r1", access_token_expires_at=time.time() - 1,

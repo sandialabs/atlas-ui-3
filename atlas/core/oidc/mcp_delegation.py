@@ -22,6 +22,7 @@ specification uses as the canonical resource identifier.
 
 import logging
 import re
+import threading
 from typing import Any, Dict, Optional
 
 from atlas.core.oidc.delegation import (
@@ -29,7 +30,11 @@ from atlas.core.oidc.delegation import (
     DelegationRequest,
     get_delegation_manager_async,
 )
-from atlas.core.oidc.session import get_session_store
+from atlas.core.oidc.session import normalize_user_id
+from atlas.core.oidc.session_repository import (
+    OIDCSessionStoreUnavailable,
+    get_session_repository,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,26 +73,24 @@ def _delegation_settings(server_config: Dict[str, Any]) -> Dict[str, Any]:
     return delegation if isinstance(delegation, dict) else {}
 
 
-def _find_sessions(user_email: str) -> list:
+async def _find_sessions(user_email: str) -> list:
     """This user's live OIDC sessions that hold an access token, newest first.
 
-    The store is keyed by session, not by user, so this walks live sessions.
     A user may be signed in more than once (two browsers, an old tab), and an
     older session's IdP session can end while the Atlas session lives on.
     Returns an empty list when the user has no OIDC login -- a
     header-authenticated user has no token Atlas may delegate from, and the
     caller degrades to the normal "not authenticated for this server" path
-    rather than inventing one.
+    rather than inventing one. With a shared store this sees the sessions
+    established on every replica.
     """
-    normalized = (user_email or "").strip().lower()
+    normalized = normalize_user_id(user_email)
     if not normalized:
         return []
-    # Access the sessions through the store's public surface; the store keeps
-    # its map private, so ask it for a snapshot.
     sessions = [
         session
-        for session in get_session_store().iter_sessions()
-        if session.user_id.strip().lower() == normalized and session.access_token
+        for session in await get_session_repository().list_user_sessions(normalized)
+        if normalize_user_id(session.user_id) == normalized and session.access_token
     ]
     return sorted(sessions, key=lambda session: session.created_at, reverse=True)
 
@@ -100,17 +103,25 @@ async def resolve_subject_token(user_email: str) -> Optional[str]:
     through an otherwise healthy session. The user's newest session that still
     has a usable token is used: one whose refresh the IdP refuses (its IdP
     session ended) is passed over, so it can't block a newer sign-in.
+
+    Fails closed: when the session store cannot be reached there is no
+    subject token, so no delegated credential is minted.
     """
     from atlas.core.oidc.session_refresh import ensure_fresh_access_token
 
-    for session in _find_sessions(user_email):
-        # A newer session's refresh awaits the IdP; an older one may have
-        # signed out meanwhile, and its token must not be used.
-        if get_session_store().get(session.session_id) is not session:
-            continue
-        token = await ensure_fresh_access_token(session)
-        if token:
-            return token
+    # A logout on another replica must retire this replica's cached exchange
+    # results before a subject token for a new exchange is handed out.
+    if not await apply_pending_revocation(user_email):
+        return None
+    try:
+        for session in await _find_sessions(user_email):
+            # ensure_fresh_access_token re-reads the session, so one that
+            # signed out while a newer session refreshed is skipped.
+            token = await ensure_fresh_access_token(session)
+            if token:
+                return token
+    except OIDCSessionStoreUnavailable:
+        logger.warning("OIDC session store unavailable; no delegated credential minted")
     return None
 
 
@@ -177,8 +188,67 @@ async def mint_delegated_token_for_server(
         return None
 
 
+# Revocation markers this replica has already acted on, by normalized user id.
+_applied_revocations: Dict[str, float] = {}
+_applied_revocations_guard = threading.Lock()
+
+
+def _revocation_ttl_seconds() -> int:
+    """How long a logout marker must stay visible to other replicas.
+
+    A replica that has not handled the user since the logout can still hold
+    delegated credentials minted from that login, and none of them outlives
+    the login session it came from.
+    """
+    try:
+        from atlas.infrastructure.app_factory import app_factory
+
+        return int(app_factory.get_config_manager().app_settings.oidc_session_max_age_seconds)
+    except Exception:  # pragma: no cover - settings unavailable
+        return 28800
+
+
+def _record_applied(user_email: str, revoked_at: float) -> None:
+    key = normalize_user_id(user_email)
+    with _applied_revocations_guard:
+        if revoked_at > _applied_revocations.get(key, 0.0):
+            _applied_revocations[key] = revoked_at
+
+
+async def apply_pending_revocation(user_email: str) -> bool:
+    """Catch up with a logout or revocation made on another replica.
+
+    Every replica keeps its own delegation cache, token store and MCP clients,
+    so a logout handled elsewhere leaves this replica's copies alive until it
+    looks. The logging-out replica writes a per-user marker to the shared
+    session store; this compares it with the last one acted on here and, when
+    it is newer, drops this replica's delegated credentials for the user.
+
+    Returns False when the store cannot be read: the caller must not use a
+    delegated credential it cannot prove was not revoked.
+    """
+    repo = get_session_repository()
+    if not repo.shared or not normalize_user_id(user_email):
+        return True
+    try:
+        revoked_at = await repo.user_revoked_at(user_email)
+    except OIDCSessionStoreUnavailable:
+        logger.warning("OIDC session store unavailable; withholding delegated credentials")
+        return False
+    if revoked_at is None:
+        return True
+    with _applied_revocations_guard:
+        applied = _applied_revocations.get(normalize_user_id(user_email), 0.0)
+    if revoked_at <= applied:
+        return True
+    await _revoke_local_delegated_credentials(user_email)
+    _record_applied(user_email, revoked_at)
+    logger.info("Applied a delegated-credential revocation made on another replica")
+    return True
+
+
 async def revoke_delegated_credentials(user_email: str) -> int:
-    """Discard every delegated credential held for one user.
+    """Discard every delegated credential held for one user, on every replica.
 
     Three places hold one, and clearing only the first leaves the credential
     live: the delegation manager's cache, the encrypted token store (a
@@ -187,8 +257,28 @@ async def revoke_delegated_credentials(user_email: str) -> int:
     A logout or an explicit "drop my delegated tokens" must reach all three,
     or the next tool call simply finds the stored token and carries on.
 
-    Returns the number of stored delegated tokens removed.
+    This replica's copies are dropped now. With a shared session store a
+    revocation marker is also written, which every other replica applies
+    (:func:`apply_pending_revocation`) before it next uses a delegated
+    credential for this user.
+
+    Returns the number of stored delegated tokens removed here.
     """
+    repo = get_session_repository()
+    if repo.shared and normalize_user_id(user_email):
+        try:
+            revoked_at = await repo.mark_user_revoked(user_email, _revocation_ttl_seconds())
+            _record_applied(user_email, revoked_at)
+        except OIDCSessionStoreUnavailable:
+            logger.error(
+                "[AUTH] Could not publish a delegated-credential revocation to other"
+                " replicas: the OIDC session store is unavailable"
+            )
+    return await _revoke_local_delegated_credentials(user_email)
+
+
+async def _revoke_local_delegated_credentials(user_email: str) -> int:
+    """Drop this replica's delegated credentials for one user."""
     from atlas.core.oidc.delegation import get_delegation_manager
 
     manager = get_delegation_manager()

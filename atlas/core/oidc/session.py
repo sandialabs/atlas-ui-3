@@ -6,12 +6,10 @@ Atlas credential boundary -- an explicit requirement of the delegated-credential
 design: agents and MCP servers must never see the user's refresh token or the
 primary credentials behind it.
 
-The store is in-process and therefore per-worker. That is deliberate for a
-first implementation: it means a restart or a second uvicorn worker forces a
-fresh (cheap, silent) IdP round trip rather than putting long-lived
-credentials into shared storage. Deployments that need sticky multi-worker
-sessions should run a single worker or terminate login at the proxy using the
-existing trusted-header mode.
+This module holds the session model and the process-local store. Which store
+serves a deployment is decided in :mod:`atlas.core.oidc.session_repository`:
+a single replica keeps using this in-process map, while a horizontally scaled
+deployment shares sessions through Redis, encrypted (issue #1292).
 """
 
 import logging
@@ -48,6 +46,9 @@ class OIDCSession:
     scope: str = ""
     created_at: float = field(default_factory=time.time)
     expires_at: Optional[float] = None
+    # Bumped on every token update; a shared store uses it to make
+    # concurrent writers compare-and-set instead of overwriting each other.
+    version: int = 0
 
     def is_expired(self, now: Optional[float] = None) -> bool:
         """Whether the login session itself has aged out."""
@@ -72,6 +73,42 @@ class OIDCSession:
             "expires_at": self.expires_at,
             "has_refresh_token": bool(self.refresh_token),
         }
+
+    def to_storage_dict(self) -> Dict[str, Any]:
+        """Every field, for a store that serializes (and encrypts) sessions."""
+        return {
+            "session_id": self.session_id,
+            "user_id": self.user_id,
+            "subject": self.subject,
+            "id_token_claims": self.id_token_claims,
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "access_token_expires_at": self.access_token_expires_at,
+            "scope": self.scope,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+        }
+
+    @classmethod
+    def from_storage_dict(cls, data: Dict[str, Any], version: int = 0) -> "OIDCSession":
+        return cls(
+            session_id=str(data["session_id"]),
+            user_id=str(data["user_id"]),
+            subject=data.get("subject"),
+            id_token_claims=dict(data.get("id_token_claims") or {}),
+            access_token=data.get("access_token"),
+            refresh_token=data.get("refresh_token"),
+            access_token_expires_at=data.get("access_token_expires_at"),
+            scope=str(data.get("scope") or ""),
+            created_at=float(data.get("created_at") or time.time()),
+            expires_at=data.get("expires_at"),
+            version=version,
+        )
+
+
+def normalize_user_id(user_id: Optional[str]) -> str:
+    """The form user ids are compared in: sessions of one user share it."""
+    return (user_id or "").strip().lower()
 
 
 class OIDCSessionStore:
@@ -139,11 +176,18 @@ class OIDCSessionStore:
         refresh_token: Optional[str] = None,
         access_token_expires_at: Optional[float] = None,
         scope: Optional[str] = None,
+        expected_version: Optional[int] = None,
     ) -> Optional[OIDCSession]:
-        """Store refreshed token material on an existing session."""
+        """Store refreshed token material on an existing session.
+
+        With ``expected_version`` the update applies only while the session is
+        still at that version, and None is returned otherwise.
+        """
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
+                return None
+            if expected_version is not None and session.version != expected_version:
                 return None
             session.access_token = access_token
             # A refresh response may omit the refresh token, which means "keep
@@ -154,6 +198,7 @@ class OIDCSessionStore:
             session.access_token_expires_at = access_token_expires_at
             if scope is not None:
                 session.scope = scope
+            session.version += 1
             return session
 
     def iter_sessions(self):
@@ -188,5 +233,11 @@ _store = OIDCSessionStore()
 
 
 def get_session_store() -> OIDCSessionStore:
-    """Return the process-wide OIDC session store."""
+    """Return the process-local OIDC session store.
+
+    Application code goes through
+    :func:`atlas.core.oidc.session_repository.get_session_repository`, which
+    serves this store on a single replica and the shared Redis store when one
+    is configured.
+    """
     return _store

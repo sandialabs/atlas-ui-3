@@ -868,6 +868,20 @@ class AppSettings(BaseSettings):
                     "strong random value when FEATURE_OIDC_AUTH_ENABLED=true.",
         validation_alias="OIDC_SESSION_SECRET",
     )
+    oidc_session_store: str = Field(
+        default="auto",
+        description="Where OIDC login sessions are kept: 'auto' (shared Redis when "
+                    "SESSION_REPOSITORY_TYPE=redis, otherwise in-process), 'redis' (shared; "
+                    "required for more than one replica) or 'memory' (one replica only).",
+        validation_alias="OIDC_SESSION_STORE",
+    )
+    oidc_session_encryption_key: Optional[str] = Field(
+        default=None,
+        description="Comma-separated keys encrypting OIDC sessions in the shared store (Fernet "
+                    "keys or passphrases; the first encrypts, all decrypt). Defaults to a key "
+                    "derived from OIDC_SESSION_SECRET.",
+        validation_alias="OIDC_SESSION_ENCRYPTION_KEY",
+    )
     oidc_username_claim: str = Field(
         default="email",
         description="ID token claim used as the Atlas user identity",
