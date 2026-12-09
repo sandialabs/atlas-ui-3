@@ -642,3 +642,18 @@ async def test_a_session_that_cannot_refresh_does_not_hold_back_revocation(repli
     await b.create(user_id=USER, access_token="no-refresh", max_age_seconds=3600)
     generation = await a.end_refused_session(refused.session_id, USER, 3600, expected_version=0)
     assert generation  # revoked: the remaining session can never observe the refusal
+
+
+async def test_failed_local_cleanup_is_retried_not_recorded(replicas):
+    a, _ = replicas
+    session = await a.create(user_id=USER, access_token="t", max_age_seconds=3600)
+    failing = AsyncMock(side_effect=OSError("disk full"))
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", failing):
+        await mcp_delegation.end_session_and_revoke(session.session_id, USER)
+        assert USER not in mcp_delegation._applied_revocations
+        # The next delegated use retries and withholds credentials meanwhile.
+        assert await mcp_delegation.apply_pending_revocation(USER) is False
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock()) as ok:
+        assert await mcp_delegation.apply_pending_revocation(USER) is True
+    ok.assert_awaited_once_with(USER)
+    assert mcp_delegation._applied_revocations.get(USER) == await a.user_revoked_at(USER)

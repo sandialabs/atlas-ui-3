@@ -309,7 +309,12 @@ async def apply_pending_revocation(user_email: str) -> bool:
     # applied here.
     if revoked_at == applied:
         return True
-    await _revoke_local_delegated_credentials(user_email)
+    try:
+        await _revoke_local_delegated_credentials(user_email)
+    except Exception:
+        # Not applied: withhold delegated credentials and retry next time.
+        logger.exception("Applying a delegated-credential revocation failed; will retry")
+        return False
     _record_applied(user_email, revoked_at)
     logger.info("Applied a delegated-credential revocation made on another replica")
     return True
@@ -386,13 +391,7 @@ async def end_session_and_revoke(
     )
     if generation is None:
         return False
-    _record_applied(user_email, generation)
-    try:
-        await _revoke_local_delegated_credentials(user_email)
-    except Exception:
-        # The shared step is done; other replicas will drop theirs. A local
-        # credential store failing must not undo the sign-out.
-        logger.exception("Dropping this replica's delegated credentials failed")
+    await _apply_locally(user_email, generation)
     return True
 
 
@@ -421,12 +420,28 @@ async def end_refused_session(
         return None
     if not generation:
         return False
-    _record_applied(user_email, generation)
+    await _apply_locally(user_email, generation)
+    return True
+
+
+async def _apply_locally(user_email: str, generation: str) -> None:
+    """Drop this replica's delegated credentials for a revocation that is
+    already shared, and only then record it as applied here.
+
+    If the local cleanup fails part way (a token store that cannot be
+    saved), the generation stays unapplied, so the next delegated use on
+    this replica retries it through :func:`apply_pending_revocation`. The
+    shared step already happened, so the sign-out itself stands.
+    """
     try:
         await _revoke_local_delegated_credentials(user_email)
     except Exception:
-        logger.exception("Could not revoke delegated credentials after OIDC session ended")
-    return True
+        logger.exception(
+            "Dropping this replica's delegated credentials failed; it is retried"
+            " before the next delegated credential is used"
+        )
+        return
+    _record_applied(user_email, generation)
 
 
 async def _revoke_local_delegated_credentials(user_email: str) -> int:
