@@ -188,7 +188,7 @@ async def mint_delegated_token_for_server(
         return None
 
 
-# Revocation markers this replica has already acted on, by normalized user id.
+# Revocation counters this replica has already acted on, by normalized user id.
 _applied_revocations: Dict[str, float] = {}
 _applied_revocations_guard = threading.Lock()
 
@@ -209,10 +209,8 @@ def _revocation_ttl_seconds() -> int:
 
 
 def _record_applied(user_email: str, revoked_at: float) -> None:
-    key = normalize_user_id(user_email)
     with _applied_revocations_guard:
-        if revoked_at > _applied_revocations.get(key, 0.0):
-            _applied_revocations[key] = revoked_at
+        _applied_revocations[normalize_user_id(user_email)] = revoked_at
 
 
 async def apply_pending_revocation(user_email: str) -> bool:
@@ -238,8 +236,10 @@ async def apply_pending_revocation(user_email: str) -> bool:
     if revoked_at is None:
         return True
     with _applied_revocations_guard:
-        applied = _applied_revocations.get(normalize_user_id(user_email), 0.0)
-    if revoked_at <= applied:
+        applied = _applied_revocations.get(normalize_user_id(user_email))
+    # Any change, not only an increase: the counter restarts if its key
+    # expired, and a revocation must never be skipped because of that.
+    if revoked_at == applied:
         return True
     await _revoke_local_delegated_credentials(user_email)
     _record_applied(user_email, revoked_at)
@@ -266,15 +266,32 @@ async def revoke_delegated_credentials(user_email: str) -> int:
     """
     repo = get_session_repository()
     if repo.shared and normalize_user_id(user_email):
+        await _publish_revocation(repo, user_email)
+    return await _revoke_local_delegated_credentials(user_email)
+
+
+# A logout's revocation marker is retried briefly: a short store blip must not
+# leave other replicas' delegated credentials alive.
+REVOCATION_PUBLISH_ATTEMPTS = 3
+REVOCATION_PUBLISH_BACKOFF_SECONDS = 0.2
+
+
+async def _publish_revocation(repo, user_email: str) -> None:
+    import asyncio
+
+    for attempt in range(REVOCATION_PUBLISH_ATTEMPTS):
         try:
             revoked_at = await repo.mark_user_revoked(user_email, _revocation_ttl_seconds())
             _record_applied(user_email, revoked_at)
+            return
         except OIDCSessionStoreUnavailable:
-            logger.error(
-                "[AUTH] Could not publish a delegated-credential revocation to other"
-                " replicas: the OIDC session store is unavailable"
-            )
-    return await _revoke_local_delegated_credentials(user_email)
+            if attempt + 1 < REVOCATION_PUBLISH_ATTEMPTS:
+                await asyncio.sleep(REVOCATION_PUBLISH_BACKOFF_SECONDS * (attempt + 1))
+    logger.error(
+        "[AUTH] Could not publish a delegated-credential revocation to other"
+        " replicas: the OIDC session store is unavailable; their delegated"
+        " credentials for this user remain until they expire"
+    )
 
 
 async def _revoke_local_delegated_credentials(user_email: str) -> int:

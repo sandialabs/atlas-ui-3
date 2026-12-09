@@ -1,6 +1,6 @@
 # Multi-Replica Staging on Kubernetes/OpenShift
 
-Last updated: 2026-11-04
+Last updated: 2026-12-09
 
 This guide deploys Atlas to a staging cluster as **three independent API
 replicas** sharing one Redis, one PostgreSQL and one S3 store, then checks
@@ -231,6 +231,25 @@ example oauth2-proxy or your site's SSO gateway) in front of the
 Proxy secret checks and header auth are documented in
 [Authentication](authentication.md).
 
+**Native OIDC login instead of a proxy.** Atlas can sign users in itself
+([OIDC Login](oidc-authentication.md)). On more than one replica this needs,
+on every pod:
+
+- `SESSION_REPOSITORY_TYPE=redis` (already set by this overlay), so OIDC
+  sessions are shared and encrypted in Redis (`OIDC_SESSION_STORE=auto`, or
+  `redis` to make a missing Redis a startup failure);
+- the **same** `OIDC_SESSION_SECRET` (and `OIDC_SESSION_ENCRYPTION_KEY`, if
+  used), from one Secret -- a per-pod value makes every replica reject the
+  others' cookies and sessions;
+- the **same** `OIDC_REDIRECT_URI`, the Route or Ingress URL, registered once
+  at the identity provider.
+
+No session affinity is needed: login, callback, API calls, WebSockets and
+logout may each reach a different pod, a pod restart signs nobody out, and
+token refresh is coordinated across pods. If Redis is unreachable, requests
+with a login cookie get `503` (and sockets close with 1013) rather than a
+redirect to the identity provider, so an outage cannot start a sign-in loop.
+
 ## Validation
 
 `./staging.sh validate` first checks that every desired replica is ready
@@ -295,10 +314,12 @@ connection budgets, no committed credentials, and no fixed UIDs on OpenShift.
 
 ## Not shared between replicas (yet)
 
-Shared through Redis, and so not listed below: the run cap, run status, and
+Shared through Redis, and so not listed below: the run cap, run status,
 routing of stop, steer, approval responses and auto-approve commands to the
 replica that owns the run (see
-[Session Store](session-store.md#limits-of-the-shared-store)).
+[Session Store](session-store.md#limits-of-the-shared-store)), and OIDC login
+sessions with their token refresh and logout (see
+[OIDC: running more than one replica](oidc-authentication.md#running-more-than-one-replica)).
 
 The following are per-replica in this deployment. They are known gaps, not
 configuration mistakes:
@@ -314,9 +335,6 @@ configuration mistakes:
   held in the process that handled `/oauth/start`; a callback that lands on
   another replica fails with `invalid_state`. **OAuth client registrations**
   (`mcp_oauth_clients.enc`) are written to the pod's own token directory.
-- **OIDC login sessions** are held in the process memory of the replica that
-  completed the login; a request on another replica starts a new identity
-  provider round trip.
 - **Admin-panel writes** (system messages and help text) are files written
   inside one pod and are not seen by the others or kept when the pod is
   replaced.

@@ -1,6 +1,6 @@
 # Load and Scale Profiles
 
-Last updated: 2026-11-04
+Last updated: 2026-12-09
 
 `bash test/load_tests.sh <profile>` runs a reproducible load profile against
 real Atlas replicas and reports latency percentiles, errors, active runs,
@@ -255,12 +255,15 @@ hardware you care about.
 
 ### Behaviour the bundled profiles show
 
-- **OIDC sessions are per process.** In `oidc-delegated`, every socket that
-  moves to the other replica is refused and logs in again (`oidc_relogin`
-  equals the number of moved sockets), and the delegated-token cache is per
-  process too: the IdP sees one token exchange per user per replica. This is
-  the documented behaviour (see [OIDC authentication](../admin/oidc-authentication.md),
-  "Sessions are per-process"); the profile makes its cost measurable.
+- **OIDC sessions were per process (fixed in issue #1292).** In the run
+  recorded above, every socket that moved to the other replica was refused
+  and logged in again (`oidc_relogin` equalled the number of moved sockets).
+  OIDC sessions are now shared through Redis when the profile's replicas run
+  with `SESSION_REPOSITORY_TYPE=redis`, so `oidc_relogin` should stay at 0;
+  re-measure before relying on the numbers above (see
+  [OIDC authentication](../admin/oidc-authentication.md#running-more-than-one-replica)).
+  The delegated-token cache is still per process: the IdP sees one token
+  exchange per user per replica.
 - **A crashed replica's sessions are not resumable.** In `reconnect-storm`,
   sockets from the SIGKILLed replica reconnect to the survivor without errors
   but get fresh sessions (`session_not_resumed` in the `kill-A` phase),

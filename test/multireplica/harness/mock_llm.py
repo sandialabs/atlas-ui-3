@@ -200,7 +200,9 @@ async def chat(request: Request):
     if has_directive:
         text = f"FINAL[{label}] " + " ".join(f"{label}-w{i}" for i in range(1, words + 1)) + f" END[{label}]"
     else:
-        text = "ECHO: " + user_text
+        # Atlas prefixes each user turn with its send time (#1278); echo only
+        # what the user typed, so tests can match on it.
+        text = "ECHO: " + re.sub(r"^<message_time>.*?</message_time>\s*", "", user_text, flags=re.S)
     if stream:
         def gen2():
             yield sse({"id": cid, "object": "chat.completion.chunk", "created": int(time.time()), "model": model,

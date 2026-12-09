@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Last updated: 2026-12-05
+Last updated: 2026-12-09
 
 This project is developed for the U.S. Department of Energy (DOE). Operational security (OPSEC) requirements apply to all project artifacts -- see the Security section for details. Note: `AGENTS.md` is an industry-standard configuration format recognized by all major AI coding agents. The filename itself is not an OPSEC violation.
 
@@ -480,7 +480,7 @@ Atlas is deployed as multiple backend replicas behind a load balancer with **Pos
 The standing assumption for review:
 
 - **PostgreSQL** holds durable state (chat history via `CHAT_HISTORY_DB_URL`; bundled container in `docker-compose.postgres.yml`). It is the source of truth.
-- **Redis** holds shared coordination state (live session snapshots via `SESSION_REPOSITORY_TYPE=redis` + `REDIS_URL`, issue #760; shared client in `atlas/infrastructure/redis/`, issue #1091). Redis is not the source of truth -- anything that must survive a Redis restart lives in PostgreSQL.
+- **Redis** holds shared coordination state (live session snapshots via `SESSION_REPOSITORY_TYPE=redis` + `REDIS_URL`, issue #760; shared client in `atlas/infrastructure/redis/`, issue #1091; encrypted OIDC login sessions, refresh locks and logout markers, issue #1292). Redis is not the source of truth -- anything that must survive a Redis restart lives in PostgreSQL.
 
 Concretely, a PR fails the gate if it introduces any of the following single-instance assumptions:
 
@@ -500,6 +500,7 @@ A PR that touches any of the following must run it and paste the pytest summary 
 
 - `atlas/application/chat/runs/` (run registry, launcher, execution state, external/API runs)
 - `atlas/infrastructure/redis/`, `atlas/infrastructure/sessions/`
+- OIDC login sessions, token refresh and logout (`atlas/core/oidc/session*.py`, `atlas/routes/oidc_auth_routes.py`)
 - run admission, cancel, steering or tool-approval paths (`atlas/application/chat/service.py`, `approval_manager.py`, `elicitation_manager.py`, `atlas/routes/agent_run_routes.py`, the run handling in `atlas/main.py`)
 
 Coordination code records its states through `atlas/core/coordination_metrics.py` (`coordination_metrics().record_event(CoordinationEvent.X, ...)`, terminal runs with an `EndReason`), not ad-hoc log lines, so operators see every replica's events in one `[COORD]` format and in `/admin/coordination/metrics` (issue #1129, `docs/admin/multi-replica-observability.md`). Names for leases, orphan detection, fencing and command routing are already reserved there.

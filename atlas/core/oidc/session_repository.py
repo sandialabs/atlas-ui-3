@@ -109,7 +109,7 @@ class InMemoryOIDCSessionRepository:
         self._refresh_locks: Dict[str, tuple] = {}
         # session id -> monotonic deadline
         self._cooldowns: Dict[str, float] = {}
-        # normalized user id -> wall-clock time of the last revocation
+        # normalized user id -> revocation counter
         self._revocations: Dict[str, float] = {}
 
     @property
@@ -174,10 +174,10 @@ class InMemoryOIDCSessionRepository:
             self._cooldowns.pop(session_id, None)
 
     async def mark_user_revoked(self, user_id: str, ttl_seconds: int) -> float:
-        now = time.time()
+        key = normalize_user_id(user_id)
         with self._guard:
-            self._revocations[normalize_user_id(user_id)] = now
-        return now
+            self._revocations[key] = self._revocations.get(key, 0) + 1
+            return self._revocations[key]
 
     async def user_revoked_at(self, user_id: str) -> Optional[float]:
         with self._guard:

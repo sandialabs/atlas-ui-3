@@ -1,6 +1,6 @@
 # Session Store Configuration
 
-Last updated: 2026-12-06
+Last updated: 2026-12-09
 
 ## Overview
 
@@ -88,6 +88,28 @@ what chat history itself would save: the messages after the leading
 incognito prefix. (As with chat history, incognito turns taken in the middle
 of an already-saved conversation are part of that history once the user
 turns incognito off again.)
+
+### OIDC login sessions
+
+With the shared store configured, [OIDC login](oidc-authentication.md)
+sessions are kept in the same Redis (`OIDC_SESSION_STORE=auto`, issue #1292),
+under `<prefix>:oidc:`. They are separate from chat sessions: a login session
+holds the user's identity and IdP tokens, is encrypted (Fernet, key derived
+from `OIDC_SESSION_SECRET` or set with `OIDC_SESSION_ENCRYPTION_KEY`), and is
+named by an HMAC of the session id, so no token, cookie value or user email is
+readable in Redis. Keys:
+
+| Key | Holds | Expires |
+|-----|-------|---------|
+| `<prefix>:oidc:session:<hmac>` | encrypted session, version | `OIDC_SESSION_MAX_AGE_SECONDS` |
+| `<prefix>:oidc:user:<hmac>` | the user's session names | with the newest session |
+| `<prefix>:oidc:refresh-lock:<hmac>` | the replica refreshing the access token | about 55 s |
+| `<prefix>:oidc:refresh-cooldown:<hmac>` | pause after a failed refresh | 10 s |
+| `<prefix>:oidc:revoked:<hmac>` | counter bumped by each logout of the user | `OIDC_SESSION_MAX_AGE_SECONDS` |
+
+Unlike chat sessions, login sessions are fail-closed: while Redis is
+unreachable a request with a login cookie gets `503` and is not authenticated
+(see [Outages](#outages)). Flushing Redis signs every OIDC user out.
 
 ### Concurrent updates
 
@@ -243,6 +265,7 @@ accepted and the session id is kept.
 | Redis failover that loses recent writes, flush, or an evicting `maxmemory-policy` | The same cancellation, with no outage at all: a run whose claim record is missing or expired is refused at its next renewal and fenced. Set `maxmemory-policy noeviction` (the default when `maxmemory` is unset), and treat a promotion that can lose acknowledged writes as an outage for every run in flight. |
 | Redis down, session not on this replica | Reads raise `SessionStoreUnavailableError`; a reconnect starts a fresh session and the next turn rebuilds context from chat history. |
 | Redis restarted or flushed | Stored sessions are gone; live replicas re-store their sessions on the next write. Reconnects start fresh. |
+| Redis down, request with an OIDC login cookie | **Refused (fail closed)** with `503` and `Retry-After`; WebSockets close with 1013. The browser is not sent to sign in and its cookie is kept, so the login works again when Redis returns. New logins cannot be completed (`oidc_error=session_store_unavailable`). |
 | Session idle past the TTL | Expired; a replica still holding it live re-stores it on the next write. |
 
 Nothing falls back to a process-local store, and no write silently replaces

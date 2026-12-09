@@ -14,9 +14,9 @@ cookie's session id and the user's email never appear in Redis.
   its holder).
 - ``<p>:oidc:refresh-cooldown:<sid>`` -- set after a transient refresh failure
   so no replica retries the IdP for a few seconds.
-- ``<p>:oidc:revoked:<uid>`` -- time of the user's last logout or credential
-  revocation. Replicas compare it with the last revocation they applied and
-  drop their own cached delegated credentials when it is newer.
+- ``<p>:oidc:revoked:<uid>`` -- a counter bumped by every logout or
+  credential revocation of the user. Replicas compare it with the value they
+  last applied and drop their own cached delegated credentials when it differs.
 
 Token updates are compare-and-set on ``v`` (a Lua script), so a replica
 holding a stale copy cannot overwrite a newer refresh. Every Redis failure --
@@ -63,17 +63,13 @@ end
 return 0
 """
 
-# KEYS[1] revocation marker. ARGV[1] time, ARGV[2] ttl seconds. Never moves
-# the marker backwards (two replicas' clocks may disagree slightly).
+# KEYS[1] revocation counter. ARGV[1] ttl seconds. A counter, not a time:
+# replicas' clocks may disagree, and a marker that could move backwards (or
+# stand still) would let a second logout go unnoticed.
 REVOKE_SCRIPT = """
-local current = tonumber(redis.call('GET', KEYS[1]) or '0')
-local wanted = tonumber(ARGV[1])
-if wanted > current then
-  redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
-  return ARGV[1]
-end
-redis.call('EXPIRE', KEYS[1], ARGV[2])
-return tostring(current)
+local n = redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+return n
 """
 
 
@@ -276,7 +272,12 @@ class RedisOIDCSessionRepository:
         sessions: List[OIDCSession] = []
         gone: List[str] = []
         for sid, record in zip(sids, records):
-            session = self._decode(sid, record) if record else None
+            try:
+                session = self._decode(sid, record) if record else None
+            except OIDCSessionStoreUnavailable:
+                # One unreadable record must not hide the user's other
+                # sessions; get() of that session still fails closed.
+                continue
             if session is None:
                 gone.append(sid)
             else:
@@ -332,11 +333,10 @@ class RedisOIDCSessionRepository:
     # -- cross-replica revocation ---------------------------------------------
 
     async def mark_user_revoked(self, user_id: str, ttl_seconds: int) -> float:
-        now = time.time()
         try:
             stored = await self._revoke(
                 keys=[self._revoked_key(self._uid(user_id))],
-                args=[repr(now), str(max(1, int(ttl_seconds)))],
+                args=[str(max(1, int(ttl_seconds)))],
             )
         except _store_errors() as exc:
             raise self._unavailable(exc, "revoke") from exc

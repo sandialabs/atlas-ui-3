@@ -43,6 +43,7 @@ from atlas.core.oidc.oidc_client import (
 )
 from atlas.core.oidc.session import OIDCSession, normalize_user_id
 from atlas.core.oidc.session_repository import (
+    OIDCSessionStoreUnavailable,
     get_default_memory_repository,
     get_session_repository,
 )
@@ -62,6 +63,11 @@ REFRESH_LOCK_TTL_SECONDS = 2 * TOKEN_TIMEOUT_SECONDS + 15.0
 # replica's refresh to land before giving up on this request.
 REFRESH_WAIT_SECONDS = TOKEN_TIMEOUT_SECONDS + 5.0
 REFRESH_WAIT_POLL_SECONDS = 0.1
+
+# Writing refreshed tokens is retried: the IdP has already retired the old
+# refresh token, so losing this write would end the session at the next refresh.
+TOKEN_WRITE_ATTEMPTS = 3
+TOKEN_WRITE_BACKOFF_SECONDS = 0.2
 
 # Token-endpoint errors that describe Atlas's client, not the user's grant.
 _CLIENT_CONFIGURATION_ERRORS = frozenset(
@@ -210,14 +216,25 @@ async def _refresh_under_lock(session_id: str, settings) -> Optional[str]:
         if isinstance(expires_in, (int, float)) and expires_in > 0
         else None
     )
-    updated = await repo.update_tokens(
-        session_id,
-        access_token=response.get("access_token"),
-        refresh_token=response.get("refresh_token"),
-        access_token_expires_at=expires_at,
-        scope=str(response.get("scope")) if response.get("scope") else None,
-        expected_version=current.version,
-    )
+    for attempt in range(TOKEN_WRITE_ATTEMPTS):
+        try:
+            updated = await repo.update_tokens(
+                session_id,
+                access_token=response.get("access_token"),
+                refresh_token=response.get("refresh_token"),
+                access_token_expires_at=expires_at,
+                scope=str(response.get("scope")) if response.get("scope") else None,
+                expected_version=current.version,
+            )
+            break
+        except OIDCSessionStoreUnavailable:
+            if attempt + 1 == TOKEN_WRITE_ATTEMPTS:
+                logger.error(
+                    "[AUTH] Refreshed OIDC tokens could not be saved; the session"
+                    " will need a new sign-in if its refresh token was rotated"
+                )
+                raise
+            await asyncio.sleep(TOKEN_WRITE_BACKOFF_SECONDS * (attempt + 1))
     if updated is None:
         # The session was dropped (logout, expiry) while we refreshed, or a
         # writer whose lock lapsed got there first; never resurrect or
@@ -248,9 +265,14 @@ async def _end_session_after_refused_grant(session: OIDCSession) -> None:
     # can never observe the refusal, so it must not keep the cleanup waiting --
     # otherwise a disabled user's delegated credentials would stay alive.
     wanted = normalize_user_id(session.user_id)
+    try:
+        candidates = await repo.list_user_sessions(session.user_id)
+    except OIDCSessionStoreUnavailable:
+        # Unknown whether another session survives: revoke (fail safe).
+        candidates = []
     others = [
         other
-        for other in await repo.list_user_sessions(session.user_id)
+        for other in candidates
         if normalize_user_id(other.user_id) == wanted
         and other.session_id != session.session_id
         and other.refresh_token

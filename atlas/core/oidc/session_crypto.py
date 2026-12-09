@@ -13,8 +13,9 @@ cookie's session id never appears in Redis, and neither does a user's email.
 Key material, in order of preference:
 
 1. ``OIDC_SESSION_ENCRYPTION_KEY`` -- one or more comma-separated keys. Each
-   is either a Fernet key (url-safe base64 of 32 bytes) or a passphrase that
-   is stretched with HKDF-SHA256. The first key encrypts; every listed key
+   is either a Fernet key (url-safe base64 of 32 bytes) or a high-entropy
+   random string run through HKDF-SHA256 (not a password KDF: a short,
+   guessable passphrase is brute-forceable by anyone who can read Redis). The first key encrypts; every listed key
    decrypts, so a key is rotated by putting the new one first and dropping
    the old one once sessions written with it have expired.
 2. Otherwise a key derived from ``OIDC_SESSION_SECRET`` with HKDF-SHA256 and a
@@ -83,9 +84,9 @@ class OIDCSessionCipher:
             derived = _hkdf(session_secret.encode(), _ENCRYPTION_LABEL)
             fernets = [Fernet(base64.urlsafe_b64encode(derived))]
         self._fernet = MultiFernet(fernets)
-        # Key names depend only on OIDC_SESSION_SECRET, never on the
-        # encryption key, so rotating the encryption key does not orphan
-        # every stored session under a new name.
+        # Key names depend on OIDC_SESSION_SECRET (always set when OIDC login
+        # is enabled), never on the encryption key, so rotating the
+        # encryption key does not orphan every stored session.
         hash_source = session_secret or keys[0]
         self._hash_key = _hkdf(hash_source.encode(), _KEY_HASH_LABEL)
 

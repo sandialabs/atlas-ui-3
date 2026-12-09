@@ -2114,10 +2114,15 @@ async def websocket_endpoint(websocket: WebSocket):
     try:
         oidc_ws_user = await _resolve_oidc_websocket_user(websocket, config_manager.app_settings)
     except OIDCSessionStoreUnavailable:
-        # Fail closed without falling through to any other credential; 1013
-        # tells the client to retry later rather than sign in again.
+        # Fail closed without falling through to any other credential. The
+        # socket is accepted only to deliver 1013 ("try again later"): a
+        # refusal before accept reaches the browser as a bare handshake
+        # failure, indistinguishable from an authentication problem. No frame
+        # is read and no session is created.
         logger.warning("[AUTH] WebSocket refused: OIDC session store unavailable")
-        raise WebSocketException(code=1013, reason=_AUTH_STORE_UNAVAILABLE_REASON)
+        await websocket.accept()
+        await websocket.close(code=1013, reason=_AUTH_STORE_UNAVAILABLE_REASON)
+        return
 
     # OIDC-only mode: the OIDC session above is the only credential, so a
     # socket without one is rejected here, before the proxy secret, the

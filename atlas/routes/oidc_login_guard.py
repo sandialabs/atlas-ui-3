@@ -25,7 +25,7 @@ from fastapi.responses import HTMLResponse
 # Session key holding the start times of recent sign-in attempts.
 LOGIN_ATTEMPTS_KEY = "oidc_login_attempts"
 # Sign-ins started within the window before the loop is stopped.
-MAX_LOGIN_ATTEMPTS = 4
+MAX_LOGIN_ATTEMPTS = 6
 LOGIN_ATTEMPT_WINDOW_SECONDS = 120
 RETRY_AFTER_SECONDS = 30
 

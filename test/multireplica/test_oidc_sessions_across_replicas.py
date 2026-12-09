@@ -281,7 +281,7 @@ def test_repeated_unfinished_logins_stop_redirecting(oidc_cluster):
     page instead of an endless redirect loop."""
     a, b, c = oidc_cluster.replicas
     browser = _browser()
-    for replica in (a, b, c, a):
+    for replica in (a, b, c, a, b, c):
         assert browser.get(f"{replica.url}/auth/oidc/login").status_code == 302
     paused = browser.get(f"{b.url}/auth/oidc/login")
     assert paused.status_code == 429
@@ -307,6 +307,12 @@ def test_redis_outage_fails_closed_without_a_login_loop(oidc_cluster):
             headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"},
             timeout=30,
         )
+        ws_close = None
+        with open_ws(a, cookie_header(browser)) as ws:
+            try:
+                ws.recv(timeout=30)
+            except ConnectionClosed as exc:
+                ws_close = exc.rcvd.code if exc.rcvd else None
     finally:
         thaw_container(container)
 
@@ -315,6 +321,8 @@ def test_redis_outage_fails_closed_without_a_login_loop(oidc_cluster):
     # Never sent to the identity provider, and the login was not thrown away.
     assert "location" not in page.headers
     assert dict(browser.cookies) == cookie_before
+    # The socket is told "try again later", not "signed out" (4401) or refused.
+    assert ws_close == 1013, ws_close
 
     deadline = time.monotonic() + 30
     while status(browser, c)[0] != 200:

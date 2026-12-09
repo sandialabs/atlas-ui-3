@@ -357,3 +357,85 @@ async def test_subject_token_comes_from_a_session_made_on_another_replica(replic
         access_token_expires_at=time.time() + 3600, max_age_seconds=3600,
     )
     assert await mcp_delegation.resolve_subject_token(USER) == "from-b"
+
+
+async def test_every_logout_is_applied_on_other_replicas(replicas):
+    """The marker is a counter, not a timestamp, so a second logout is never
+    mistaken for the first (replica clocks may disagree)."""
+    a, b = replicas
+    local = AsyncMock(return_value=0)
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", local):
+        for logouts in (1, 2):
+            set_session_repository(b)
+            applied_on_a = dict(mcp_delegation._applied_revocations)
+            await mcp_delegation.revoke_delegated_credentials(USER)
+            assert await b.user_revoked_at(USER) == logouts
+            # Replica A has its own applied state.
+            mcp_delegation._applied_revocations.clear()
+            mcp_delegation._applied_revocations.update(applied_on_a)
+            set_session_repository(a)
+            await mcp_delegation.apply_pending_revocation(USER)
+            await mcp_delegation.apply_pending_revocation(USER)  # once per logout
+        assert local.await_count == 4
+
+
+async def test_revocation_marker_write_is_retried(replicas, monkeypatch):
+    a, _ = replicas
+    monkeypatch.setattr(mcp_delegation, "REVOCATION_PUBLISH_BACKOFF_SECONDS", 0)
+    real = a.mark_user_revoked
+    calls = []
+
+    async def flaky(user, ttl):
+        calls.append(user)
+        if len(calls) == 1:
+            raise OIDCSessionStoreUnavailable("blip")
+        return await real(user, ttl)
+
+    monkeypatch.setattr(a, "mark_user_revoked", flaky)
+    with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock(return_value=0)):
+        await mcp_delegation.revoke_delegated_credentials(USER)
+    assert len(calls) == 2
+    assert await a.user_revoked_at(USER) == 1
+
+
+async def test_refreshed_tokens_are_written_despite_a_store_blip(replicas, refresh, monkeypatch):
+    a, b = replicas
+    monkeypatch.setattr(session_refresh, "TOKEN_WRITE_BACKOFF_SECONDS", 0)
+    session = await _expired_session(a)
+    real = a.update_tokens
+    calls = []
+
+    async def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OIDCSessionStoreUnavailable("blip")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(a, "update_tokens", flaky)
+    assert await session_refresh.ensure_fresh_access_token(session, SETTINGS) == "new-access"
+    assert (await b.get(session.session_id)).refresh_token == "new-refresh"
+
+
+async def test_refused_grant_revokes_when_other_sessions_cannot_be_listed(replicas, refresh, monkeypatch):
+    a, _ = replicas
+    session = await _expired_session(a)
+    refresh.side_effect = OIDCFlowError("refused", error_code="invalid_grant", status_code=400)
+
+    async def down(user):
+        raise OIDCSessionStoreUnavailable("down")
+
+    monkeypatch.setattr(a, "list_user_sessions", down)
+    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+        assert await session_refresh.ensure_fresh_access_token(session, SETTINGS) is None
+    revoke.assert_awaited_once_with(USER)
+
+
+async def test_one_unreadable_record_does_not_hide_a_users_other_sessions(replicas, server):
+    a, _ = replicas
+    good = await a.create(user_id=USER, access_token="good", max_age_seconds=3600)
+    bad = await a.create(user_id=USER, access_token="bad", max_age_seconds=3600)
+    client = fakeredis.FakeAsyncRedis(server=server)
+    await client.hset(a._session_key(a._sid(bad.session_id)), "d", b"garbage")
+    assert [s.session_id for s in await a.list_user_sessions(USER)] == [good.session_id]
+    with pytest.raises(OIDCSessionStoreUnavailable):
+        await a.get(bad.session_id)
