@@ -225,9 +225,9 @@ REVOCATION_MARKER_MIN_TTL_SECONDS = 7 * 24 * 3600
 def revocation_ttl_seconds() -> int:
     """How long a logout marker must stay visible to other replicas."""
     try:
-        from atlas.infrastructure.app_factory import app_factory
+        from atlas.modules.config import config_manager
 
-        max_age = int(app_factory.get_config_manager().app_settings.oidc_session_max_age_seconds)
+        max_age = int(config_manager.app_settings.oidc_session_max_age_seconds)
     except Exception:  # pragma: no cover - settings unavailable
         max_age = 0
     return max(max_age, REVOCATION_MARKER_MIN_TTL_SECONDS)

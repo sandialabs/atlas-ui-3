@@ -428,7 +428,8 @@ async def test_plain_remove_deletes_a_record_without_a_version(server):
     manager, a = _replica(server)
     session = await _login(a)
     key = await _strip_version(manager, a, session)
-    assert await a.remove(session.session_id) is True
+    removed = await a.remove(session.session_id)
+    assert removed is True
     assert not await manager.client.exists(key)
 
 
@@ -478,10 +479,10 @@ async def test_logout_route_deletes_an_unreadable_record(server, monkeypatch):
     (and revokes the owner it names) instead of returning 503 forever."""
     from fastapi import FastAPI, Request
     from fastapi.testclient import TestClient
-    from starlette.middleware.sessions import SessionMiddleware
 
     from atlas.core.oidc.session import SESSION_COOKIE_KEY
     from atlas.core.oidc.session_repository import set_session_repository
+    from atlas.core.session_middleware import SessionMiddleware
     from atlas.routes import oidc_auth_routes
 
     manager, a = _replica(server)

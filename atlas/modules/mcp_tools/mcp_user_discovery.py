@@ -412,7 +412,7 @@ class UserDiscoveryMixin:
             # session store answers again.
             logger.warning(
                 "Per-user tool discovery deferred for '%s': the sign-in store is unavailable",
-                safe_server,
+                safe_server.replace("\r", "").replace("\n", ""),
             )
             return None
         if client is None:
