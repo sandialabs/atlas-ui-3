@@ -22,8 +22,8 @@ RUN dnf update -y && dnf install -y --allowerasing \
     dos2unix \
     && dnf clean all
 
-# Install Node.js 20.x from RHEL module stream
-RUN dnf module enable nodejs:20 -y && \
+# Install Node.js 22.x from RHEL module stream
+RUN dnf module enable nodejs:22 -y && \
     dnf install -y nodejs && \
     dnf clean all
 
