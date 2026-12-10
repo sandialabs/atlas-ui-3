@@ -42,6 +42,12 @@ class OIDCSessionStoreUnavailable(Exception):
     """The shared session store could not answer; authentication must fail closed."""
 
 
+class OIDCSessionRecordDamaged(OIDCSessionStoreUnavailable):
+    """A stored session exists but cannot be read (incomplete, malformed, or
+    not decryptable). Authentication fails closed as for an outage; logout
+    deletes the record instead (``discard_damaged``)."""
+
+
 @runtime_checkable
 class OIDCSessionRepository(Protocol):
     """Contract every OIDC session store satisfies."""
@@ -97,6 +103,10 @@ class OIDCSessionRepository(Protocol):
         expected_version: Optional[int] = None,
     ) -> Optional[OIDCSession]:
         """See the module docstring."""
+
+    async def discard_damaged(self, session_id: Optional[str], ttl_seconds: int) -> None:
+        """Delete a session whose record cannot be read, revoking its owner's
+        delegated credentials when the record still names them."""
 
     async def end_refused_session(
         self, session_id: str, user_id: str, ttl_seconds: int, *, expected_version: int
@@ -189,6 +199,10 @@ class InMemoryOIDCSessionRepository:
 
     async def update_tokens(self, session_id: str, **kwargs: Any) -> Optional[OIDCSession]:
         return self._store.update_tokens(session_id, **kwargs)
+
+    async def discard_damaged(self, session_id: Optional[str], ttl_seconds: int) -> None:
+        # In-process records are objects, never damaged; plain removal.
+        await self.remove(session_id)
 
     async def end_refused_session(
         self, session_id: str, user_id: str, ttl_seconds: int, *, expected_version: int

@@ -92,8 +92,9 @@ and MCP servers never see them.
 | --- | --- |
 | `GET /auth/oidc/login` | Start the flow. Optional `?next=/path` returns the user to a same-site path afterwards. |
 | `GET /auth/oidc/callback` | Complete the flow and establish the session. |
-| `GET /auth/oidc/logout` | Drop the Atlas session, and the IdP session where the provider advertises `end_session_endpoint`. |
-| `GET /api/auth/oidc/status` | Whether OIDC is enabled and whether this browser is logged in. Never returns token material. |
+| `GET /auth/oidc/logout` | A *Sign out?* confirmation page. Changes nothing. |
+| `POST /auth/oidc/logout` | Drop the Atlas session, and the IdP session where the provider advertises `end_session_endpoint`. Requires the session's CSRF token (form field `csrf_token`, or header `X-CSRF-Token`). |
+| `GET /api/auth/oidc/status` | Whether OIDC is enabled and whether this browser is logged in, plus `logout_csrf_token` for a same-origin script that signs out. Never returns token material. |
 | `DELETE /api/auth/oidc/delegated-tokens` | Discard the current user's cached delegated credentials. |
 
 ### Configuration
@@ -228,13 +229,18 @@ sign-out. The log line is `[AUTH] OIDC session store unavailable`.
 
 Logout ends the session and replaces the revocation generation in one atomic
 Redis step, so a delegated-token exchange on another replica can never see
-the logout while the session still exists. A logout request a browser marks
-as cross-site (`Sec-Fetch-Site: cross-site`, for example a link or image on
-another site) is not honoured: it gets a confirmation page with a sign-out
-link instead. Logout fails closed the other way: if the shared session cannot be removed,
+the logout while the session still exists. Logout is a `POST` that must
+carry a per-session CSRF token. The token is kept in the signed session
+cookie, so any replica can check it. A link, image or form on another site,
+including a sibling subdomain, cannot sign a user out, and neither can a
+request without Fetch Metadata headers. Opening `/auth/oidc/logout` shows a
+confirmation form. A session record that exists but cannot be read
+(incomplete, malformed, or not decryptable) still fails authentication closed,
+but logout deletes it and revokes the owner it names. Logout fails closed the
+other way: if the shared session cannot be removed,
 or the other replicas cannot be told to drop the user's delegated
 credentials, the browser keeps its cookie and gets a *Sign-out not completed*
-page (503) with a retry link, instead of a logout that other replicas never
+page (503) with a retry button, instead of a logout that other replicas never
 saw. `DELETE /api/auth/oidc/delegated-tokens` likewise answers 503. Revocation
 markers stay in Redis for at least seven days (or
 `OIDC_SESSION_MAX_AGE_SECONDS`, if longer), longer than delegated credentials

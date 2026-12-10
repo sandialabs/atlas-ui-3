@@ -162,6 +162,18 @@ def login(client, label):
           response.status_code == 302 and response.headers.get("location") == "/")
 
 
+def _post_logout(client):
+    """Sign out the way a browser does: read the CSRF token from the
+    confirmation form, then POST it (a GET only shows the form)."""
+    import re as _re
+
+    form = client.get("/auth/oidc/logout")
+    token = _re.search(r'name="csrf_token" value="([^"]+)"', form.text).group(1)
+    return client.post(
+        "/auth/oidc/logout", data={"csrf_token": token}, follow_redirects=False,
+    )
+
+
 def main():
     idp = start_idp()
     print(f"Mock IdP listening on {ISSUER}")
@@ -213,7 +225,7 @@ def main():
           "refresh-token-1" not in REFRESH_CALLS, str(REFRESH_CALLS))
 
     print("\n3. Once the second login signs out, the first one's ended IdP session shows")
-    second.get("/auth/oidc/logout", follow_redirects=False)
+    _post_logout(second)
     # Another audience, so the delegated-token cache can't answer for it.
     token = asyncio.run(mint_delegated_token_for_server(USER_EMAIL, "other-tools", {
         **server_config, "delegation": {"audience": "api://other-tools", "scope": "tools.read"}}))

@@ -138,6 +138,18 @@ def start_idp():
     return server
 
 
+def _post_logout(client):
+    """Sign out the way a browser does: read the CSRF token from the
+    confirmation form, then POST it (a GET only shows the form)."""
+    import re as _re
+
+    form = client.get("/auth/oidc/logout")
+    token = _re.search(r'name="csrf_token" value="([^"]+)"', form.text).group(1)
+    return client.post(
+        "/auth/oidc/logout", data={"csrf_token": token}, follow_redirects=False,
+    )
+
+
 def main():
     idp = start_idp()
     print(f"Mock IdP listening on {ISSUER}")
@@ -265,9 +277,12 @@ def main():
           get_token_storage().get_token(USER_EMAIL, "validation-tools") is None)
 
     print("\n8. Logout drops the session")
-    logout = client.get("/auth/oidc/logout", follow_redirects=False)
+    refused = client.post("/auth/oidc/logout", follow_redirects=False)
+    check("A logout POST without the CSRF token is refused", refused.status_code == 403,
+          f"(got {refused.status_code})")
+    logout = _post_logout(client)
     check("Logout redirects to the provider end-session endpoint",
-          logout.status_code == 302
+          logout.status_code == 303
           and logout.headers.get("location", "").startswith(f"{ISSUER}/logout"),
           f"(got {logout.status_code} {logout.headers.get('location')})")
     # The session is gone, so this client is now indistinguishable from a

@@ -4,6 +4,7 @@ Two repositories over one fake Redis server stand in for two API replicas.
 """
 
 import time
+from types import SimpleNamespace
 
 import fakeredis
 import pytest
@@ -391,3 +392,130 @@ def test_only_a_canonical_fernet_key_is_used_as_is():
 
 def base64_pad(token: str) -> bytes:
     return (token + "=").encode()
+
+
+
+# -- One definition of "a stored session" for read, logout and cleanup --------
+
+async def _strip_version(manager, repo, session):
+    key = repo._session_key(repo._sid(session.session_id))
+    await manager.client.hdel(key, "v")
+    return key
+
+
+async def test_a_record_without_a_version_reads_as_version_zero(server):
+    manager, a = _replica(server)
+    session = await _login(a)
+    await _strip_version(manager, a, session)
+    read = await a.get(session.session_id)
+    assert read is not None and read.version == 0
+
+
+async def test_logout_deletes_a_record_without_a_version(server):
+    """Read accepts it as version 0, so logout must delete it (it used to be
+    treated as absent by the Lua script, leaving it authenticatable)."""
+    manager, a = _replica(server)
+    session = await _login(a)
+    key = await _strip_version(manager, a, session)
+    generation = await a.end_session_and_revoke(session.session_id, USER, 3600)
+    assert generation
+    assert not await manager.client.exists(key)
+    assert await a.get(session.session_id) is None
+    assert await a.list_user_sessions(USER) == []
+
+
+async def test_plain_remove_deletes_a_record_without_a_version(server):
+    manager, a = _replica(server)
+    session = await _login(a)
+    key = await _strip_version(manager, a, session)
+    assert await a.remove(session.session_id) is True
+    assert not await manager.client.exists(key)
+
+
+async def test_refused_grant_cleanup_deletes_a_record_without_a_version(server):
+    manager, a = _replica(server)
+    session = await _login(a)
+    key = await _strip_version(manager, a, session)
+    read = await a.get(session.session_id)
+    generation = await a.end_refused_session(
+        session.session_id, USER, 3600, expected_version=read.version,
+    )
+    assert generation  # it was the user's last session: revoked
+    assert not await manager.client.exists(key)
+
+
+async def test_update_of_a_record_without_a_version_succeeds_from_zero(server):
+    manager, a = _replica(server)
+    session = await _login(a)
+    await _strip_version(manager, a, session)
+    updated = await a.update_tokens(
+        session.session_id, access_token="new", expected_version=0,
+    )
+    assert updated is not None and updated.version == 1
+
+
+async def test_a_record_with_a_malformed_version_is_never_half_handled(server):
+    """Read refuses it (fails closed); the version-conditional cleanup leaves
+    it alone; logout still deletes it."""
+    from atlas.core.oidc.session_repository import OIDCSessionRecordDamaged
+
+    manager, a = _replica(server)
+    session = await _login(a)
+    key = a._session_key(a._sid(session.session_id))
+    await manager.client.hset(key, "v", "garbage")
+    with pytest.raises(OIDCSessionRecordDamaged):
+        await a.get(session.session_id)
+    assert await a.end_refused_session(
+        session.session_id, USER, 3600, expected_version=0,
+    ) is None
+    await a.discard_damaged(session.session_id, 3600)
+    assert not await manager.client.exists(key)
+    assert await a.user_revoked_at(USER) is not None
+
+
+async def test_logout_route_deletes_an_unreadable_record(server, monkeypatch):
+    """A damaged record fails authentication closed, but logout removes it
+    (and revokes the owner it names) instead of returning 503 forever."""
+    from fastapi import FastAPI, Request
+    from fastapi.testclient import TestClient
+    from starlette.middleware.sessions import SessionMiddleware
+
+    from atlas.core.oidc.session import SESSION_COOKIE_KEY
+    from atlas.core.oidc.session_repository import set_session_repository
+    from atlas.routes import oidc_auth_routes
+
+    manager, a = _replica(server)
+    session = await _login(a)
+    key = a._session_key(a._sid(session.session_id))
+    await manager.client.hdel(key, "d")
+    set_session_repository(a)
+    monkeypatch.setattr(oidc_auth_routes, "_oidc_enabled", lambda: True)
+    settings = SimpleNamespace(oidc_issuer=None)
+    monkeypatch.setattr(
+        oidc_auth_routes.app_factory, "get_config_manager",
+        lambda: SimpleNamespace(app_settings=settings),
+    )
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="x" * 32)
+    app.include_router(oidc_auth_routes.browser_router)
+
+    @app.get("/test-establish")
+    async def establish(request: Request):
+        request.session[SESSION_COOKIE_KEY] = session.session_id
+        return {}
+
+    try:
+        client = TestClient(app)
+        client.get("/test-establish")
+        page = client.get("/auth/oidc/logout")
+        import re as _re
+        token = _re.search(r'name="csrf_token" value="([^"]+)"', page.text).group(1)
+        # TestClient runs the app in its own loop; fakeredis is loop-agnostic.
+        response = client.post(
+            "/auth/oidc/logout", data={"csrf_token": token}, follow_redirects=False,
+        )
+    finally:
+        set_session_repository(None)
+    assert response.status_code == 303
+    assert not await manager.client.exists(key)
+    assert await a.user_revoked_at(USER) is not None

@@ -41,7 +41,10 @@ from typing import Any, Dict, List, Optional
 
 from atlas.core.oidc.session import OIDCSession, normalize_user_id
 from atlas.core.oidc.session_crypto import OIDCSessionCipher, OIDCSessionCipherError
-from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+from atlas.core.oidc.session_repository import (
+    OIDCSessionRecordDamaged,
+    OIDCSessionStoreUnavailable,
+)
 from atlas.infrastructure.redis.client import RedisClientManager
 
 logger = logging.getLogger(__name__)
@@ -54,6 +57,11 @@ DEFAULT_SESSION_TTL_SECONDS = 28800
 # apply to a shared store: every session here required a completed IdP login
 # and expires on its own, so the per-user bound is what limits growth.
 MAX_SESSIONS_PER_USER = 25
+
+# Every script and _decode() agree on what a stored session is: it exists
+# when its hash key exists (whatever fields it holds), and its version is its
+# "v" field, "0" when that is missing. A record that reads as a session can
+# therefore always be deleted by logout and by the refused-grant cleanup.
 
 # A refused refresh grant: end this session and, when the user has no other
 # session that refreshes on use (and so would discover the refusal itself),
@@ -68,9 +76,10 @@ MAX_SESSIONS_PER_USER = 25
 # ended and another refresh-capable one remains, 1 when it ended and the
 # user's credentials were revoked.
 REFUSED_GRANT_SCRIPT = """
-local v = redis.call('HGET', KEYS[1], 'v')
-if v and v ~= ARGV[1] then return -2 end
-if v then redis.call('DEL', KEYS[1], KEYS[2], KEYS[3]) end
+local present = redis.call('EXISTS', KEYS[1]) == 1
+local v = redis.call('HGET', KEYS[1], 'v') or '0'
+if present and v ~= ARGV[1] then return -2 end
+if present then redis.call('DEL', KEYS[1], KEYS[2], KEYS[3]) end
 redis.call('ZREM', KEYS[4], ARGV[2])
 for _, m in ipairs(redis.call('ZRANGE', KEYS[4], 0, -1)) do
   if redis.call('HGET', ARGV[5] .. m, 'r') == '1' then return 2 end
@@ -88,10 +97,11 @@ return 1
 # the new revocation generation are one atomic step: no exchange can see the
 # new generation while the session still exists.
 REMOVE_SCRIPT = """
-local v = redis.call('HGET', KEYS[1], 'v')
-if v and ARGV[1] ~= '' and v ~= ARGV[1] then return -2 end
+local present = redis.call('EXISTS', KEYS[1]) == 1
+local v = redis.call('HGET', KEYS[1], 'v') or '0'
+if present and ARGV[1] ~= '' and v ~= ARGV[1] then return -2 end
 local removed = 0
-if v then
+if present then
   redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
   removed = 1
 end
@@ -107,10 +117,12 @@ return removed
 # Returns the new version, -1 when the session is gone, -2 on a version
 # conflict. HSET keeps the key's TTL.
 UPDATE_SCRIPT = """
-local v = redis.call('HGET', KEYS[1], 'v')
-if not v then return -1 end
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+local v = redis.call('HGET', KEYS[1], 'v') or '0'
 if ARGV[2] ~= '' and v ~= ARGV[2] then return -2 end
-local nv = tonumber(v) + 1
+local nv = tonumber(v)
+if not nv then return -2 end
+nv = nv + 1
 redis.call('HSET', KEYS[1], 'd', ARGV[1], 'v', tostring(nv), 'r', ARGV[3])
 return nv
 """
@@ -194,23 +206,25 @@ class RedisOIDCSessionRepository:
             # A record without a payload is damage, not an absent session:
             # treating it as "signed out" would clear the browser's cookie.
             logger.error("[AUTH] A stored OIDC session record is incomplete; refusing it")
-            raise OIDCSessionStoreUnavailable("stored OIDC session is incomplete")
+            raise OIDCSessionRecordDamaged("stored OIDC session is incomplete")
         try:
             data = self._cipher.decrypt(blob if isinstance(blob, bytes) else blob.encode())
         except OIDCSessionCipherError as exc:
             logger.error("[AUTH] %s", exc)
-            raise OIDCSessionStoreUnavailable(str(exc)) from exc
+            raise OIDCSessionRecordDamaged(str(exc)) from exc
         # The payload names its own session; one copied under another name is
         # refused rather than served for the wrong cookie.
         if self._sid(str(data.get("session_id", ""))) != sid:
             logger.error("[AUTH] A stored OIDC session does not match its key; refusing it")
-            raise OIDCSessionStoreUnavailable("stored OIDC session does not match its key")
-        version_raw = record.get(b"v") or record.get("v") or b"0"
+            raise OIDCSessionRecordDamaged("stored OIDC session does not match its key")
+        # Missing means "0", exactly as the Lua scripts read it; anything
+        # present must be an integer.
+        version_raw = record.get(b"v", record.get("v", b"0"))
         try:
             session = OIDCSession.from_storage_dict(data, version=int(_text(version_raw)))
         except (KeyError, TypeError, ValueError) as exc:
             logger.error("[AUTH] A stored OIDC session record is malformed; refusing it")
-            raise OIDCSessionStoreUnavailable("stored OIDC session is malformed") from exc
+            raise OIDCSessionRecordDamaged("stored OIDC session is malformed") from exc
         if session.is_expired():
             return None
         return session
@@ -337,6 +351,24 @@ class RedisOIDCSessionRepository:
         except _store_errors() as exc:
             raise self._unavailable(exc, "logout") from exc
         return None if result == -2 else generation
+
+    async def discard_damaged(self, session_id: Optional[str], ttl_seconds: int) -> None:
+        """Logout of a session whose record cannot be read: delete it anyway,
+        and replace the revocation generation of the owner the record names
+        (stored as its HMAC), so the damaged record cannot outlive a logout."""
+        if not session_id:
+            return
+        sid = self._sid(session_id)
+        try:
+            raw = await self._redis.client.hget(self._session_key(sid), "u")
+            uid = _text(raw) if raw else ""
+            await self._remove_by_sid(
+                sid, uid,
+                generation=secrets.token_hex(16) if uid else "",
+                revoke_ttl=ttl_seconds,
+            )
+        except _store_errors() as exc:
+            raise self._unavailable(exc, "logout") from exc
 
     async def end_refused_session(
         self, session_id: str, user_id: str, ttl_seconds: int, *, expected_version: int

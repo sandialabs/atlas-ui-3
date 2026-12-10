@@ -3,10 +3,13 @@
 Browser-facing:
 - ``GET /auth/oidc/login``    start the Authorization Code + PKCE flow
 - ``GET /auth/oidc/callback`` complete it and establish an Atlas session
-- ``GET /auth/oidc/logout``   drop the session (and optionally the IdP session)
+- ``GET /auth/oidc/logout``   a confirmation page (changes nothing)
+- ``POST /auth/oidc/logout``  drop the session (and optionally the IdP
+  session); requires the session's CSRF token
 
 JSON API:
-- ``GET /api/auth/oidc/status``  whether OIDC login is enabled/active
+- ``GET /api/auth/oidc/status``  whether OIDC login is enabled/active, and
+  the CSRF token a same-origin script needs to POST the logout
 - ``DELETE /api/auth/oidc/delegated-tokens``  drop cached delegated credentials
 
 Token material never reaches the browser: the cookie holds an opaque session
@@ -15,8 +18,11 @@ on one replica, or shared (encrypted) through Redis so that any replica can
 serve the callback, later requests and logout (issue #1292).
 """
 
+import hmac
+import html
 import logging
 import re
+import secrets
 import time
 from typing import Optional
 from urllib.parse import urlencode
@@ -32,6 +38,7 @@ from atlas.core.oidc.client_authentication import (
 from atlas.core.oidc.discovery import OIDCDiscoveryError, get_provider_metadata
 from atlas.core.oidc.mcp_delegation import (
     end_session_and_revoke,
+    revocation_ttl_seconds,
     revoke_delegated_credentials,
 )
 from atlas.core.oidc.oidc_client import (
@@ -48,6 +55,7 @@ from atlas.core.oidc.oidc_client import (
 from atlas.core.oidc.session import SESSION_COOKIE_KEY
 from atlas.core.oidc.session_refresh import forget_refresh_state
 from atlas.core.oidc.session_repository import (
+    OIDCSessionRecordDamaged,
     OIDCSessionStoreUnavailable,
     get_session_repository,
 )
@@ -272,58 +280,121 @@ async def oidc_callback(
     return RedirectResponse(return_to, status_code=302)
 
 
-def _logout_unavailable_response() -> HTMLResponse:
-    """A self-contained page: sign-out did not complete and can be retried."""
-    body = """<!DOCTYPE html>
+# Key in the signed session cookie holding the logout CSRF token. The cookie
+# is signed with the shared session secret, so the token checks out on every
+# replica.
+CSRF_SESSION_KEY = "oidc_csrf"
+CSRF_FORM_FIELD = "csrf_token"
+CSRF_HEADER = "x-csrf-token"
+
+
+def logout_csrf_token(session) -> str:
+    """This browser session's logout CSRF token, created on first use."""
+    token = session.get(CSRF_SESSION_KEY)
+    if not isinstance(token, str) or len(token) < 32:
+        token = secrets.token_urlsafe(32)
+        session[CSRF_SESSION_KEY] = token
+    return token
+
+
+async def _logout_csrf_valid(request: Request) -> bool:
+    expected = request.session.get(CSRF_SESSION_KEY)
+    if not isinstance(expected, str) or not expected:
+        return False
+    supplied = request.headers.get(CSRF_HEADER)
+    if not supplied:
+        try:
+            form = await request.form()
+        except Exception:  # not a form body
+            return False
+        supplied = form.get(CSRF_FORM_FIELD)
+    if not isinstance(supplied, str) or not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode(), expected.encode())
+
+
+def _logout_page(
+    title: str, message: str, token: str, *, status_code: int, button: str = "Sign out",
+    headers: Optional[dict] = None,
+) -> HTMLResponse:
+    """A self-contained page whose only action is a same-origin logout POST."""
+    body = f"""<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Sign-out not completed</title>
+<head><meta charset="utf-8"><title>{html.escape(title)}</title>
 <meta name="viewport" content="width=device-width, initial-scale=1"></head>
 <body style="font-family: sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem;">
-<h1>Sign-out not completed</h1>
-<p>The sign-in service is temporarily unavailable, so your session could not be
-ended. You are still signed in. Please try again in a moment.</p>
-<p><a href="/auth/oidc/logout">Try signing out again</a></p>
+<h1>{html.escape(title)}</h1>
+<p>{html.escape(message)}</p>
+<form method="post" action="/auth/oidc/logout">
+<input type="hidden" name="{CSRF_FORM_FIELD}" value="{html.escape(token)}">
+<button type="submit">{html.escape(button)}</button>
+<a href="/" style="margin-left: 1rem;">Return to Atlas</a>
+</form>
 </body>
 </html>
 """
-    return HTMLResponse(
-        body, status_code=503, headers={"Cache-Control": "no-store", "Retry-After": "5"}
+    all_headers = {"Cache-Control": "no-store"}
+    all_headers.update(headers or {})
+    return HTMLResponse(body, status_code=status_code, headers=all_headers)
+
+
+def _logout_unavailable_response(request: Request) -> HTMLResponse:
+    """Sign-out did not complete and can be retried."""
+    return _logout_page(
+        "Sign-out not completed",
+        "The sign-in service is temporarily unavailable, so your session could not"
+        " be ended. You are still signed in. Please try again in a moment.",
+        logout_csrf_token(request.session),
+        status_code=503,
+        button="Try signing out again",
+        headers={"Retry-After": "5"},
     )
 
 
-def _logout_confirm_response() -> HTMLResponse:
-    """Asks the user to confirm a logout that did not come from Atlas itself."""
-    body = """<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Sign out?</title>
-<meta name="viewport" content="width=device-width, initial-scale=1"></head>
-<body style="font-family: sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem;">
-<h1>Sign out?</h1>
-<p>Another site sent you here. You are still signed in.</p>
-<p><a href="/auth/oidc/logout">Sign out</a> &middot; <a href="/">Return to Atlas</a></p>
-</body>
-</html>
-"""
-    return HTMLResponse(body, status_code=403, headers={"Cache-Control": "no-store"})
-
-
 @browser_router.get("/logout")
-async def oidc_logout(request: Request):
-    """Drop the Atlas session and, when supported, the IdP session too."""
+async def oidc_logout_confirm(request: Request):
+    """Confirmation page. A GET never signs anyone out: any site can make a
+    browser send one (a link, an image), so it only offers the POST form."""
     if not _oidc_enabled():
         return RedirectResponse("/?oidc_auth=logged_out", status_code=302)
+    return _logout_page(
+        "Sign out?",
+        "Sign out of Atlas on every device and tab that shares this session.",
+        logout_csrf_token(request.session),
+        status_code=200,
+    )
 
-    # Logout is a GET (the SPA links to it). A cross-site request -- another
-    # site's link, image or form -- must not sign the user out and revoke
-    # their delegated credentials on every replica.
-    if request.headers.get("sec-fetch-site") == "cross-site":
-        logger.warning("[AUTH] Refused a cross-site OIDC logout request")
-        return _logout_confirm_response()
+
+@browser_router.post("/logout")
+async def oidc_logout(request: Request):
+    """Drop the Atlas session and, when supported, the IdP session too.
+
+    Requires the session's CSRF token (form field ``csrf_token`` or header
+    ``X-CSRF-Token``), which only a same-origin page can read: the
+    confirmation page above, or ``/api/auth/oidc/status`` for a script.
+    """
+    if not _oidc_enabled():
+        return RedirectResponse("/?oidc_auth=logged_out", status_code=303)
+
+    if not await _logout_csrf_valid(request):
+        logger.warning("[AUTH] Refused an OIDC logout request without a valid CSRF token")
+        return _logout_page(
+            "Sign out?",
+            "This sign-out request could not be verified. You are still signed in.",
+            logout_csrf_token(request.session),
+            status_code=403,
+        )
 
     repo = get_session_repository()
     session_id = request.session.get(SESSION_COOKIE_KEY)
     try:
-        existing = await repo.get(session_id)
+        try:
+            existing = await repo.get(session_id)
+        except OIDCSessionRecordDamaged:
+            # The record exists but cannot be read: delete it anyway (and
+            # revoke the owner it names), so it cannot outlive the logout.
+            await repo.discard_damaged(session_id, revocation_ttl_seconds())
+            existing = None
         if existing:
             # Reaches the delegation cache, the encrypted token store, and any
             # MCP client already built around a delegated credential -- on
@@ -337,8 +408,9 @@ async def oidc_logout(request: Request):
         # Not signed out anywhere yet: keep the cookie so the user can retry,
         # rather than report a logout that other replicas never saw.
         logger.error("[AUTH] OIDC logout could not complete: the session store is unavailable")
-        return _logout_unavailable_response()
+        return _logout_unavailable_response(request)
     request.session.pop(SESSION_COOKIE_KEY, None)
+    request.session.pop(CSRF_SESSION_KEY, None)
     forget_refresh_state(session_id)
 
     settings = app_factory.get_config_manager().app_settings
@@ -360,11 +432,11 @@ async def oidc_logout(request: Request):
             logger.info("OIDC logout: redirecting to the provider end-session endpoint")
             return RedirectResponse(
                 f"{metadata.end_session_endpoint}{separator}{urlencode(params)}",
-                status_code=302,
+                status_code=303,
             )
 
     logger.info("OIDC logout completed")
-    return RedirectResponse("/?oidc_auth=logged_out", status_code=302)
+    return RedirectResponse("/?oidc_auth=logged_out", status_code=303)
 
 
 @api_router.get("/status")
@@ -398,6 +470,8 @@ async def oidc_status(request: Request):
             else None
         ),
         "session": oidc_session.to_public_dict() if oidc_session else None,
+        # Not a credential: only proves a request came from an Atlas page.
+        "logout_csrf_token": logout_csrf_token(request.session) if oidc_session else None,
     }
 
 

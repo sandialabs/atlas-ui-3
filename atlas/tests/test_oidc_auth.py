@@ -814,27 +814,104 @@ class TestOIDCRoutes:
         with _patch_settings(_Settings()):
             client = TestClient(app)
             client.get("/auth/oidc/test-establish")
-            response = client.get("/auth/oidc/logout", follow_redirects=False)
+            response = _post_logout(client)
             assert response.status_code == 503
             assert "location" not in response.headers
-            assert "/auth/oidc/logout" in response.text
+            # The retry is another same-origin POST form, never a GET link.
+            assert 'method="post" action="/auth/oidc/logout"' in response.text
             client.get("/auth/oidc/test-read")
         assert captured["sid"] == "sid-1"
 
-    def test_cross_site_logout_is_not_honoured(self, oidc_app, monkeypatch):
-        from atlas.core.oidc.session import OIDCSessionStore
+    def _signed_in(self, oidc_app, monkeypatch):
+        import asyncio
+
+        from fastapi import Request
+
+        from atlas.core.oidc.session import SESSION_COOKIE_KEY, OIDCSessionStore
         from atlas.core.oidc.session_repository import InMemoryOIDCSessionRepository
 
         repo = InMemoryOIDCSessionRepository(OIDCSessionStore())
         monkeypatch.setattr("atlas.core.oidc.session_repository._repository", repo)
+        session = asyncio.run(repo.create(user_id="alice@example.gov", access_token="t"))
+
+        @oidc_app.get("/auth/oidc/test-establish-real")
+        async def establish(request: Request):
+            request.session[SESSION_COOKIE_KEY] = session.session_id
+            return {}
+
+        client = TestClient(oidc_app)
+        client.get("/auth/oidc/test-establish-real")
+        return client, repo, session
+
+    def test_get_logout_only_shows_a_confirmation_form(self, oidc_app, monkeypatch):
+        """A GET (any site's link or image) never signs anyone out."""
         with _patch_settings(_Settings()):
-            response = TestClient(oidc_app).get(
-                "/auth/oidc/logout", headers={"Sec-Fetch-Site": "cross-site"},
-                follow_redirects=False,
+            client, repo, session = self._signed_in(oidc_app, monkeypatch)
+            for headers in ({}, {"Sec-Fetch-Site": "same-site"}, {"Sec-Fetch-Site": "cross-site"}):
+                page = client.get("/auth/oidc/logout", headers=headers, follow_redirects=False)
+                assert page.status_code == 200
+                assert 'method="post" action="/auth/oidc/logout"' in page.text
+                assert 'name="csrf_token"' in page.text
+        import asyncio
+        assert asyncio.run(repo.get(session.session_id)) is not None
+
+    @pytest.mark.parametrize("data,headers", [
+        (None, {}),                                    # no token at all (no Fetch Metadata either)
+        ({"csrf_token": "forged"}, {}),               # wrong token in the form
+        (None, {"X-CSRF-Token": "forged"}),           # wrong token in the header
+    ])
+    def test_post_logout_without_the_session_token_is_refused(
+        self, oidc_app, monkeypatch, data, headers
+    ):
+        with _patch_settings(_Settings()):
+            client, repo, session = self._signed_in(oidc_app, monkeypatch)
+            client.get("/auth/oidc/logout")  # mints the real token
+            response = client.post(
+                "/auth/oidc/logout", data=data, headers=headers, follow_redirects=False,
             )
         assert response.status_code == 403
         assert "location" not in response.headers
-        assert 'href="/auth/oidc/logout"' in response.text
+        import asyncio
+        assert asyncio.run(repo.get(session.session_id)) is not None
+
+    def test_a_token_from_another_browser_session_is_refused(self, oidc_app, monkeypatch):
+        with _patch_settings(_Settings()):
+            client, repo, session = self._signed_in(oidc_app, monkeypatch)
+            other = TestClient(oidc_app)
+            foreign = _csrf_token(other)
+            response = client.post(
+                "/auth/oidc/logout", data={"csrf_token": foreign}, follow_redirects=False,
+            )
+        assert response.status_code == 403
+        import asyncio
+        assert asyncio.run(repo.get(session.session_id)) is not None
+
+    def test_post_logout_with_the_form_token_signs_out(self, oidc_app, monkeypatch):
+        with _patch_settings(_Settings(oidc_issuer=None)):
+            client, repo, session = self._signed_in(oidc_app, monkeypatch)
+            response = _post_logout(client)
+        assert response.status_code == 303
+        assert response.headers["location"] == "/?oidc_auth=logged_out"
+        import asyncio
+        assert asyncio.run(repo.get(session.session_id)) is None
+
+    def test_a_script_posts_logout_with_the_status_token(self, oidc_app, monkeypatch):
+        with _patch_settings(_Settings(oidc_issuer=None)):
+            client, repo, session = self._signed_in(oidc_app, monkeypatch)
+            token = client.get("/api/auth/oidc/status").json()["logout_csrf_token"]
+            assert token
+            response = client.post(
+                "/auth/oidc/logout", headers={"X-CSRF-Token": token}, follow_redirects=False,
+            )
+        assert response.status_code == 303
+        import asyncio
+        assert asyncio.run(repo.get(session.session_id)) is None
+
+    def test_status_offers_no_logout_token_when_signed_out(self, oidc_app):
+        with _patch_settings(_Settings()):
+            body = TestClient(oidc_app).get("/api/auth/oidc/status").json()
+        assert body["authenticated"] is False
+        assert body["logout_csrf_token"] is None
 
     def test_login_with_malformed_issuer_redirects_instead_of_500(self, oidc_app):
         clear_metadata_cache()
@@ -1007,7 +1084,8 @@ class TestOIDCRoutes:
             AsyncMock(return_value=metadata),
         ):
             client = TestClient(oidc_app)
-            response = client.get("/auth/oidc/logout", follow_redirects=False)
+            response = _post_logout(client)
+        assert response.status_code == 303
         assert response.headers["location"].startswith("https://idp.example.gov/logout?")
 
     def test_logout_warns_when_discovery_fails(self, oidc_app, caplog):
@@ -1015,10 +1093,26 @@ class TestOIDCRoutes:
             "atlas.routes.oidc_auth_routes.get_provider_metadata",
             AsyncMock(side_effect=OIDCDiscoveryError("OIDC issuer is not a valid URL")),
         ), caplog.at_level(logging.WARNING, logger="atlas.routes.oidc_auth_routes"):
-            response = TestClient(oidc_app).get("/auth/oidc/logout", follow_redirects=False)
+            response = _post_logout(TestClient(oidc_app))
         assert response.headers["location"] == "/?oidc_auth=logged_out"
         assert any("skipping IdP sign-out" in r.getMessage() and "not a valid URL" in r.getMessage()
                    for r in caplog.records if r.levelno == logging.WARNING)
+
+
+def _csrf_token(client) -> str:
+    """The logout CSRF token, read the way a browser gets it: from the form."""
+    import re as _re
+
+    page = client.get("/auth/oidc/logout")
+    match = _re.search(r'name="csrf_token" value="([^"]+)"', page.text)
+    assert match, page.text
+    return match.group(1)
+
+
+def _post_logout(client):
+    return client.post(
+        "/auth/oidc/logout", data={"csrf_token": _csrf_token(client)}, follow_redirects=False,
+    )
 
 
 # -- Middleware integration -------------------------------------------------

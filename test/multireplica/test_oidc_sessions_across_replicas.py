@@ -15,6 +15,7 @@ the login (A -> B -> C -> A).
 from __future__ import annotations
 
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Optional, Tuple
@@ -260,8 +261,15 @@ def test_logout_on_one_replica_ends_the_session_everywhere(oidc_cluster):
     with open_ws(c, cookie_header(browser)) as ws:
         assert ping(ws)["type"] == "connection_pong"
 
-        out = browser.get(f"{a.url}/auth/oidc/logout")
-        assert out.status_code == 302
+        # Logout is a CSRF-protected POST. The confirmation form comes from
+        # one replica and the POST goes to another: the token lives in the
+        # signed session cookie, so any replica can check it.
+        assert browser.post(f"{b.url}/auth/oidc/logout").status_code == 403
+        form = browser.get(f"{b.url}/auth/oidc/logout")
+        assert form.status_code == 200
+        token = re.search(r'name="csrf_token" value="([^"]+)"', form.text).group(1)
+        out = browser.post(f"{a.url}/auth/oidc/logout", data={"csrf_token": token})
+        assert out.status_code == 303
 
         # The open socket on another replica learns on its next frame.
         ended = ping(ws)

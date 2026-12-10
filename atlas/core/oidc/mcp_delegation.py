@@ -95,7 +95,7 @@ async def _find_sessions(user_email: str) -> list:
     return sorted(sessions, key=lambda session: session.created_at, reverse=True)
 
 
-async def resolve_subject_token(user_email: str, *, raise_unavailable: bool = False) -> Optional[str]:
+async def resolve_subject_token(user_email: str) -> Optional[str]:
     """The access token to exchange, refreshed first if it is at or past expiry.
 
     An Atlas session outlives the IdP's access token by hours, so exchanging
@@ -104,20 +104,17 @@ async def resolve_subject_token(user_email: str, *, raise_unavailable: bool = Fa
     has a usable token is used: one whose refresh the IdP refuses (its IdP
     session ended) is passed over, so it can't block a newer sign-in.
 
-    Fails closed: when the session store cannot be reached there is no
-    subject token, so no delegated credential is minted. With
-    ``raise_unavailable`` that case raises ``OIDCSessionStoreUnavailable``
-    instead of returning None, so a caller can tell "retry later" from
-    "sign in again".
+    None means the user has no session with a usable token (sign in again).
+    When the session store cannot be reached -- or a revocation made on
+    another replica could not be applied here yet -- this raises
+    ``OIDCSessionStoreUnavailable`` instead: that is "retry later", never
+    "sign in again", and no delegated credential is minted either way.
     """
     from atlas.core.oidc.session_refresh import ensure_fresh_access_token
 
     # A logout on another replica must retire this replica's cached exchange
     # results before a subject token for a new exchange is handed out.
-    if not await apply_pending_revocation(user_email):
-        if raise_unavailable:
-            raise OIDCSessionStoreUnavailable("revocation state unavailable")
-        return None
+    await apply_pending_revocation(user_email)
     try:
         for session in await _find_sessions(user_email):
             # ensure_fresh_access_token re-reads the session, so one that
@@ -127,8 +124,7 @@ async def resolve_subject_token(user_email: str, *, raise_unavailable: bool = Fa
                 return token
     except OIDCSessionStoreUnavailable:
         logger.warning("OIDC session store unavailable; no delegated credential minted")
-        if raise_unavailable:
-            raise
+        raise
     return None
 
 
@@ -141,10 +137,14 @@ async def mint_delegated_token_for_server(
 ):
     """Return a :class:`DelegatedToken` for one MCP server, or None.
 
-    None means "no delegated credential is available" for any reason --
-    delegation disabled, no OIDC session, or a failed exchange. Every one of
-    those must leave the caller on its existing path rather than raising into
-    a tool call.
+    None means "no delegated credential is available" -- delegation
+    disabled, no OIDC session, a failed exchange, or a revocation during the
+    exchange -- and leaves the caller on its existing path (the server is
+    reported as needing authentication).
+
+    Raises ``OIDCSessionStoreUnavailable`` when the shared session store
+    cannot be read: a temporary outage is "retry later", and must not be
+    reported to the user as a missing or revoked sign-in.
     """
     if not is_delegated_server(server_config):
         return None
@@ -160,10 +160,7 @@ async def mint_delegated_token_for_server(
     # Read before the exchange and checked after it: a logout on another
     # replica while the IdP answers must not let the late result be cached
     # or used (this replica's own logouts fence it in the manager).
-    try:
-        generation = await revocation_generation(user_email)
-    except OIDCSessionStoreUnavailable:
-        return None
+    generation = await revocation_generation(user_email)
 
     subject_token = await resolve_subject_token(user_email)
     if not subject_token:
@@ -194,6 +191,8 @@ async def mint_delegated_token_for_server(
             )
             return None
         return token
+    except OIDCSessionStoreUnavailable:
+        raise
     except DelegationError as exc:
         logger.error(
             "Delegated token exchange failed for MCP server '%s': %s",
@@ -223,7 +222,7 @@ _applied_revocations_guard = threading.Lock()
 REVOCATION_MARKER_MIN_TTL_SECONDS = 7 * 24 * 3600
 
 
-def _revocation_ttl_seconds() -> int:
+def revocation_ttl_seconds() -> int:
     """How long a logout marker must stay visible to other replicas."""
     try:
         from atlas.infrastructure.app_factory import app_factory
@@ -265,19 +264,22 @@ async def exchange_still_valid(user_email: str, generation: Optional[str]) -> bo
 
     When one did (on any replica), this replica's copies are dropped -- the
     exchange that just finished may already sit in the delegation cache --
-    and False is returned so the caller discards its result. Fails closed
-    when the store cannot be read.
+    and False is returned so the caller discards its result.
+
+    Raises ``OIDCSessionStoreUnavailable`` when the store cannot be read: the
+    result must not be used, but nothing says it was revoked either.
     """
     repo = get_session_repository()
     if not repo.shared or not normalize_user_id(user_email):
         return True
-    try:
-        current = await repo.user_revoked_at(user_email)
-    except OIDCSessionStoreUnavailable:
-        return False
+    current = await repo.user_revoked_at(user_email)
     if current == generation:
         return True
-    await apply_pending_revocation(user_email)
+    try:
+        await apply_pending_revocation(user_email)
+    except OIDCSessionStoreUnavailable:
+        # Revoked either way; this replica retries the cleanup on next use.
+        logger.warning("A revocation seen after an exchange could not be applied yet")
     return False
 
 
@@ -290,8 +292,11 @@ async def apply_pending_revocation(user_email: str) -> bool:
     session store; this compares it with the last one acted on here and, when
     it is newer, drops this replica's delegated credentials for the user.
 
-    Returns False when the store cannot be read: the caller must not use a
-    delegated credential it cannot prove was not revoked.
+    Raises ``OIDCSessionStoreUnavailable`` when the store cannot be read, or
+    when a newer revocation could not be applied here (a local credential
+    store failing part way): the caller must not use a delegated credential
+    it cannot prove was not revoked, and should report "retry later" -- the
+    user is not known to be signed out.
     """
     repo = get_session_repository()
     if not repo.shared or not normalize_user_id(user_email):
@@ -300,7 +305,7 @@ async def apply_pending_revocation(user_email: str) -> bool:
         revoked_at = await repo.user_revoked_at(user_email)
     except OIDCSessionStoreUnavailable:
         logger.warning("OIDC session store unavailable; withholding delegated credentials")
-        return False
+        raise
     if revoked_at is None:
         return True
     with _applied_revocations_guard:
@@ -311,10 +316,10 @@ async def apply_pending_revocation(user_email: str) -> bool:
         return True
     try:
         await _revoke_local_delegated_credentials(user_email)
-    except Exception:
+    except Exception as exc:
         # Not applied: withhold delegated credentials and retry next time.
         logger.exception("Applying a delegated-credential revocation failed; will retry")
-        return False
+        raise OIDCSessionStoreUnavailable("delegated-credential revocation pending") from exc
     _record_applied(user_email, revoked_at)
     logger.info("Applied a delegated-credential revocation made on another replica")
     return True
@@ -358,7 +363,7 @@ async def _publish_revocation(repo, user_email: str) -> None:
 
     for attempt in range(REVOCATION_PUBLISH_ATTEMPTS):
         try:
-            revoked_at = await repo.mark_user_revoked(user_email, _revocation_ttl_seconds())
+            revoked_at = await repo.mark_user_revoked(user_email, revocation_ttl_seconds())
             _record_applied(user_email, revoked_at)
             return
         except OIDCSessionStoreUnavailable:
@@ -387,7 +392,7 @@ async def end_session_and_revoke(
     """
     repo = get_session_repository()
     generation = await repo.end_session_and_revoke(
-        session_id, user_email, _revocation_ttl_seconds(), expected_version=expected_version
+        session_id, user_email, revocation_ttl_seconds(), expected_version=expected_version
     )
     if generation is None:
         return False
@@ -414,7 +419,7 @@ async def end_refused_session(
     """
     repo = get_session_repository()
     generation = await repo.end_refused_session(
-        session_id, user_email, _revocation_ttl_seconds(), expected_version=expected_version
+        session_id, user_email, revocation_ttl_seconds(), expected_version=expected_version
     )
     if generation is None:
         return None

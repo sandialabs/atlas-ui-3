@@ -350,9 +350,12 @@ async def test_logout_on_one_replica_revokes_delegated_credentials_on_another(re
 
 
 async def test_revocation_check_fails_closed_when_the_store_is_down(replicas, server):
+    """An outage is "retry later" (raised), never "no sign-in" (None)."""
     server.connected = False
-    assert await mcp_delegation.apply_pending_revocation(USER) is False
-    assert await mcp_delegation.resolve_subject_token(USER) is None
+    with pytest.raises(OIDCSessionStoreUnavailable):
+        await mcp_delegation.apply_pending_revocation(USER)
+    with pytest.raises(OIDCSessionStoreUnavailable):
+        await mcp_delegation.resolve_subject_token(USER)
     server.connected = True
 
 
@@ -510,7 +513,7 @@ async def test_unpublished_revocation_is_reported_but_local_copies_are_dropped(r
 
 
 def test_revocation_marker_outlives_delegated_credentials():
-    assert mcp_delegation._revocation_ttl_seconds() >= mcp_delegation.REVOCATION_MARKER_MIN_TTL_SECONDS
+    assert mcp_delegation.revocation_ttl_seconds() >= mcp_delegation.REVOCATION_MARKER_MIN_TTL_SECONDS
     assert mcp_delegation.REVOCATION_MARKER_MIN_TTL_SECONDS >= 24 * 3600
 
 
@@ -651,9 +654,139 @@ async def test_failed_local_cleanup_is_retried_not_recorded(replicas):
     with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", failing):
         await mcp_delegation.end_session_and_revoke(session.session_id, USER)
         assert USER not in mcp_delegation._applied_revocations
-        # The next delegated use retries and withholds credentials meanwhile.
-        assert await mcp_delegation.apply_pending_revocation(USER) is False
+        # The next delegated use retries and withholds credentials meanwhile
+        # ("retry later", not "sign in again").
+        with pytest.raises(OIDCSessionStoreUnavailable):
+            await mcp_delegation.apply_pending_revocation(USER)
     with patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock()) as ok:
         assert await mcp_delegation.apply_pending_revocation(USER) is True
     ok.assert_awaited_once_with(USER)
     assert mcp_delegation._applied_revocations.get(USER) == await a.user_revoked_at(USER)
+
+
+
+# -- Outage versus revocation on the delegated paths (MCP and LLM) -------------
+
+def _delegated_server_config():
+    return {"auth_type": "delegated", "url": "https://mcp.example.gov/mcp"}
+
+
+async def _live_session(repo):
+    return await repo.create(
+        user_id=USER, access_token="subject", refresh_token="r",
+        access_token_expires_at=time.time() + 3600, max_age_seconds=3600,
+    )
+
+
+async def test_mcp_mint_raises_on_an_outage_instead_of_returning_none(replicas, server):
+    await _live_session(replicas[0])
+    manager = SimpleNamespace(get_token=AsyncMock())
+    server.connected = False
+    try:
+        with patch.object(mcp_delegation, "get_delegation_manager_async",
+                          AsyncMock(return_value=manager)):
+            with pytest.raises(OIDCSessionStoreUnavailable):
+                await mcp_delegation.mint_delegated_token_for_server(
+                    USER, "srv", _delegated_server_config(),
+                )
+    finally:
+        server.connected = True
+    manager.get_token.assert_not_awaited()
+
+
+async def test_mcp_mint_raises_when_the_store_fails_during_the_exchange(replicas, server):
+    await _live_session(replicas[0])
+
+    async def exchange_then_outage(request):
+        server.connected = False
+        return SimpleNamespace(access_token="delegated")
+
+    manager = SimpleNamespace(get_token=AsyncMock(side_effect=exchange_then_outage))
+    try:
+        with patch.object(mcp_delegation, "get_delegation_manager_async",
+                          AsyncMock(return_value=manager)):
+            with pytest.raises(OIDCSessionStoreUnavailable):
+                await mcp_delegation.mint_delegated_token_for_server(
+                    USER, "srv", _delegated_server_config(),
+                )
+    finally:
+        server.connected = True
+
+
+async def test_mcp_mint_returns_none_when_revoked_during_the_exchange(replicas):
+    a, b = replicas
+    await _live_session(a)
+
+    async def exchange_then_logout(request):
+        await b.mark_user_revoked(USER, 3600)
+        return SimpleNamespace(access_token="delegated")
+
+    manager = SimpleNamespace(get_token=AsyncMock(side_effect=exchange_then_logout))
+    with patch.object(mcp_delegation, "get_delegation_manager_async",
+                      AsyncMock(return_value=manager)), \
+            patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock()):
+        assert await mcp_delegation.mint_delegated_token_for_server(
+            USER, "srv", _delegated_server_config(),
+        ) is None
+
+
+async def test_llm_gateway_outage_during_the_exchange_is_retry_not_revoked(replicas, server):
+    from atlas.modules.llm import litellm_gateway_client as gateway
+
+    await _live_session(replicas[0])
+
+    async def exchange_then_outage(request):
+        server.connected = False
+        return SimpleNamespace(access_token="delegated")
+
+    manager = SimpleNamespace(get_token=AsyncMock(side_effect=exchange_then_outage))
+    try:
+        with patch("atlas.core.oidc.delegation.get_delegation_manager_async",
+                   AsyncMock(return_value=manager)):
+            with pytest.raises(gateway.LLMAuthenticationError) as raised:
+                await gateway.mint_delegated_llm_token(
+                    USER, None, endpoint="LiteLLM gateway 'teams'", actor="test",
+                )
+    finally:
+        server.connected = True
+    assert getattr(raised.value, "code", None) != gateway.SIGN_IN_REQUIRED
+    assert "retry" in str(raised.value).lower()
+
+
+async def test_llm_gateway_revocation_during_the_exchange_is_sign_in(replicas):
+    from atlas.modules.llm import litellm_gateway_client as gateway
+
+    a, b = replicas
+    await _live_session(a)
+
+    async def exchange_then_logout(request):
+        await b.mark_user_revoked(USER, 3600)
+        return SimpleNamespace(access_token="delegated")
+
+    manager = SimpleNamespace(get_token=AsyncMock(side_effect=exchange_then_logout))
+    with patch("atlas.core.oidc.delegation.get_delegation_manager_async",
+               AsyncMock(return_value=manager)), \
+            patch.object(mcp_delegation, "_revoke_local_delegated_credentials", AsyncMock()):
+        with pytest.raises(gateway.LLMAuthenticationError) as raised:
+            await gateway.mint_delegated_llm_token(
+                USER, None, endpoint="LiteLLM gateway 'teams'", actor="test",
+            )
+    assert raised.value.code == gateway.SIGN_IN_REQUIRED
+
+
+async def test_llm_gateway_outage_before_the_exchange_is_retry(replicas, server):
+    from atlas.modules.llm import litellm_gateway_client as gateway
+
+    manager = SimpleNamespace(get_token=AsyncMock())
+    server.connected = False
+    try:
+        with patch("atlas.core.oidc.delegation.get_delegation_manager_async",
+                   AsyncMock(return_value=manager)):
+            with pytest.raises(gateway.LLMAuthenticationError) as raised:
+                await gateway.mint_delegated_llm_token(
+                    USER, None, endpoint="LiteLLM gateway 'teams'", actor="test",
+                )
+    finally:
+        server.connected = True
+    assert getattr(raised.value, "code", None) != gateway.SIGN_IN_REQUIRED
+    manager.get_token.assert_not_awaited()

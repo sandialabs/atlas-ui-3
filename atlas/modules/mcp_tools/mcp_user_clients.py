@@ -291,9 +291,10 @@ class UserClientMixin:
         # A logout handled by another replica leaves this replica's delegated
         # token and client for the user alive until it checks the shared
         # revocation marker; check it before either is reused (issue #1292).
+        # A session-store outage raises OIDCSessionStoreUnavailable (retry
+        # later) rather than returning None (authentication required).
         if is_delegated_server(self.servers_config.get(server_name, {})):
-            if not await apply_pending_revocation(user_email):
-                return None
+            await apply_pending_revocation(user_email)
 
         token_storage = get_token_storage()
         cache_key = (normalize_user_email(user_email), server_name, conversation_id)
