@@ -162,7 +162,7 @@ describe('ChatArea - Drag and Drop File Attachment', () => {
       onload: null
     }
     
-    vi.spyOn(global, 'FileReader').mockImplementation(() => mockFileReader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return mockFileReader })
 
     render(
       <BrowserRouter>
@@ -194,7 +194,7 @@ describe('ChatArea - Drag and Drop File Attachment', () => {
       onload: null
     }
 
-    vi.spyOn(global, 'FileReader').mockImplementation(() => mockFileReader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return mockFileReader })
 
     render(
       <BrowserRouter>
@@ -227,7 +227,7 @@ describe('ChatArea - Drag and Drop File Attachment', () => {
       onload: null
     }
     
-    vi.spyOn(global, 'FileReader').mockImplementation(() => mockFileReader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return mockFileReader })
 
     render(
       <BrowserRouter>
@@ -255,7 +255,7 @@ describe('ChatArea - Drag and Drop File Attachment', () => {
       onload: null
     }
 
-    vi.spyOn(global, 'FileReader').mockImplementation(() => mockFileReader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return mockFileReader })
     useChat.mockReturnValue({
       ...defaultChatContext,
       fileUpload: { max_file_size_bytes: 5, max_file_size_mb: 1 }

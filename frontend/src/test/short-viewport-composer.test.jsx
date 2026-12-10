@@ -95,7 +95,7 @@ describe('short-viewport composer (issue #1135)', () => {
       result: 'data:text/plain;base64,ZmlsZQ==',
       onload: null,
     }
-    vi.spyOn(global, 'FileReader').mockImplementation(() => reader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return reader })
     const file = new File([new Blob(['file'])], name, { type: 'text/plain' })
     const chat = screen.getByRole('main').parentElement
     fireEvent.drop(chat, {
