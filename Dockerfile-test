@@ -24,7 +24,7 @@ RUN dnf update -y && dnf install -y --allowerasing \
 
 # Install Node.js 22.x from RHEL module stream
 RUN dnf module enable nodejs:22 -y && \
-    dnf install -y nodejs && \
+    dnf install -y nodejs npm && \
     dnf clean all
 
 # Install uv via pip to avoid curl-based installs at build time
