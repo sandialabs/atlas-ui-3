@@ -202,8 +202,18 @@ describe('canvas history: files and previews', () => {
     for (let i = 0; i < MAX_CANVAS_ENTRIES + 5; i += 1) {
       h = reduce(h, { type: 'text', text: `t${i}`, id: `p${i}` })
     }
-    expect(h.entries).toHaveLength(MAX_CANVAS_ENTRIES)
+    expect(h.entries).toHaveLength(MAX_CANVAS_ENTRIES + 2)
     expect(h.entries.slice(0, 2).map(e => e.text)).toEqual(['live write', 'second live write'])
+  })
+
+  it('documents beyond the cap never push out new file output', () => {
+    let h = EMPTY_CANVAS_HISTORY
+    for (let i = 0; i < MAX_CANVAS_ENTRIES + 3; i += 1) {
+      h = reduce(h, doc(`c${i}`, `doc ${i}`, `run:${i}:c`))
+    }
+    h = reduce(h, { type: 'files', files: [image] })
+    expect(h.entries).toHaveLength(MAX_CANVAS_ENTRIES + 4)
+    expect(shown(h).kind).toBe('files')
   })
 
   it('drops the oldest live-only entries past the cap, never stored documents', () => {
@@ -211,8 +221,9 @@ describe('canvas history: files and previews', () => {
     for (let i = 0; i < MAX_CANVAS_ENTRIES + 5; i += 1) {
       h = reduce(h, { type: 'text', text: `t${i}`, id: `p${i}` })
     }
-    expect(h.entries).toHaveLength(MAX_CANVAS_ENTRIES)
+    expect(h.entries).toHaveLength(MAX_CANVAS_ENTRIES + 1)
     expect(h.entries[0].text).toBe('stored')
+    expect(h.entries[1].text).toBe('t5')
   })
 })
 

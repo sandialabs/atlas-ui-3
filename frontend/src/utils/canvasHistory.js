@@ -20,8 +20,8 @@ import { canvasArtifactBody, isCanvasArtifactMessage } from './canvasArtifacts'
 export const EMPTY_CANVAS_HISTORY = Object.freeze({ entries: [], selectedId: null })
 
 // A long agent run can emit many progress previews. Canvas documents (live or
-// restored atlas_canvas writes) are never dropped; only the oldest previews,
-// files and custom-UI entries are.
+// restored atlas_canvas writes) are never dropped and do not count; past this
+// many previews, files and custom-UI entries, the oldest of those are dropped.
 export const MAX_CANVAS_ENTRIES = 200
 
 function str(value) {
@@ -46,17 +46,18 @@ function filesSignature(files) {
   return files.map(fileKey).sort().join('|')
 }
 
+// The cap counts only entries that may be dropped, so documents -- which are
+// kept without limit -- never push out the output that just arrived.
 function capEntries(entries, selectedId) {
-  if (entries.length <= MAX_CANVAS_ENTRIES) return entries
-  const out = entries.slice()
-  let i = 0
-  while (out.length > MAX_CANVAS_ENTRIES && i < out.length) {
-    const e = out[i]
-    if (!isCanvasDocument(e) && e.id !== selectedId) {
-      out.splice(i, 1)
-    } else {
-      i += 1
+  let evictable = entries.filter(e => !isCanvasDocument(e)).length
+  if (evictable <= MAX_CANVAS_ENTRIES) return entries
+  const out = []
+  for (const e of entries) {
+    if (evictable > MAX_CANVAS_ENTRIES && !isCanvasDocument(e) && e.id !== selectedId) {
+      evictable -= 1
+      continue
     }
+    out.push(e)
   }
   return out
 }
