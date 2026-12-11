@@ -538,7 +538,7 @@ tests:
 #     would otherwise win over the DB_* parts)
 # Build-time only (set as image build args, not here): VITE_APP_NAME,
 #   VITE_FEATURE_POWERED_BY_ATLAS, VITE_FEATURE_ANIMATED_LOGO,
-#   VITE_FEATURE_RAG_CITATIONS, VITE_WELCOME_MESSAGE
+#   VITE_FEATURE_RAG_CITATIONS, VITE_FEATURE_RETRO_THEMES, VITE_WELCOME_MESSAGE
 env:
   # --- Core -----------------------------------------------------------------
   ENVIRONMENT: "production"
@@ -666,6 +666,9 @@ env:
   # SPLASH_CONFIG_FILE: "splash-config.json"
   # SPLASH_SCREEN_FILE: "splash-screen.md"
   FEATURE_FOLLOWUP_SUGGESTIONS_ENABLED: "false"
+  # Retro theme gallery (the image must be built with VITE_FEATURE_RETRO_THEMES).
+  FEATURE_RETRO_THEMES_ENABLED: "false"
+  # ATLAS_ALLOWED_THEMES: "light,dark"
   FEATURE_FILE_CONTENT_EXTRACTION_ENABLED: "false"
   # PDF_EXTRACTOR_CLIENT_ID: ""
   MAX_FILE_UPLOAD_SIZE_MB: "250"
