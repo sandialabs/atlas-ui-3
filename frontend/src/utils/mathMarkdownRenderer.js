@@ -113,6 +113,12 @@ const mathMarked = new Marked(MARKDOWN_BASE_OPTIONS)
 mathMarked.use({ renderer: MARKDOWN_RENDERER_OVERRIDES })
 mathMarked.use({
   renderer: {
+    // The shared link renderer inserts the label's raw text; render the
+    // label's inline tokens instead so math (and emphasis) in link text works.
+    link(token) {
+      if (!token || typeof token !== 'object' || !Array.isArray(token.tokens)) return false
+      return MARKDOWN_RENDERER_OVERRIDES.link.call(this, { ...token, text: this.parser.parseInline(token.tokens) })
+    },
     // ```latex / ```tex / ```math fences render as display math; any other
     // fence falls through to the shared code-block renderer.
     code(token) {

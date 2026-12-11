@@ -271,32 +271,39 @@ export function createMathExtension(renderMath) {
 // only a trailing, unterminated display-math block is held back.
 export function trimUnterminatedDisplayMath(content) {
   if (typeof content !== 'string' || !content) return content
-  const lines = content.split('\n')
   let inFence = null
   let offset = 0
-  let lastOpen = -1
-  for (const line of lines) {
+  // Walk line by line so a complete block is skipped as a whole: its closing
+  // `$$` line also matches BLOCK_OPEN and must not be mistaken for an opener.
+  while (offset < content.length) {
+    const nl = content.indexOf('\n', offset)
+    const next = nl < 0 ? content.length : nl + 1
+    const line = content.slice(offset, nl < 0 ? content.length : nl)
     const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)
     if (fence) {
       const marker = fence[1]
       if (!inFence) inFence = marker
       else if (marker[0] === inFence[0] && marker.length >= inFence.length) inFence = null
     } else if (!inFence && BLOCK_OPEN.test(line)) {
-      lastOpen = offset
+      const rest = content.slice(offset)
+      const block = scanBlockMath(rest)
+      if (block) {
+        offset += block.raw.length
+        continue
+      }
+      if (isPendingDisplayBlock(rest, line)) return content.slice(0, offset)
     }
-    offset += line.length + 1
+    offset = next
   }
-  if (lastOpen < 0 || inFence) return content
-  const tail = content.slice(lastOpen)
-  if (scanBlockMath(tail)) return content
-  // An opener whose closer is on the same line but followed by prose (e.g.
-  // "$$x$$ is the answer") is inline math, not a pending block.
-  const firstLine = tail.split('\n')[0]
+  return content
+}
+
+// An opener with no closer yet is pending unless its closer is on the same
+// line followed by prose ("$$x$$ is the answer" is inline math) or a blank
+// line follows it (a stray delimiter, shown as the literal text it will stay).
+function isPendingDisplayBlock(rest, firstLine) {
   const opener = BLOCK_OPEN.exec(firstLine)[1]
   const closer = opener === '$$' ? '$$' : '\\]'
-  if (findCloser(firstLine, firstLine.indexOf(opener) + opener.length, closer) >= 0) return content
-  // A blank line after the opener means it was a stray delimiter, not a block
-  // still being written: show it as the literal text it will end up as.
-  if (BLANK_LINE.test(tail)) return content
-  return content.slice(0, lastOpen)
+  if (findCloser(firstLine, firstLine.indexOf(opener) + opener.length, closer) >= 0) return false
+  return !BLANK_LINE.test(rest)
 }

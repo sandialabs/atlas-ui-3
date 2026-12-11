@@ -152,6 +152,16 @@ describe('D3: currency and shell variables stay prose', () => {
     expect(visibleText(host)).toContain('cost $3')
   })
 
+  it('renders math inside link labels', () => {
+    const host = render('[Evaluate $x^2$ and **this**](https://example.com/a?b=1&c=2) then <https://example.com>')
+    const links = host.querySelectorAll('a')
+    expect(links).toHaveLength(2)
+    expect(texOf(links[0])).toEqual(['x^2'])
+    expect(links[0].querySelector('strong').textContent).toBe('this')
+    expect(links[0].getAttribute('target')).toBe('_blank')
+    expect(links[1].textContent).toBe('https://example.com')
+  })
+
   it('renders math next to currency without swallowing the price', () => {
     const host = render('It costs $5, while $x^2$ is math.')
     expect(texOf(host)).toEqual(['x^2'])
@@ -407,6 +417,16 @@ describe('D9: memoization and streaming', () => {
     expect(trimUnterminatedDisplayMath('$$x$$ is the answer')).toBe('$$x$$ is the answer')
     expect(trimUnterminatedDisplayMath('$$\nstray\n\nNext paragraph')).toBe('$$\nstray\n\nNext paragraph')
     expect(trimUnterminatedDisplayMath('A\n\n$$\nx')).toBe('A\n\n')
+  })
+
+  it('does not mistake the closing $$ of a finished block for a pending opener', () => {
+    const done = 'Here:\n\n$$\nx=1\n$$\nWe can conclude'
+    expect(trimUnterminatedDisplayMath(done)).toBe(done)
+    const host = render(done, { streaming: true })
+    expect(texOf(host)).toEqual(['x=1'])
+    expect(host.textContent).toContain('We can conclude')
+    // A finished block followed by a new pending one trims only the new one.
+    expect(trimUnterminatedDisplayMath('$$\na\n$$\n\nText\n\n\\[\nb')).toBe('$$\na\n$$\n\nText\n\n')
   })
 
   it('does not trim when the message is complete', () => {
