@@ -1,0 +1,136 @@
+{{- if .Values.postgresql.enabled }}
+{{- $name := include "atlas.postgresql.fullname" . -}}
+{{- $pg := .Values.postgresql -}}
+{{- $secretName := $pg.auth.existingSecret | default (include "atlas.secretName" .) -}}
+{{- $secretKey := ternary $pg.auth.existingSecretPasswordKey "POSTGRES_PASSWORD" (ne $pg.auth.existingSecret "") -}}
+# Single-instance PostgreSQL for chat history, workspaces and prompt
+# libraries. Use externalDatabase for a managed/replicated production database.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "database") | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "atlas.selectorLabels" (dict "ctx" . "component" "database") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "atlas.labels" (dict "ctx" . "component" "database") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      {{- with include "atlas.imagePullSecrets" . | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      securityContext:
+        {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" $pg.podSecurityContext) | nindent 8 }}
+      containers:
+        - name: postgresql
+          image: {{ include "atlas.imageRef" (dict "image" $pg.image "defaultTag" "16-alpine") | quote }}
+          imagePullPolicy: {{ $pg.image.pullPolicy }}
+          args: ["-c", "max_connections={{ $pg.maxConnections }}"]
+          env:
+            - name: POSTGRES_USER
+              value: {{ $pg.auth.username | quote }}
+            - name: POSTGRES_DB
+              value: {{ $pg.auth.database | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $secretKey }}
+            # A subdirectory: the volume root may hold lost+found.
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgresql
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ $pg.auth.username | quote }}, "-d", {{ $pg.auth.database | quote }}, "-h", "127.0.0.1"]
+            periodSeconds: 5
+          # First boot (initdb) or crash recovery on slow storage can take
+          # minutes; liveness must not kill it half way.
+          startupProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ $pg.auth.username | quote }}, "-d", {{ $pg.auth.database | quote }}, "-h", "127.0.0.1"]
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", {{ $pg.auth.username | quote }}, "-d", {{ $pg.auth.database | quote }}, "-h", "127.0.0.1"]
+            periodSeconds: 20
+          {{- with $pg.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $pg.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        {{- if not $pg.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with $pg.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pg.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $pg.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if $pg.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "atlas.selectorLabels" (dict "ctx" . "component" "database") | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml $pg.persistence.accessModes | nindent 10 }}
+        {{- with $pg.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $pg.persistence.size }}
+  {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "database") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "atlas.selectorLabels" (dict "ctx" . "component" "database") | nindent 4 }}
+  ports:
+    - name: postgresql
+      port: {{ $pg.service.port }}
+      targetPort: postgresql
+{{- end }}

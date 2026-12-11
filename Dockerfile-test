@@ -75,6 +75,9 @@ COPY scripts/ ./scripts/
 # Migration scripts: atlas/tests/test_schema_migration.py upgrades real databases with them.
 COPY alembic.ini ./
 COPY alembic/ ./alembic/
+# Helm chart: atlas/tests/test_helm_chart_sync.py checks values.yaml and the
+# chart's config files against AppSettings and the config models.
+COPY deploy/helm/ ./deploy/helm/
 
 # Workflow files are only read at test runtime, so copy them after the heavy
 # dependency installs: a workflow edit then only invalidates this layer instead

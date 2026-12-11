@@ -1,0 +1,100 @@
+# Multi-replica production layout: three ATLAS replicas on a managed
+# PostgreSQL, a managed Redis and S3, OIDC login, behind an ingress with TLS.
+# Secrets come from a Secret you manage (External Secrets, Sealed Secrets,
+# Vault, ...), never from this file.
+#
+#   kubectl -n atlas create secret generic atlas-credentials \
+#     --from-literal=CHAT_HISTORY_DB_URL='postgresql://atlas:<pw>@db.example.com:5432/atlas_chat_history' \
+#     --from-literal=REDIS_URL='rediss://:<pw>@redis.example.com:6380/0' \
+#     --from-literal=MCP_TOKEN_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+#     --from-literal=CAPABILITY_TOKEN_SECRET="$(openssl rand -hex 32)" \
+#     --from-literal=OIDC_SESSION_SECRET="$(openssl rand -hex 32)" \
+#     --from-literal=OIDC_CLIENT_SECRET='<from your IdP>' \
+#     --from-literal=OPENAI_API_KEY='<key>' \
+#     --from-literal=S3_ACCESS_KEY='<key>' --from-literal=S3_SECRET_KEY='<secret>'
+#   helm upgrade --install atlas deploy/helm -n atlas -f deploy/helm/examples/values-production.yaml
+
+replicaCount: 3
+
+image:
+  repository: registry.example.com/atlas/atlas-ui-3
+  # Three OIDC replicas share login sessions through Redis, which needs
+  # ATLAS 0.17.0 or later (the chart refuses an older release tag here).
+  tag: "0.17.0"
+
+publicUrl: https://atlas.example.com
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "250m"
+  hosts:
+    - host: atlas.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: atlas-tls
+      hosts:
+        - atlas.example.com
+
+postgresql:
+  enabled: false
+externalDatabase:
+  existingSecret: atlas-credentials
+  existingSecretKey: CHAT_HISTORY_DB_URL
+
+redis:
+  enabled: false
+externalRedis:
+  existingSecret: atlas-credentials
+  existingSecretKey: REDIS_URL
+
+secrets:
+  existingSecret: atlas-credentials
+  existingSecretKeys:
+    - MCP_TOKEN_ENCRYPTION_KEY
+    - CAPABILITY_TOKEN_SECRET
+    - OIDC_SESSION_SECRET
+    - OIDC_CLIENT_SECRET
+    - OPENAI_API_KEY
+    - S3_ACCESS_KEY
+    - S3_SECRET_KEY
+  generate: false
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: atlas
+        app.kubernetes.io/component: api
+
+networkPolicy:
+  enabled: true
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx
+
+env:
+  # OIDC instead of header auth
+  FEATURE_PROXY_SECRET_ENABLED: "false"
+  # No identity header from clients: every request must carry an OIDC session.
+  FEATURE_HEADER_AUTH_ENABLED: "false"
+  FEATURE_OIDC_AUTH_ENABLED: "true"
+  OIDC_ISSUER: "https://idp.example.com/realms/atlas"
+  OIDC_CLIENT_ID: "atlas"
+  ADMIN_GROUP: "atlas-admins"
+  FEATURE_WORKSPACES_ENABLED: "true"
+  FEATURE_AGENT_MODE_AVAILABLE: "true"
+  # Real object storage
+  USE_MOCK_S3: "false"
+  S3_ENDPOINT: "https://s3.example.com"
+  S3_BUCKET_NAME: "atlas-files"
+  S3_REGION: "us-east-1"
+  S3_USE_SSL: "true"

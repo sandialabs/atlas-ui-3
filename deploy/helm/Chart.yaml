@@ -1,0 +1,22 @@
+apiVersion: v2
+name: atlas
+description: >-
+  ATLAS: a chat interface for large language models with MCP tools, RAG and an
+  agent loop. Deploys the ATLAS API (which also serves the web UI) with
+  optional bundled PostgreSQL and Redis for multi-replica operation.
+type: application
+# Chart version: bump on every change to this chart (SemVer).
+version: 0.1.0
+# The ATLAS release this chart was written against (atlas/version.py).
+# image.tag defaults to this value.
+appVersion: "0.16.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/sandialabs/atlas-ui-3
+sources:
+  - https://github.com/sandialabs/atlas-ui-3
+keywords:
+  - atlas
+  - llm
+  - chat
+  - mcp
+  - rag

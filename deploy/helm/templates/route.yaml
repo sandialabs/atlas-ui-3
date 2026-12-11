@@ -1,0 +1,28 @@
+{{- if .Values.openshift.route.enabled -}}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "atlas.fullname" . }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "api") | nindent 4 }}
+  {{- with .Values.openshift.route.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.openshift.route.host }}
+  host: {{ . | quote }}
+  {{- end }}
+  path: {{ .Values.openshift.route.path }}
+  to:
+    kind: Service
+    name: {{ ternary (include "atlas.nginx.fullname" .) (include "atlas.fullname" .) .Values.nginx.enabled }}
+    weight: 100
+  port:
+    targetPort: http
+  {{- with .Values.openshift.route.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  wildcardPolicy: None
+{{- end }}

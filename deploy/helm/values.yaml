@@ -1,0 +1,834 @@
+# Default values for the ATLAS Helm chart.
+#
+# Start here:
+#   1. image.repository / image.tag      -- where your ATLAS image lives
+#   2. publicUrl + ingress (or openshift.route)
+#   3. Authentication: env.FEATURE_PROXY_SECRET_ENABLED (header auth behind an
+#      authenticating proxy, the default) or env.FEATURE_OIDC_AUTH_ENABLED
+#   4. Models: files/config/llmconfig.yml (+ API keys under secrets.values)
+#   5. Shared state: postgresql / redis (bundled) or externalDatabase /
+#      externalRedis, and S3 (env.USE_MOCK_S3=false + env.S3_*)
+#
+# Every ATLAS setting is an environment variable. All of them are listed under
+# `env` (secrets under `secrets.values`), with the long-form documentation in
+# the repository's .env.example and docs/admin/. See README.md in this
+# directory for worked examples.
+
+# -- Number of ATLAS API replicas. More than one requires shared state:
+# PostgreSQL (postgresql.enabled or externalDatabase), Redis (redis.enabled or
+# externalRedis) and real S3 (env.USE_MOCK_S3=false). The chart refuses to
+# render a multi-replica deployment without them.
+replicaCount: 1
+
+image:
+  # -- Required. ATLAS image (built from the repository Dockerfile or
+  # Dockerfile.hardened, e.g. quay.io/<namespace>/atlas-ui-3). The chart
+  # refuses to render without it rather than deploy an image that cannot pull.
+  repository: ""
+  # -- Defaults to the chart appVersion.
+  tag: ""
+  # -- Optional digest (sha256:...); pins the image and wins over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# -- Image pull secrets, as names ("my-secret") or objects ({name: my-secret}).
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# -- Labels added to every resource.
+commonLabels: {}
+
+# -- Public base URL users reach ATLAS at (https://atlas.example.com). Used to
+# derive BACKEND_PUBLIC_URL and, with OIDC enabled, OIDC_REDIRECT_URI and
+# OIDC_POST_LOGOUT_REDIRECT_URI (an explicit value under `env` wins). When
+# empty, it is derived from the first ingress host or the OpenShift route host.
+publicUrl: ""
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+  # ATLAS does not call the Kubernetes API.
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+# -- Pod security context for the ATLAS pods. The image runs as UID 10001 and
+# does not need a fixed UID. fsGroup makes persistence claims writable; it is
+# dropped when openshift.enabled is true (the restricted-v2 SCC assigns one).
+podSecurityContext:
+  runAsNonRoot: true
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+# -- Container security context for the ATLAS (and migrate) containers.
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 2Gi
+
+# -- Rollout: never drop below the requested replicas; add one pod at a time.
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+
+revisionHistoryLimit: 5
+progressDeadlineSeconds: 900
+
+# -- Long enough for preStop plus uvicorn closing sockets and committing
+# interrupted turns (docs/admin/kubernetes-staging.md).
+terminationGracePeriodSeconds: 60
+# -- Seconds to keep serving after the pod is marked for deletion, while the
+# endpoint removal reaches the Service and ingress.
+preStopSleepSeconds: 10
+
+probes:
+  # -- Startup: the replica joins only once /api/health reports "healthy" and
+  # (when configured) chat history and the Redis session store answer.
+  # 5s x 36 = 3 minutes for MCP discovery and backend connections.
+  startup:
+    strict: true
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 36
+  # -- Readiness/liveness use the cheap heartbeat so a Redis or PostgreSQL
+  # blip degrades /api/health without pulling every replica.
+  readiness:
+    path: /api/heartbeat
+    periodSeconds: 5
+    timeoutSeconds: 3
+    failureThreshold: 2
+  liveness:
+    path: /api/heartbeat
+    periodSeconds: 20
+    timeoutSeconds: 5
+    failureThreshold: 3
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+priorityClassName: ""
+
+service:
+  type: ClusterIP
+  port: 8000
+  annotations: {}
+
+ingress:
+  enabled: false
+  # -- e.g. nginx, traefik, openshift-default
+  className: ""
+  # -- Long-lived WebSockets (/ws) need generous read timeouts at the proxy,
+  # for example for ingress-nginx:
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  #   nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  #   nginx.ingress.kubernetes.io/proxy-body-size: "250m"
+  annotations: {}
+  hosts:
+    - host: atlas.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: atlas-tls
+  #    hosts:
+  #      - atlas.example.com
+
+openshift:
+  # -- Drop the fixed UIDs of the bundled PostgreSQL/Redis pods so the
+  # restricted-v2 SCC can assign the project's range.
+  enabled: false
+  route:
+    # -- Create an OpenShift Route (instead of, or in addition to, an Ingress).
+    enabled: false
+    host: ""
+    path: /
+    annotations:
+      # WebSockets and long agent turns.
+      haproxy.router.openshift.io/timeout: 600s
+    tls:
+      termination: edge
+      insecureEdgeTerminationPolicy: Redirect
+  imageStream:
+    # -- Create an ImageStream that imports image.repository:tag and roll the
+    # Deployment when the imported image changes.
+    enabled: false
+    scheduled: true
+
+autoscaling:
+  # -- HorizontalPodAutoscaler. Requires the same shared state as replicaCount > 1.
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 75
+  targetMemoryUtilizationPercentage: ""
+
+podDisruptionBudget:
+  # -- Rendered only with more than one replica (or autoscaling).
+  enabled: true
+  maxUnavailable: 1
+
+networkPolicy:
+  # -- Restrict ingress to the ATLAS pods to the given sources (and keep the
+  # bundled PostgreSQL/Redis reachable only from ATLAS). Egress is not limited.
+  enabled: false
+  # -- Peers allowed to reach the ATLAS port, e.g. the ingress controller:
+  #   - namespaceSelector:
+  #       matchLabels:
+  #         kubernetes.io/metadata.name: ingress-nginx
+  ingressFrom: []
+
+# ---------------------------------------------------------------------------
+# Configuration files
+# ---------------------------------------------------------------------------
+# Mounted at APP_CONFIG_DIR (/app/config in the image). Any file not provided
+# falls back to the defaults packaged in the image (atlas/config/), so you only
+# ship what you change. The mount is read-only: the admin UI cannot edit these
+# files in the cluster; change them here and `helm upgrade` (pods roll
+# automatically when the content changes).
+config:
+  enabled: true
+  mountPath: /app/config
+  # -- Include the files under files/config/ in this chart (edit them in place).
+  useChartFiles: true
+  # -- Inline files, keyed by path relative to the config directory. They
+  # override chart files of the same name. Use --set-file to load from disk:
+  #   helm upgrade ... --set-file config.files.llmconfig\.yml=./llmconfig.yml
+  # Supported files: llmconfig.yml, mcp.json, rag-sources.json,
+  # compliance-levels.json, splash-config.json, splash-screen.md, help.md,
+  # help-config.json, messages.txt, domain-whitelist.json,
+  # file-extractors.json, hooks.json, personas/<name>.md
+  files: {}
+  # -- Mount this ConfigMap (keys are file names) instead of the chart's.
+  existingConfigMap: ""
+  # -- Optional key -> path mapping for existingConfigMap. ConfigMap keys cannot
+  # contain "/", so map persona files into the personas/ subdirectory:
+  #   - {key: llmconfig.yml, path: llmconfig.yml}
+  #   - {key: personas__analyst.md, path: personas/analyst.md}
+  # When empty, every key is mounted at the config root.
+  existingConfigMapItems: []
+
+# ---------------------------------------------------------------------------
+# Secrets
+# ---------------------------------------------------------------------------
+secrets:
+  # -- Secret environment variables, created in a chart-managed Secret.
+  # Prefer existingSecret for real deployments so values stay out of Helm.
+  values: {}
+    # OPENAI_API_KEY: ""
+    # ANTHROPIC_API_KEY: ""
+    # GOOGLE_API_KEY: ""
+    # GEMINI_API_KEY: ""
+    # OPENROUTER_API_KEY: ""
+    # CEREBRAS_API_KEY: ""
+    # GROQ_API_KEY: ""
+    # ELEVENLABS_API_KEY: ""
+    # MCP_TOKEN_ENCRYPTION_KEY: ""      # >= 32 chars; required (or secrets.generate)
+    # CAPABILITY_TOKEN_SECRET: ""       # >= 32 bytes; required for >1 replica
+    # PROXY_SECRET: ""                  # required when FEATURE_PROXY_SECRET_ENABLED
+    # OIDC_SESSION_SECRET: ""           # required when FEATURE_OIDC_AUTH_ENABLED
+    # OIDC_CLIENT_SECRET: ""
+    # OIDC_SESSION_ENCRYPTION_KEY: ""   # optional; derived from OIDC_SESSION_SECRET
+    # MCP_OAUTH_SESSION_SECRET: ""
+    # GLOBUS_CLIENT_SECRET: ""
+    # GLOBUS_SESSION_SECRET: ""
+    # AUTH_GROUP_CHECK_API_KEY: ""
+    # AGENT_RUNS_API_KEY: ""            # >= 32 chars
+    # ATLAS_RAG_BEARER_TOKEN: ""
+    # AUDIO_STT_API_KEY: ""
+    # AUDIO_TTS_API_KEY: ""
+    # PDF_EXTRACTOR_API_KEY: ""
+    # IMAGE_EXTRACTOR_API_KEY: ""
+    # OCR_EXTRACTOR_API_KEY: ""
+    # CAPTURE_USER_SALT: ""
+    # S3_ACCESS_KEY: ""
+    # S3_SECRET_KEY: ""
+  # -- Name of a Secret you manage (External Secrets, Sealed Secrets, Vault).
+  existingSecret: ""
+  # -- Keys of existingSecret to expose; each becomes the env var of the same
+  # name and wins over secrets.values / generated values.
+  existingSecretKeys: []
+    # - OPENAI_API_KEY
+    # - MCP_TOKEN_ENCRYPTION_KEY
+  # -- Off by default: supply every credential (secrets.values,
+  # existingSecret, extraEnv secretKeyRef or extraEnvFrom), and the chart
+  # fails the render naming whatever is missing.
+  # true: generate MCP_TOKEN_ENCRYPTION_KEY and CAPABILITY_TOKEN_SECRET (plus
+  # PROXY_SECRET / OIDC_SESSION_SECRET when their feature is on, and the
+  # bundled PostgreSQL / Redis passwords) when not supplied, and keep them
+  # across `helm upgrade` by reading the Secret back with `lookup`. Use it
+  # only with `helm install/upgrade` against the cluster: `helm template`
+  # and GitOps tools that render with it cannot read the Secret and would
+  # mint new keys on every sync, orphaning stored tokens and the database
+  # password. A key supplied by any source above is never generated.
+  generate: false
+  # -- An upgrade fails rather than generate values when the chart Secret
+  # cannot be read or is missing (deleted, client-side dry-run, no RBAC), so
+  # stored MCP tokens and database passwords are never silently replaced.
+  # Set true only for an upgrade of a release that never had a chart Secret.
+  allowGenerateOnUpgrade: false
+  # -- Env var names (after any extraEnvFrom prefix) that an extraEnvFrom
+  # secretRef provides, for the credential checks when
+  # the chart cannot read that Secret (helm template, Secret created later).
+  # A readable secretRef is checked directly and needs no entry here.
+  extraEnvFromKeys: []
+    # - PROXY_SECRET
+
+# ---------------------------------------------------------------------------
+# Chat history database (PostgreSQL)
+# ---------------------------------------------------------------------------
+# Bundled single-instance PostgreSQL. Fine for evaluation and small sites;
+# production should use a managed or replicated database with backups
+# (externalDatabase). Schema migrations run from every ATLAS pod's `migrate`
+# init container under a PostgreSQL advisory lock.
+postgresql:
+  enabled: true
+  image:
+    repository: docker.io/library/postgres
+    tag: "16-alpine"
+    digest: "sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea"
+    pullPolicy: IfNotPresent
+  auth:
+    username: atlas
+    database: atlas_chat_history
+    # -- Required unless existingSecret or secrets.generate=true (then it is
+    # generated once and kept across upgrades). Use only letters, digits and
+    # . _ ~ - (the render fails otherwise).
+    # password: <url-safe password>
+    # -- Use an existing Secret for the password instead.
+    existingSecret: ""
+    existingSecretPasswordKey: password
+  # -- Budget: replicas x (CHAT_HISTORY_DB_POOL_SIZE + CHAT_HISTORY_DB_MAX_OVERFLOW),
+  # plus a surge replica, a migration connection per starting pod, and admin sessions.
+  maxConnections: 100
+  service:
+    port: 5432
+  persistence:
+    enabled: true
+    size: 8Gi
+    storageClass: ""
+    accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+  # -- UID/GID of the postgres user in the alpine image; dropped when
+  # openshift.enabled is true.
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -- An existing PostgreSQL (used when postgresql.enabled is false).
+externalDatabase:
+  # -- Full SQLAlchemy URL, e.g. postgresql://atlas:<password>@db.example.com:5432/atlas_chat_history
+  # Stored in the chart Secret. Prefer existingSecret.
+  url: ""
+  existingSecret: ""
+  existingSecretKey: CHAT_HISTORY_DB_URL
+
+migrations:
+  # -- Run `alembic upgrade head` (under an advisory lock) in an init container
+  # before each ATLAS pod starts. Applies to PostgreSQL only.
+  enabled: true
+  waitSeconds: 300
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+
+# ---------------------------------------------------------------------------
+# Session store / run coordination (Redis)
+# ---------------------------------------------------------------------------
+# Bundled single-instance Redis without persistence. Losing it costs resumable
+# session state; an outage longer than RUN_LEASE_SECONDS also cancels
+# in-flight runs (docs/admin/session-store.md). Keep maxmemory unset
+# (noeviction): evicting a run's claim record cancels the run.
+redis:
+  enabled: true
+  image:
+    repository: docker.io/library/redis
+    tag: "7-alpine"
+    digest: "sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f"
+    pullPolicy: IfNotPresent
+  auth:
+    # -- Required unless existingSecret or secrets.generate=true (then it is
+    # generated once and kept across upgrades). Use only letters, digits and
+    # . _ ~ - (the render fails otherwise).
+    # password: <url-safe password>
+    existingSecret: ""
+    existingSecretPasswordKey: password
+  # -- Budget: replicas x REDIS_MAX_CONNECTIONS (+ one surge replica).
+  maxClients: 1000
+  service:
+    port: 6379
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# -- An existing Redis (used when redis.enabled is false).
+externalRedis:
+  # -- e.g. redis://:<password>@redis.example.com:6379/0 or rediss://... for TLS.
+  url: ""
+  existingSecret: ""
+  existingSecretKey: REDIS_URL
+
+# ---------------------------------------------------------------------------
+# Writable paths of the ATLAS pods
+# ---------------------------------------------------------------------------
+# emptyDir by default (per pod, lost on reschedule). Durable or shared data
+# belongs in PostgreSQL, Redis or S3 (AGENTS.md "Horizontal Scaling"). Enable a
+# claim only where you need the files to survive restarts.
+persistence:
+  # -- /data: MCP per-user OAuth tokens (MCP_TOKEN_STORAGE_DIR) and the
+  # DuckDB fallback used when no PostgreSQL is configured. Survives restarts
+  # with a claim, but do NOT share one claim between replicas: the token store
+  # caches per process and rewrites its file, so replicas would overwrite each
+  # other's tokens. With several replicas, users may re-authorize MCP servers
+  # per replica.
+  data:
+    enabled: false
+    mountPath: /data
+    existingClaim: ""
+    size: 1Gi
+    storageClass: ""
+    accessModes: ["ReadWriteOnce"]
+    annotations: {}
+  # -- /app/runtime: user feedback (RUNTIME_FEEDBACK_DIR), runtime logs. Feedback
+  # files are written once per submission, so a ReadWriteMany claim can collect
+  # them from every replica.
+  runtime:
+    enabled: false
+    mountPath: /app/runtime
+    existingClaim: ""
+    size: 1Gi
+    storageClass: ""
+    accessModes: ["ReadWriteOnce"]
+    annotations: {}
+  # -- /app/logs: application and audit logs (APP_LOG_DIR). The app also logs
+  # to stdout; collect those with your cluster's log pipeline.
+  logs:
+    enabled: false
+    mountPath: /app/logs
+    existingClaim: ""
+    size: 5Gi
+    storageClass: ""
+    accessModes: ["ReadWriteOnce"]
+    annotations: {}
+  # -- Size limit of each emptyDir used when a claim is not enabled (and of /tmp).
+  emptyDirSizeLimit: 1Gi
+
+# -- Extra volumes / mounts for the ATLAS and migrate containers (CA bundles,
+# OIDC private key, PPTX template, ...).
+extraVolumes: []
+extraVolumeMounts: []
+# -- Extra env entries in Kubernetes form (valueFrom, fieldRef, ...). They may
+# not set the settings the chart validates or manages (set those in `env`).
+extraEnv: []
+# -- Extra envFrom sources (configMapRef / secretRef). The chart's env
+# ConfigMap comes after them, so it wins for every key it sets.
+extraEnvFrom: []
+# -- Extra init containers / sidecars.
+extraInitContainers: []
+extraContainers: []
+
+# ---------------------------------------------------------------------------
+# Optional nginx reverse proxy in front of ATLAS
+# ---------------------------------------------------------------------------
+# Most clusters do not need it: the ingress controller or OpenShift router
+# already proxies WebSockets. When enabled, the Ingress/Route targets nginx.
+nginx:
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: docker.io/nginxinc/nginx-unprivileged
+    tag: "1.29-alpine"
+    # Pinned like the other images; clear it to follow the tag.
+    digest: "sha256:0c79d56aee561a1d81c63f00eee5fb5fe29279560cdc55e91425133104c7fbe6"
+    pullPolicy: IfNotPresent
+  port: 8080
+  clientMaxBodySize: 250m
+  # -- Seconds a quiet WebSocket stays open.
+  proxyReadTimeout: 3600
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+
+# -- Pod for `helm test`: checks /api/heartbeat through the Service.
+tests:
+  enabled: true
+
+# ---------------------------------------------------------------------------
+# ATLAS settings (non-secret environment variables)
+# ---------------------------------------------------------------------------
+# Rendered into a ConfigMap. Values are strings; a key set to "" or null is
+# not rendered, so the application default applies. Commented keys show the
+# application default (or an example). Details for every variable are in
+# .env.example and docs/admin/.
+#
+# Set by the chart, not here:
+#   ATLAS_HOST, PORT                   -- 0.0.0.0 / service.port
+#   APP_CONFIG_DIR                     -- config.mountPath
+#   CHAT_HISTORY_DB_URL (+ DB_PASSWORD) -- postgresql / externalDatabase
+#   REDIS_URL, SESSION_REPOSITORY_TYPE -- redis / externalRedis
+#   BACKEND_PUBLIC_URL (and the OIDC redirect URIs when OIDC is on) -- publicUrl,
+#     unless set below
+#   DB_DRIVER, DB_HOST, DB_PORT, DB_NAME, DB_USER -- not used; the chart always
+#     passes a full CHAT_HISTORY_DB_URL (the image sets a DuckDB default that
+#     would otherwise win over the DB_* parts)
+# Build-time only (set as image build args, not here): VITE_APP_NAME,
+#   VITE_FEATURE_POWERED_BY_ATLAS, VITE_FEATURE_ANIMATED_LOGO,
+#   VITE_FEATURE_RAG_CITATIONS, VITE_WELCOME_MESSAGE
+env:
+  # --- Core -----------------------------------------------------------------
+  ENVIRONMENT: "production"
+  APP_NAME: "ATLAS"
+  LOG_LEVEL: "INFO"
+  # Never in a cluster: debug mode skips authentication.
+  # DEBUG_MODE: "false"
+  # ALLOW_DEBUG_NON_LOOPBACK: "false"
+  # ALLOW_DEBUG_PRODUCTION: "false"
+  # SKIP_AUTHORIZATION_CHECKS: "false"
+  # TEST_USER: "test@test.com"
+  # ADMIN_TEST_USER: "admin@example.com"
+  # APP_LOG_DIR: "/app/logs"
+  # RUNTIME_FEEDBACK_DIR: "/app/runtime/feedback"
+  # Per-pod MCP OAuth token store; must be writable (not the read-only config mount).
+  MCP_TOKEN_STORAGE_DIR: "/data/tokens"
+  # Libraries that write to $HOME must not depend on the image's UID (OpenShift
+  # runs the container under an arbitrary UID).
+  HOME: "/tmp"
+  WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS: "30"
+  BANNER_ENABLED: "true"
+
+  # --- Authentication and authorization (docs/admin/authentication.md) --------
+  # Header auth: a trusted, authenticating reverse proxy sets AUTH_USER_HEADER
+  # and proves itself with PROXY_SECRET in PROXY_SECRET_HEADER. With the
+  # feature on and no secret, every request is rejected (fail closed).
+  FEATURE_PROXY_SECRET_ENABLED: "true"
+  # Accept the identity header at all. With the proxy secret off, any client
+  # could claim any identity by sending the header: with OIDC on the chart
+  # sets this to "false" (unless set here); with OIDC off the render fails
+  # until you set it to "true" yourself, and then requires networkPolicy
+  # (enabled, ingressFrom = your header-stripping proxy) and no bundled nginx.
+  # FEATURE_HEADER_AUTH_ENABLED: "true"
+  # AUTH_USER_HEADER: "X-User-Email"
+  # AUTH_USER_HEADER_TYPE: "email-string"
+  # PROXY_SECRET_HEADER: "X-Proxy-Secret"
+  # AUTH_REDIRECT_URL: "/auth"
+  # AUTH_AWS_EXPECTED_ALB_ARN: ""
+  # AUTH_AWS_REGION: "us-east-1"
+  # Admins and groups
+  # ADMIN_USERS: "alice@example.org,bob@example.org"
+  # ADMIN_GROUP: "admin"
+  # AUTH_STATIC_GROUPS: "admin:alice@example.org;mcp_advanced:alice@example.org"
+  # AUTH_GROUP_CHECK_URL: "https://authz.example.org/api/check"
+  # WebSocket origin check
+  # FEATURE_WEBSOCKET_ORIGIN_CHECK_ENABLED: "true"
+  # WEBSOCKET_ALLOWED_ORIGINS: "atlas.example.com"
+  # Token forwarding to MCP servers
+  # FEATURE_WORMHOLE_ENABLED: "false"
+  # WORMHOLE_SUBTOKEN_HEADER: "x-subtoken"
+  # WORMHOLE_FORWARD_HEADER: "X-Token"
+  # Email domain allowlist (domain-whitelist.json)
+  FEATURE_DOMAIN_WHITELIST_ENABLED: "false"
+
+  # OIDC login handled by ATLAS itself (docs/admin/oidc.md). Redirect URIs
+  # default to <publicUrl>/auth/oidc/callback and <publicUrl>/.
+  FEATURE_OIDC_AUTH_ENABLED: "false"
+  # OIDC_ISSUER: "https://idp.example.com/realms/atlas"
+  # OIDC_CLIENT_ID: "atlas"
+  # OIDC_CLIENT_AUTH_METHOD: "client_secret_basic"
+  # OIDC_SCOPES: "openid profile email"
+  # OIDC_USERNAME_CLAIM: "email"
+  # OIDC_SESSION_MAX_AGE_SECONDS: "28800"
+  # Where login sessions live: auto = shared Redis whenever the chart wires
+  # Redis (SESSION_REPOSITORY_TYPE=redis), else in-process. "memory" is one
+  # replica only; the chart refuses it for a scaled render.
+  # OIDC_SESSION_STORE: "auto"
+  # OIDC_COOKIE_SECURE: "true"
+  # OIDC_REDIRECT_URI: "https://atlas.example.com/auth/oidc/callback"
+  # OIDC_POST_LOGOUT_REDIRECT_URI: "https://atlas.example.com/"
+  # private_key_jwt client auth (mount the key with extraVolumes)
+  # OIDC_PRIVATE_KEY_PATH: "/etc/atlas/oidc/client-key.pem"
+  # OIDC_PRIVATE_KEY_ID: "key-1"
+  # OIDC_PRIVATE_KEY_ALGORITHM: "RS256"
+  # Delegated tokens for LiteLLM gateways / MCP servers
+  FEATURE_OIDC_DELEGATION_ENABLED: "false"
+  # OIDC_DELEGATION_PROVIDER: "token_exchange"
+  # OIDC_DELEGATION_TOKEN_ENDPOINT: ""
+  # OIDC_DELEGATION_MIN_TTL_SECONDS: "60"
+  # Globus OAuth for ALCF endpoints
+  FEATURE_GLOBUS_AUTH_ENABLED: "false"
+  # GLOBUS_CLIENT_ID: ""
+  # GLOBUS_REDIRECT_URI: "https://atlas.example.com/auth/globus/callback"
+  # GLOBUS_SCOPES: ""
+
+  # --- Public URLs -------------------------------------------------------------
+  # BACKEND_PUBLIC_URL: "https://atlas.example.com"
+  # MCP_OAUTH_REDIRECT_BASE_URL: "https://atlas.example.com"
+  # CHATUI_BACKEND_BASE_URL: "http://127.0.0.1:8000"
+
+  # --- Security headers and rate limiting ------------------------------------
+  SECURITY_CSP_VALUE: "default-src 'self'; img-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'self'"
+  # SECURITY_CSP_ENABLED: "true"
+  # SECURITY_XFO_ENABLED: "true"
+  # SECURITY_XFO_VALUE: "SAMEORIGIN"
+  # SECURITY_NOSNIFF_ENABLED: "true"
+  # SECURITY_REFERRER_POLICY_ENABLED: "true"
+  # SECURITY_REFERRER_POLICY_VALUE: "no-referrer"
+  # RATE_LIMIT_RPM: "600"
+  # RATE_LIMIT_WINDOW_SECONDS: "60"
+  # RATE_LIMIT_PER_PATH: "false"
+  # CAPABILITY_TOKEN_TTL_SECONDS: "3600"
+
+  # --- Logging and telemetry --------------------------------------------------
+  FEATURE_METRICS_LOGGING_ENABLED: "false"
+  FEATURE_SUPPRESS_LITELLM_LOGGING: "true"
+  # ATLAS_LOG_TOOL_OUTPUTS: "false"
+  # OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+  # OTEL_SERVICE_NAME: "atlas-ui-3-backend"
+  # OTEL_SERVICE_VERSION: ""
+
+  # --- Features ---------------------------------------------------------------
+  FEATURE_TOOLS_ENABLED: "true"
+  FEATURE_MARKETPLACE_ENABLED: "true"
+  FEATURE_FILES_PANEL_ENABLED: "true"
+  FEATURE_CHAT_HISTORY_ENABLED: "true"
+  # Workspaces and prompt libraries are stored in the chat-history database.
+  FEATURE_WORKSPACES_ENABLED: "false"
+  FEATURE_CUSTOM_PROMPTS_ENABLED: "false"
+  FEATURE_PROMPT_LIBRARY_ENABLED: "false"
+  # PROMPT_LIBRARY_MEMBERSHIP_CACHE_SECONDS: "30"
+  # PROMPT_LIBRARY_MAX_PROMPTS_PER_OWNER: "1000"
+  # PROMPT_LIBRARY_MAX_VERSIONS_PER_PROMPT: "1000"
+  FEATURE_SPLASH_SCREEN_ENABLED: "false"
+  # SPLASH_CONFIG_FILE: "splash-config.json"
+  # SPLASH_SCREEN_FILE: "splash-screen.md"
+  FEATURE_FOLLOWUP_SUGGESTIONS_ENABLED: "false"
+  FEATURE_FILE_CONTENT_EXTRACTION_ENABLED: "false"
+  # PDF_EXTRACTOR_CLIENT_ID: ""
+  MAX_FILE_UPLOAD_SIZE_MB: "250"
+  FEATURE_FINETUNE_CAPTURE_ENABLED: "false"
+  # RUNTIME_CAPTURE_DIR: ""
+  # Help page: "local" (help.md) or a remote document.
+  # HELP_CONFIG_FILE: "help.md"
+  # HELP_DISPLAY_MODE: "local"
+  # HELP_CONTENT_URL: "https://docs.example.org/atlas/help.md"
+  # HELP_ALLOWED_HOSTS: "docs.example.org"
+  # HELP_REMOTE_CACHE_TTL_SECONDS: "300"
+  # HELP_REMOTE_TIMEOUT_SECONDS: "10.0"
+  # HELP_REMOTE_MAX_BYTES: "1048576"
+  # HELP_REMOTE_MAX_IMAGE_BYTES: "5242880"
+  # Time stamp on user messages
+  # TIME_INJECTION_ENABLED: "true"
+  # SYSTEM_PROMPT_TIMEZONE: "UTC"
+  # SYSTEM_PROMPT_TIME_REFRESH_MINUTES: "5"
+
+  # --- Compliance levels (compliance-levels.json, docs/admin/compliance.md) --
+  FEATURE_COMPLIANCE_LEVELS_ENABLED: "false"
+  FEATURE_COMPLIANCE_LEVEL_REQUIRED: "false"
+  # COMPLIANCE_DEFAULT_LEVEL: ""
+
+  # --- RAG (rag-sources.json) ---------------------------------------------------
+  FEATURE_RAG_ENABLED: "false"
+  FEATURE_ATLAS_RAG_TOOLS_ENABLED: "false"
+  FEATURE_ATLAS_SEARCH_WITH_OUTBOUND_TOOLS: "true"
+  # Referenced from rag-sources.json as ${ATLAS_RAG_URL}
+  # ATLAS_RAG_URL: "https://rag.example.com"
+
+  # --- LLM calls -----------------------------------------------------------------
+  # LLM_CONFIG_FILE: "llmconfig.yml"
+  # LLM_MAX_RETRIES: "5"
+  # LLM_RETRY_MAX_WAIT_SECONDS: "300"
+  # LLM_REQUEST_TIMEOUT_SECONDS: "120"
+  # LLM_HEALTH_CHECK_INTERVAL: "5"
+  # Context compaction
+  # FEATURE_CONTEXT_COMPACTION_ENABLED: "true"
+  # CONTEXT_AUTO_COMPACT_DEFAULT: "true"
+  # CONTEXT_COMPACTION_THRESHOLD_PERCENT: "80"
+  # CONTEXT_COMPACTION_TURN_INTERVAL: "0"
+  # CONTEXT_COMPACTION_KEEP_RECENT_PERCENT: "25"
+  # CONTEXT_COMPACTION_MAX_RETRIES: "2"
+  # CONTEXT_FALLBACK_WINDOW_TOKENS: "128000"
+
+  # --- Agent mode and runs ------------------------------------------------------
+  FEATURE_AGENT_MODE_AVAILABLE: "false"
+  AGENT_DEFAULT_ENABLED: "false"
+  AGENT_MAX_STEPS: "30"
+  AGENT_LOOP_STRATEGY: "agentic"
+  AGENT_SLEEP_MAX_SECONDS: "7200"
+  AGENT_SLEEP_MAX_TURN_SECONDS: "7200"
+  # TOOLS_MODE_MAX_EXTRA_ROUNDS: "3"
+  MAX_CONCURRENT_RUNS_PER_USER: "5"
+  MAX_RUN_WALL_CLOCK_SECONDS: "3600"
+  # Lease a replica holds on a running turn (Redis); see docs/admin/session-store.md.
+  # RUN_LEASE_SECONDS: "30"
+  TOOL_APPROVAL_TIMEOUT_SECONDS: "300"
+  REQUIRE_TOOL_APPROVAL_BY_DEFAULT: "false"
+  FORCE_TOOL_APPROVAL_GLOBALLY: "false"
+  # Programmatic agent runs (requires AGENT_RUNS_API_KEY in secrets)
+  FEATURE_AGENT_RUNS_API_ENABLED: "false"
+  # Sub-conversations (atlas_launch_subagent)
+  # FEATURE_ATLAS_LAUNCH_ENABLED: "false"
+  # ATLAS_LAUNCH_MAX_DEPTH: "2"
+  # ATLAS_LAUNCH_MAX_CHILDREN_PER_RUN: "3"
+
+  # --- MCP tools (mcp.json) ---------------------------------------------------------
+  # MCP_CONFIG_FILE: "mcp.json"
+  MCP_DISCOVERY_TIMEOUT: "30"
+  MCP_CALL_TIMEOUT: "120"
+  MCP_TASK_TIMEOUT: "10"
+  FEATURE_MCP_AUTO_RECONNECT_ENABLED: "false"
+  # MCP_RECONNECT_INTERVAL: "60"
+  # MCP_RECONNECT_MAX_INTERVAL: "300"
+  # MCP_RECONNECT_BACKOFF_MULTIPLIER: "2.0"
+  # MCP_HEALTH_CHECK_INTERVAL: "300"
+  # State of the session-state MCP demo server: "memory" or "redis".
+  MCP_STATE_BACKEND: "memory"
+  # MCP_REDIS_URL: "redis://redis.example.com:6379/1"
+  # MCP_USER_CLIENT_CACHE_MAX_ENTRIES: "1000"
+  # MCP_USER_CLIENT_CACHE_IDLE_TTL_SECONDS: "3600"
+  # MCP_USER_CLIENT_CACHE_SWEEP_INTERVAL_SECONDS: "300"
+  # MCP_USER_CLIENT_CACHE_IN_USE_WINDOW_SECONDS: "60"
+  # MCP_USER_CLIENT_CLOSE_TIMEOUT_SECONDS: "5.0"
+  # File transfer tools
+  # MCP_TRANSFER_BASE_DIR: ""
+  # MCP_TRANSFER_ALLOWED_DIRS: ""
+  # MCP_TRANSFER_MAX_BYTES: "10485760"
+  # MCP_TRANSFER_PREVIEW_LINES: "50"
+  # MCP_TRANSFER_PREVIEW_BYTES: "16384"
+  # MCP_TRANSFER_ALLOW_HIDDEN: "false"
+  # MCP_TRANSFER_ALLOW_ANY_PATH: "false"
+  # PPTX_TEMPLATE_PATH: ""
+
+  # --- Audio: dictation (STT) and read-aloud (TTS), docs/admin/audio-stt-tts.md
+  FEATURE_AUDIO_STT_ENABLED: "false"
+  # AUDIO_STT_PROVIDER: "openai_compatible"
+  # AUDIO_STT_BASE_URL: "http://speaches:8000/v1"
+  # AUDIO_STT_MODEL: "Systran/faster-whisper-large-v3"
+  # AUDIO_STT_SHOW_BUTTON_BY_DEFAULT: "true"
+  # AUDIO_STT_GROUPS: ""
+  # AUDIO_STT_ALLOWED_DATA_CLASSIFICATIONS: ""
+  # AUDIO_STT_TIMEOUT_SECONDS: "60"
+  # AUDIO_STT_MAX_AUDIO_BYTES: "26214400"
+  # AUDIO_STT_MAX_DURATION_SECONDS: "300"
+  FEATURE_AUDIO_TTS_ENABLED: "false"
+  # AUDIO_TTS_PROVIDER: "openai_compatible"
+  # AUDIO_TTS_BASE_URL: "http://speaches:8000/v1"
+  # AUDIO_TTS_MODEL: "speaches-ai/Kokoro-82M-v1.0-ONNX"
+  # AUDIO_TTS_VOICE: "af_heart"
+  # AUDIO_TTS_SHOW_BUTTON_BY_DEFAULT: "true"
+  # AUDIO_TTS_GROUPS: ""
+  # AUDIO_TTS_ALLOWED_DATA_CLASSIFICATIONS: ""
+  # AUDIO_TTS_RESPONSE_FORMAT: "mp3"
+  # AUDIO_TTS_INSTRUCTIONS: ""
+  # AUDIO_TTS_SPEED: ""
+  # AUDIO_TTS_TIMEOUT_SECONDS: "60"
+  # AUDIO_TTS_MAX_INPUT_CHARS: "4096"
+  # AUDIO_TTS_MAX_AUDIO_BYTES: "26214400"
+  # AUDIO_MAX_CONCURRENT_REQUESTS: "8"
+
+  # --- File storage (S3) ------------------------------------------------------
+  # The in-process mock keeps files in the pod: single replica only. Set
+  # USE_MOCK_S3=false and the S3_* settings (S3_ACCESS_KEY/S3_SECRET_KEY in
+  # secrets) for real object storage.
+  USE_MOCK_S3: "true"
+  # S3_ENDPOINT: "https://s3.example.com"
+  # S3_BUCKET_NAME: "atlas-files"
+  # S3_REGION: "us-east-1"
+  # S3_USE_SSL: "true"
+  # S3_TIMEOUT: "30"
+
+  # --- Session store tuning (used when Redis is configured) ---------------------
+  # SESSION_TTL_SECONDS: "86400"
+  # Each deployment sharing one Redis needs its own prefix; the chart sets the
+  # release fullname when this is unset.
+  # REDIS_KEY_PREFIX: "atlas"
+  REDIS_MAX_CONNECTIONS: "20"
+  REDIS_POOL_TIMEOUT: "5"
+  # REDIS_SOCKET_TIMEOUT: "5"
+  # REDIS_CONNECT_TIMEOUT: "5"
+  # REDIS_HEALTH_CHECK_INTERVAL: "30"
+  # REDIS_TLS_CA_CERTS: "/etc/ssl/certs/redis-ca.pem"
+
+  # --- Chat-history connection pool (per replica) ------------------------------
+  CHAT_HISTORY_DB_POOL_SIZE: "5"
+  CHAT_HISTORY_DB_MAX_OVERFLOW: "5"
+  CHAT_HISTORY_DB_POOL_TIMEOUT: "10"
+  CHAT_HISTORY_DB_POOL_PRE_PING: "true"
+  CHAT_HISTORY_DB_CONNECT_TIMEOUT: "10"
+  # CHAT_HISTORY_DB_POOL_RECYCLE: "1800"
+  # CHAT_HISTORY_DB_DISABLE_POOLING: "false"
+
+  # --- Config file names and prompt templates (relative to APP_CONFIG_DIR) -----
+  # RAG_SOURCES_CONFIG_FILE: "rag-sources.json"
+  # MESSAGES_CONFIG_FILE: "messages.txt"
+  # FILE_EXTRACTORS_CONFIG_FILE: "file-extractors.json"
+  # HOOKS_CONFIG_FILE: "hooks.json"
+  # PERSONAS_DIR: ""
+  # PROMPT_BASE_PATH: "config/prompts"
+  # SYSTEM_PROMPT_FILENAME: "system_prompt.md"
+  # TOOL_SYNTHESIS_PROMPT_FILENAME: "tool_synthesis_prompt.md"
+  # AGENT_REASON_PROMPT_FILENAME: "agent_reason_prompt.md"
+  # AGENT_OBSERVE_PROMPT_FILENAME: "agent_observe_prompt.md"

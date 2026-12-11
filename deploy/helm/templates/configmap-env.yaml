@@ -1,0 +1,51 @@
+{{- $env := dict -}}
+{{- range $key, $value := .Values.env -}}
+{{- if and (not (kindIs "invalid" $value)) (ne (toString $value) "") -}}
+{{- $_ := set $env $key (toString $value) -}}
+{{- end -}}
+{{- end -}}
+{{- /* Chart-managed settings. */ -}}
+{{- $_ := set $env "ATLAS_HOST" "0.0.0.0" -}}
+{{- $_ := set $env "PORT" (toString .Values.service.port) -}}
+{{- if or .Values.config.enabled .Values.config.existingConfigMap -}}
+{{- $_ := set $env "APP_CONFIG_DIR" .Values.config.mountPath -}}
+{{- end -}}
+{{- $publicUrl := include "atlas.publicUrl" . -}}
+{{- if $publicUrl -}}
+{{- if not (hasKey $env "BACKEND_PUBLIC_URL") -}}
+{{- $_ := set $env "BACKEND_PUBLIC_URL" $publicUrl -}}
+{{- end -}}
+{{- if include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED") -}}
+{{- if not (hasKey $env "OIDC_REDIRECT_URI") -}}
+{{- $_ := set $env "OIDC_REDIRECT_URI" (printf "%s/auth/oidc/callback" $publicUrl) -}}
+{{- end -}}
+{{- if not (hasKey $env "OIDC_POST_LOGOUT_REDIRECT_URI") -}}
+{{- $_ := set $env "OIDC_POST_LOGOUT_REDIRECT_URI" (printf "%s/" $publicUrl) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- /* The validated settings, written with the value the checks used (see
+atlas.guardedEnvKeys). */ -}}
+{{- range $key := list "FEATURE_PROXY_SECRET_ENABLED" "FEATURE_HEADER_AUTH_ENABLED" "FEATURE_OIDC_AUTH_ENABLED" "FEATURE_CHAT_HISTORY_ENABLED" "USE_MOCK_S3" -}}
+{{- $_ := set $env $key (ternary "true" "false" (eq (include "atlas.envTrue" (dict "ctx" $ "key" $key)) "true")) -}}
+{{- end -}}
+{{- if include "atlas.headerAuthDefaultOff" . -}}
+{{- $_ := set $env "FEATURE_HEADER_AUTH_ENABLED" "false" -}}
+{{- end -}}
+{{- $_ := set $env "OIDC_SESSION_STORE" (include "atlas.oidcSessionStore" .) -}}
+{{- if include "atlas.redis.enabled" . -}}
+{{- $_ := set $env "SESSION_REPOSITORY_TYPE" "redis" -}}
+{{- if not (hasKey $env "REDIS_KEY_PREFIX") -}}
+{{- $_ := set $env "REDIS_KEY_PREFIX" (printf "%s-%s" .Release.Namespace (include "atlas.fullname" .)) -}}
+{{- end -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "atlas.fullname" . }}-env
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "api") | nindent 4 }}
+data:
+  {{- range $key := keys $env | sortAlpha }}
+  {{ $key }}: {{ index $env $key | quote }}
+  {{- end }}
