@@ -47,7 +47,11 @@ describe('live canvas frames become a restorable artifact', () => {
     // A progress frame from another tool updates the panel only.
     handler({ type: 'canvas_content', content: 'not an artifact' })
 
-    expect(setCanvasContent).toHaveBeenCalledWith(script)
+    // The canvas write carries its identity so the canvas history (#1297)
+    // can tell a streaming update from a new document.
+    expect(setCanvasContent).toHaveBeenCalledWith(script, {
+      document: { invocationId: null, toolCallId: 'call_0', toolName: 'atlas_canvas' },
+    })
     expect(messages.filter(m => m.type === 'canvas_artifact')).toHaveLength(1)
     expect(messages.some(m => m.type === 'tool_call')).toBe(false)
     const artifact = messages[0]
@@ -124,7 +128,10 @@ describe('live canvas frames become a restorable artifact', () => {
       invocation_id: 'run-1:1:call_0', content: 'progress view',
     })
 
-    expect(setCanvasContent).toHaveBeenLastCalledWith('progress view')
+    // A panel-only preview, not a document.
+    expect(setCanvasContent).toHaveBeenLastCalledWith('progress view', {
+      panelId: 'run-1:1:call_0', toolName: 'demo_render',
+    })
     const artifacts = messages.filter(m => m.type === 'canvas_artifact')
     expect(artifacts.map(m => m.canvas_content)).toEqual(['doc'])
   })

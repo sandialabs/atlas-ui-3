@@ -3,6 +3,7 @@ import { useChat } from '../contexts/ChatContext'
 import { marked } from '../utils/markdownRenderer'
 import DOMPurify from 'dompurify'
 import { useState, useEffect, useRef } from 'react'
+import { canvasEntryLabel, selectedCanvasIndex } from '../utils/canvasHistory'
 import { copyTextToClipboard } from '../utils/clipboard'
 import { useCodeBlockCopy } from '../hooks/useCodeBlockCopy'
 
@@ -50,6 +51,49 @@ const processCanvasContent = (content) => {
 
 
 const MIN_WIDTH = 300;
+const NO_FILES = [];
+
+// What the panel shows: the selected entry of the conversation's canvas
+// history (issue #1297). A context without a history (older callers, tests
+// that mock the chat context) falls back to the latest-of-kind values.
+function useCanvasSelection(chat) {
+  const {
+    canvasHistory,
+    canvasContent: legacyContent,
+    customUIContent: legacyCustomUI,
+    canvasFiles: legacyFiles,
+    currentCanvasFileIndex: legacyFileIndex,
+    setCurrentCanvasFileIndex: legacySetFileIndex,
+    setCanvasEntryFileIndex,
+  } = chat;
+  if (!canvasHistory || !Array.isArray(canvasHistory.entries)) {
+    return {
+      entries: NO_FILES,
+      selectedIndex: -1,
+      entry: null,
+      canvasContent: legacyContent,
+      customUIContent: legacyCustomUI,
+      canvasFiles: legacyFiles,
+      currentCanvasFileIndex: legacyFileIndex,
+      setCurrentCanvasFileIndex: legacySetFileIndex,
+    };
+  }
+  const entries = canvasHistory.entries;
+  const selectedIndex = selectedCanvasIndex(canvasHistory);
+  const entry = selectedIndex >= 0 ? entries[selectedIndex] : null;
+  return {
+    entries,
+    selectedIndex,
+    entry,
+    canvasContent: entry?.kind === 'text' ? entry.text : '',
+    customUIContent: entry?.kind === 'custom_ui' ? entry.customUI : null,
+    canvasFiles: entry?.kind === 'files' ? entry.files : NO_FILES,
+    currentCanvasFileIndex: entry?.kind === 'files' ? (entry.fileIndex || 0) : 0,
+    setCurrentCanvasFileIndex: (index) => {
+      if (entry && setCanvasEntryFileIndex) setCanvasEntryFileIndex(entry.id, index);
+    },
+  };
+}
 
 const CanvasPanel = ({
   isOpen,
@@ -61,23 +105,29 @@ const CanvasPanel = ({
   onToggleSize,
   onToggleOrientation,
 }) => {
-  const { 
-    canvasContent, 
-    customUIContent, 
-    canvasFiles, 
-    currentCanvasFileIndex, 
+  const chat = useChat();
+  const { downloadFile, selectCanvasEntry, stepCanvasEntry, followLatestCanvas } = chat;
+  const {
+    entries: historyEntries,
+    selectedIndex: historyIndex,
+    entry: selectedEntry,
+    canvasContent,
+    customUIContent,
+    canvasFiles,
+    currentCanvasFileIndex,
     setCurrentCanvasFileIndex,
-    downloadFile 
-  } = useChat();
+  } = useCanvasSelection(chat);
+  const selectedEntryId = selectedEntry?.id ?? null;
+  const historyCount = historyEntries.length;
   const [isMobile, setIsMobile] = useState(false);
   const [width, setWidth] = useState(() => {
     if (window.innerWidth < 768) return window.innerWidth;
     return Math.max(400, Math.min(window.innerWidth * 0.5, window.innerWidth * 0.9));
   });
   const [isResizing, setIsResizing] = useState(false);
-  const [currentFileContent, setCurrentFileContent] = useState(null);
-  const [isLoadingFile, setIsLoadingFile] = useState(false);
-  const [fileError, setFileError] = useState(null);
+  const [currentFileContent, setCurrentFileContentState] = useState(null);
+  const [isLoadingFile, setIsLoadingFileState] = useState(false);
+  const [fileError, setFileErrorState] = useState(null);
   // Feedback state for the header Copy button: 'idle' | 'copied' | 'failed'.
   const [copyState, setCopyState] = useState('idle');
   const copyTimerRef = useRef(null);
@@ -113,7 +163,13 @@ const CanvasPanel = ({
       copyTimerRef.current = null;
     }
     setCopyState('idle');
-  }, [currentCanvasFileIndex, canvasFiles, canvasContent, customUIContent]);
+  }, [currentCanvasFileIndex, canvasFiles, canvasContent, customUIContent, selectedEntryId]);
+
+  // A hidden panel is not being read: the next output shows when it reopens,
+  // instead of an older entry the user had paged back to (issue #1297).
+  useEffect(() => {
+    if (!isOpen && followLatestCanvas) followLatestCanvas();
+  }, [isOpen, followLatestCanvas]);
 
   // Clear a pending feedback timeout on unmount so the state update never
   // fires on a dead component.
@@ -162,10 +218,19 @@ const CanvasPanel = ({
 
   // Load current file content when canvas files or index changes
   useEffect(() => {
+    // Paging through the history can start a new load before the previous one
+    // finished; a late result must not replace the entry now selected.
+    let cancelled = false;
+    const setCurrentFileContent = (value) => { if (!cancelled) setCurrentFileContentState(value); };
+    const setFileError = (value) => { if (!cancelled) setFileErrorState(value); };
+    const setIsLoadingFile = (value) => { if (!cancelled) setIsLoadingFileState(value); };
     const loadCurrentFile = async () => {
+      // A document or custom-UI entry has no file. Clear the loading flag
+      // too: a fetch cancelled by switching away never reaches its finally.
       if (!canvasFiles || canvasFiles.length === 0) {
         setCurrentFileContent(null);
         setFileError(null);
+        setIsLoadingFile(false);
         return;
       }
 
@@ -173,6 +238,7 @@ const CanvasPanel = ({
       if (!currentFile) {
         setCurrentFileContent(null);
         setFileError(null);
+        setIsLoadingFile(false);
         return;
       }
 
@@ -266,7 +332,16 @@ const CanvasPanel = ({
     };
 
     loadCurrentFile();
+    return () => { cancelled = true; };
   }, [canvasFiles, currentCanvasFileIndex]);
+
+  // Release the object URL of a file view that is no longer shown.
+  useEffect(() => () => {
+    const url = currentFileContent?.url;
+    if (typeof url === 'string' && url.startsWith('blob:') && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  }, [currentFileContent]);
 
   // Navigation functions
   const navigateToFile = (index) => {
@@ -577,9 +652,61 @@ const CanvasPanel = ({
       )}
       {/* Header */}
       <div className="border-b border-gray-700 bg-gray-900">
-        <div className="flex items-center justify-between p-4">
-          <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between gap-2 p-4">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
             <h2 className="text-lg font-semibold text-gray-100">Canvas</h2>
+            {/* Conversation-wide history (issue #1297): page through every
+                output the canvas has shown. Display only -- it sends nothing
+                and changes nothing the model sees. The counter doubles as a
+                selector: a native <select> sits over it, so the list works
+                with keyboard, screen readers and touch alike. */}
+            {historyCount > 1 && (
+              <div className="flex items-center gap-1" data-testid="canvas-history-nav">
+                <button
+                  onClick={() => stepCanvasEntry && stepCanvasEntry(-1)}
+                  disabled={historyIndex <= 0}
+                  className="p-1.5 rounded bg-gray-700 hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  title="Previous canvas item"
+                  aria-label="Previous canvas item"
+                  data-testid="canvas-history-prev"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <div className="relative">
+                  <span
+                    className="block text-xs text-gray-300 bg-gray-700 hover:bg-gray-600 px-2 py-1 rounded tabular-nums whitespace-nowrap"
+                    data-testid="canvas-history-counter"
+                    aria-hidden="true"
+                  >
+                    {historyIndex + 1} / {historyCount}
+                  </span>
+                  <select
+                    value={selectedEntryId ?? ''}
+                    onChange={(e) => selectCanvasEntry && selectCanvasEntry(e.target.value)}
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                    title="Choose a canvas item"
+                    aria-label={`Canvas item ${historyIndex + 1} of ${historyCount}`}
+                    data-testid="canvas-history-select"
+                  >
+                    {historyEntries.map((item, i) => (
+                      <option key={item.id} value={item.id}>
+                        {`${i + 1}. ${canvasEntryLabel(item)}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  onClick={() => stepCanvasEntry && stepCanvasEntry(1)}
+                  disabled={historyIndex >= historyCount - 1}
+                  className="p-1.5 rounded bg-gray-700 hover:bg-gray-600 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  title="Next canvas item"
+                  aria-label="Next canvas item"
+                  data-testid="canvas-history-next"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
             {/* Copy the currently displayed content to the clipboard with
                 visible feedback; disabled for image/PDF/iframe content, which
                 has no text representation to copy (#1151). */}
