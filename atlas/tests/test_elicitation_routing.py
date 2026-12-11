@@ -894,7 +894,13 @@ class TestRequestCleanup:
         )
         before = set(get_elicitation_manager().get_all_pending_requests())
 
-        result = await manager._create_elicitation_handler("srv")("Name?", str, None, None)
+        # A recognised protocol, so the handler gets as far as creating the
+        # request and trying to send it.
+        result = await manager._create_elicitation_handler("srv")(
+            "Name?", str, None, _session_context("2025-11-25"),
+        )
 
         assert result.action == "cancel"
+        assert callback.await_count >= 1
+        assert _types(callback)[0] == "elicitation_request"
         assert set(get_elicitation_manager().get_all_pending_requests()) == before

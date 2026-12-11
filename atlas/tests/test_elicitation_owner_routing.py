@@ -131,6 +131,32 @@ class TestPerUserConnection:
         assert manager._elicitation_routing == {}
 
     @pytest.mark.asyncio
+    async def test_a_collision_elsewhere_does_not_block_a_uniquely_named_call(self, manager):
+        first = ToolCall(id="call_0", name="tool", arguments={})
+        second = ToolCall(id="call_0", name="tool", arguments={})
+        other = ToolCall(id="call_1", name="tool", arguments={})
+
+        async with manager._use_elicitation_context("srv", first, AsyncMock(), "alice@example.com"):
+            async with manager._use_elicitation_context("srv", second, AsyncMock(), "alice@example.com"):
+                async with manager._use_elicitation_context("srv", other, AsyncMock(), "alice@example.com"):
+                    naming_unique = _resolve(
+                        manager, _context(LEGACY, {"tool_call_id": "call_1"}),
+                        owner_email="alice@example.com",
+                    )
+                    naming_shared = _resolve(
+                        manager, _context(LEGACY, {"tool_call_id": "call_0"}),
+                        owner_email="alice@example.com",
+                    )
+                    unaddressed = _resolve(manager, _context(LEGACY), owner_email="alice@example.com")
+                    # A shared connection keeps the broader check.
+                    shared_connection = _resolve(manager, _context(LEGACY, {"tool_call_id": "call_1"}))
+
+        assert naming_unique.tool_call is other
+        assert naming_shared is AMBIGUOUS_ROUTING
+        assert unaddressed is AMBIGUOUS_ROUTING
+        assert shared_connection is AMBIGUOUS_ROUTING
+
+    @pytest.mark.asyncio
     async def test_the_handler_delivers_to_its_owner_despite_another_users_call(self, manager):
         alice_cb, bob_cb = AsyncMock(), AsyncMock()
         alice = ToolCall(id="call_1", name="tool", arguments={})

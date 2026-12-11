@@ -762,6 +762,24 @@ class RoutingMixin:
                     continue
             visible[call_id] = value
 
+        # A per-user connection only sees its owner's calls, so a request
+        # naming one of them is decided by that call's slot alone: the
+        # owner's id collision elsewhere does not make it ambiguous.
+        if owner is not None and tcid is not None:
+            routing = visible.get(tcid)
+            if routing is AMBIGUOUS_ROUTING:
+                logger.warning(
+                    "Elicitation for server '%s' refused: live tool calls share an id",
+                    sanitize_for_logging(server_name),
+                )
+                return AMBIGUOUS_ROUTING
+            if routing is None:
+                logger.warning(
+                    "Elicitation for server '%s' names a tool call that is not live; refused",
+                    sanitize_for_logging(server_name),
+                )
+            return routing
+
         if any(v is AMBIGUOUS_ROUTING for v in visible.values()):
             logger.warning(
                 "Elicitation for server '%s' refused: live tool calls share an id",

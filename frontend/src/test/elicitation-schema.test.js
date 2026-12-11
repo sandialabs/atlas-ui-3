@@ -315,6 +315,28 @@ describe('string formats', () => {
     expect(buildResponseData(fields, start)).toEqual({ when: '2027-01-15T09:30:00.000Z' })
   })
 
+  it('answers an untouched date-time default in a repeated hour with the same instant', () => {
+    // 2026-11-01T08:30Z is 01:30 MDT in Denver; 01:30 occurs twice that night,
+    // so the wall-clock text alone names the wrong one (01:30 MST = 08:30Z+1h).
+    const previous = process.env.TZ
+    process.env.TZ = 'America/Denver'
+    try {
+      const fields = parseResponseSchema(schemaOf({
+        when: { type: 'string', format: 'date-time', default: '2026-11-01T08:30:00Z' },
+        note: { type: 'string' },
+      }))
+      const start = initialFormData(fields)
+      expect(start.when).toBe('2026-11-01T01:30')
+      expect(buildResponseData(fields, start)).toEqual({ when: '2026-11-01T08:30:00.000Z' })
+      // An edited value is still read as local wall-clock time.
+      expect(buildResponseData(fields, { ...start, when: '2026-11-01T03:00' }))
+        .toEqual({ when: '2026-11-01T10:00:00.000Z' })
+    } finally {
+      if (previous === undefined) delete process.env.TZ
+      else process.env.TZ = previous
+    }
+  })
+
   it('starts blank when a date-time default cannot be read', () => {
     const fields = parseResponseSchema(schemaOf({ when: { type: 'string', format: 'date-time', default: 'soon' } }))
     expect(initialFormData(fields).when).toBe('')

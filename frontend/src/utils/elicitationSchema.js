@@ -231,9 +231,13 @@ export function buildResponseData(fields, formData) {
 }
 
 // A datetime-local input yields local wall-clock time with no offset, which
-// is not a valid `date-time`; send the instant it names instead.
+// is not a valid `date-time`; send the instant it names instead. An untouched
+// default answers with the default's own instant: in the hour repeated when
+// daylight saving ends, the wall-clock text names two instants and reading it
+// back would pick the wrong one.
 function wireValue(field, value) {
   if (field.format === 'date-time' && typeof value === 'string' && value) {
+    if (value === localDateTimeText(field.default)) return new Date(field.default).toISOString()
     const instant = new Date(value)
     return Number.isNaN(instant.getTime()) ? value : instant.toISOString()
   }
