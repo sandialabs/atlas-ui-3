@@ -35,21 +35,54 @@ jobs:
         cache: 'npm'
         cache-dependency-path: frontend/package-lock.json
 
-    # Python dependency scanning with Safety
-    - name: Install Python dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install safety bandit semgrep
-        pip install -e ".[dev]"
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-    - name: Python Safety Check
-      continue-on-error: true
+    # Audit exactly the dependency set pinned in uv.lock. The locked packages
+    # (all extras, project itself excluded) are synced into a dedicated
+    # virtualenv and only that site-packages is scanned, so the runner's own
+    # Python packages and the scanner's dependencies never enter the report.
+    - name: Build locked audit environment
       run: |
-        timeout 120 safety check --json --output safety-report.json || true
-        if [ -f safety-report.json ]; then
-          echo "Safety vulnerabilities found. Check the report:"
-          cat safety-report.json
+        AUDIT_VENV="$RUNNER_TEMP/audit-venv"
+        UV_PROJECT_ENVIRONMENT="$AUDIT_VENV" uv sync --frozen --all-extras --no-install-project --python 3.11
+        SITE_PACKAGES=$("$AUDIT_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+        echo "AUDIT_SITE_PACKAGES=$SITE_PACKAGES" >> "$GITHUB_ENV"
+
+    - name: Python Dependency Audit
+      env:
+        PIP_AUDIT_VERSION: "2.10.1"
+      run: |
+        rm -f pip-audit-report.json
+        set +e
+        timeout 300 uvx --from "pip-audit==${PIP_AUDIT_VERSION}" pip-audit \
+          --path "$AUDIT_SITE_PACKAGES" --strict \
+          --format json --output pip-audit-report.json
+        audit_status=$?
+        set -e
+        # Exit 0 is clean and exit 1 with a report means advisories were found
+        # (report-first). --strict makes any package that cannot be audited a
+        # failure, and pip-audit writes no report in that case; any other exit
+        # code is a scanner error or timeout. None of these may be swallowed.
+        if [ "$audit_status" -gt 1 ] || [ ! -s pip-audit-report.json ]; then
+          echo "::error::pip-audit failed (exit $audit_status) or report missing"
+          exit 1
         fi
+        python - <<'PY'
+        import json
+        with open("pip-audit-report.json", encoding="utf-8") as report:
+            data = json.load(report)
+        deps = data.get("dependencies")
+        if not isinstance(deps, list) or not deps:
+            raise SystemExit("pip-audit report has no dependencies array")
+        skipped = [d.get("name") for d in deps if d.get("skip_reason")]
+        if skipped:
+            raise SystemExit(f"pip-audit skipped packages: {skipped}")
+        unaudited = [d.get("name") for d in deps if not isinstance(d.get("vulns"), list)]
+        if unaudited:
+            raise SystemExit(f"pip-audit entries without a vulns list: {unaudited}")
+        print(f"pip-audit report validated: {len(deps)} locked packages audited")
+        PY
 
     # Node.js dependency scanning with npm audit
     - name: Install Node.js dependencies
@@ -65,6 +98,20 @@ jobs:
           echo "NPM vulnerabilities found. Check the report:"
           cat npm-audit-report.json
         fi
+        python - <<'PY'
+        import json
+        with open("npm-audit-report.json", encoding="utf-8") as report:
+            data = json.load(report)
+        counts = data.get("metadata", {}).get("vulnerabilities")
+        buckets = ("info", "low", "moderate", "high", "critical")
+        if not isinstance(data.get("vulnerabilities"), dict):
+            raise SystemExit("npm audit report missing vulnerabilities map")
+        if not isinstance(counts, dict) or not all(
+            isinstance(counts.get(b), int) for b in buckets
+        ):
+            raise SystemExit("npm audit report missing vulnerability metadata")
+        print("npm audit report validated")
+        PY
 
     # Advanced dependency scanning with Snyk (requires SNYK_TOKEN)
     # - name: Run Snyk to check for vulnerabilities
@@ -92,7 +139,7 @@ jobs:
       with:
         name: dependency-scan-reports
         path: |
-          safety-report.json
+          pip-audit-report.json
           frontend/npm-audit-report.json
 
   sast-scan:
@@ -280,80 +327,22 @@ jobs:
     - name: Install jq
       run: sudo apt-get install -y jq
 
+    # The pip-audit, npm audit and Bandit reports are required. Every section
+    # is rendered, a missing or malformed report is recorded as an ERROR in
+    # its section, and the step fails at the end if any report was bad, so the
+    # uploaded artifact and PR comment below still carry the full diagnostic.
     - name: Generate Security Summary
+      shell: bash
       run: |
+        set -euo pipefail
+        ERRORS=0
+        report_error() {
+          echo "::error::$1"
+          printf '**ERROR:** %s\n' "$1" >> security-summary.md
+          ERRORS=$((ERRORS + 1))
+        }
+
         echo "# Security Scan Summary" > security-summary.md
-        echo "" >> security-summary.md
-
-        # --- Python Dependencies (Safety) ---
-        echo "### Python Dependencies (Safety)" >> security-summary.md
-        REPORT="dependency-scan-reports/safety-report.json"
-        if [ -f "$REPORT" ] && [ -s "$REPORT" ]; then
-          VULN_COUNT=$(jq '[.vulnerabilities // [] | length] | add // 0' "$REPORT" 2>/dev/null || echo "0")
-          if [ "$VULN_COUNT" -gt 0 ] 2>/dev/null; then
-            echo "**$VULN_COUNT vulnerabilities found**" >> security-summary.md
-            echo "" >> security-summary.md
-            echo "| Package | Installed | Vuln ID | Severity | Description |" >> security-summary.md
-            echo "|---------|-----------|---------|----------|-------------|" >> security-summary.md
-            jq -r '.vulnerabilities[]? | "| \(.package_name // "?") | \(.analyzed_version // "?") | \(.vulnerability_id // "?") | \(.severity // "?") | \(.advisory[0:80] // "?") |"' "$REPORT" 2>/dev/null >> security-summary.md || true
-          else
-            echo "No known vulnerabilities found." >> security-summary.md
-          fi
-        else
-          echo "Report not available." >> security-summary.md
-        fi
-        echo "" >> security-summary.md
-
-        # --- Node.js Dependencies (npm audit) ---
-        echo "### Node.js Dependencies (npm audit)" >> security-summary.md
-        REPORT="dependency-scan-reports/npm-audit-report.json"
-        if [ -f "$REPORT" ] && [ -s "$REPORT" ]; then
-          TOTAL=$(jq '.metadata.vulnerabilities // {} | to_entries | map(.value) | add // 0' "$REPORT" 2>/dev/null || echo "0")
-          if [ "$TOTAL" -gt 0 ] 2>/dev/null; then
-            CRIT=$(jq '.metadata.vulnerabilities.critical // 0' "$REPORT" 2>/dev/null)
-            HIGH=$(jq '.metadata.vulnerabilities.high // 0' "$REPORT" 2>/dev/null)
-            MOD=$(jq '.metadata.vulnerabilities.moderate // 0' "$REPORT" 2>/dev/null)
-            LOW=$(jq '.metadata.vulnerabilities.low // 0' "$REPORT" 2>/dev/null)
-            echo "**$TOTAL vulnerabilities:** $CRIT critical, $HIGH high, $MOD moderate, $LOW low" >> security-summary.md
-            echo "" >> security-summary.md
-            # List top-level vulnerable packages
-            echo "| Package | Severity | Via | Fix Available |" >> security-summary.md
-            echo "|---------|----------|----|---------------|" >> security-summary.md
-            jq -r '.vulnerabilities // {} | to_entries[] | "| \(.key) | \(.value.severity // "?") | \(.value.via | if type == "array" then [.[] | if type == "string" then . else .name // "?" end] | join(", ") else "?" end) | \(if .value.fixAvailable then "Yes" else "No" end) |"' "$REPORT" 2>/dev/null | head -20 >> security-summary.md || true
-          else
-            echo "No vulnerabilities found." >> security-summary.md
-          fi
-        else
-          echo "Report not available." >> security-summary.md
-        fi
-        echo "" >> security-summary.md
-
-        # --- Python SAST (Bandit) ---
-        echo "### Python SAST (Bandit)" >> security-summary.md
-        REPORT="sast-reports/bandit-report.json"
-        if [ -f "$REPORT" ] && [ -s "$REPORT" ]; then
-          ISSUE_COUNT=$(jq '.results | length' "$REPORT" 2>/dev/null || echo "0")
-          if [ "$ISSUE_COUNT" -gt 0 ] 2>/dev/null; then
-            HIGH_SEV=$(jq '[.results[] | select(.issue_severity == "HIGH")] | length' "$REPORT" 2>/dev/null || echo "0")
-            MED_SEV=$(jq '[.results[] | select(.issue_severity == "MEDIUM")] | length' "$REPORT" 2>/dev/null || echo "0")
-            LOW_SEV=$(jq '[.results[] | select(.issue_severity == "LOW")] | length' "$REPORT" 2>/dev/null || echo "0")
-            echo "**$ISSUE_COUNT issues:** $HIGH_SEV high, $MED_SEV medium, $LOW_SEV low severity" >> security-summary.md
-            echo "" >> security-summary.md
-            # Show high/medium issues with file locations
-            HIGH_MED=$(jq '[.results[] | select(.issue_severity == "HIGH" or .issue_severity == "MEDIUM")] | length' "$REPORT" 2>/dev/null || echo "0")
-            if [ "$HIGH_MED" -gt 0 ] 2>/dev/null; then
-              echo "**High/Medium severity issues:**" >> security-summary.md
-              echo "" >> security-summary.md
-              echo "| Severity | Confidence | File | Line | Issue |" >> security-summary.md
-              echo "|----------|------------|------|------|-------|" >> security-summary.md
-              jq -r '.results[] | select(.issue_severity == "HIGH" or .issue_severity == "MEDIUM") | "| \(.issue_severity) | \(.issue_confidence) | \(.filename | split("/") | .[-2:] | join("/")) | \(.line_number) | \(.issue_text[0:80]) |"' "$REPORT" 2>/dev/null | head -30 >> security-summary.md || true
-            fi
-          else
-            echo "No security issues found." >> security-summary.md
-          fi
-        else
-          echo "Report not available." >> security-summary.md
-        fi
         echo "" >> security-summary.md
 
         # --- Job Status ---
@@ -364,10 +353,103 @@ jobs:
         echo "| SAST Scan | ${{ needs.sast-scan.result }} |" >> security-summary.md
         echo "| Secrets Scan | ${{ needs.secrets-scan.result }} |" >> security-summary.md
         echo "| Container Scan | ${{ needs.container-scan.result }} |" >> security-summary.md
+        echo "" >> security-summary.md
+
+        # --- Python Dependencies (pip-audit) ---
+        # Every dependency entry must carry a vulns array; a skipped entry
+        # (skip_reason, no vulns) means the package was not audited.
+        echo "### Python Dependencies (pip-audit)" >> security-summary.md
+        REPORT="dependency-scan-reports/pip-audit-report.json"
+        if [ ! -s "$REPORT" ]; then
+          report_error "Python dependency audit report unavailable"
+        elif ! jq -e '.dependencies | type == "array" and length > 0 and all(.[]; (.vulns | type) == "array")' "$REPORT" > /dev/null 2>&1; then
+          report_error "Python dependency audit report is not valid pip-audit JSON"
+        else
+          VULN_COUNT=$(jq '[.dependencies[].vulns[]] | length' "$REPORT")
+          if [ "$VULN_COUNT" -gt 0 ]; then
+            echo "**$VULN_COUNT vulnerabilities found**" >> security-summary.md
+            echo "" >> security-summary.md
+            echo "| Package | Installed | Advisory | Fix Versions |" >> security-summary.md
+            echo "|---------|-----------|----------|--------------|" >> security-summary.md
+            jq -r '.dependencies[] | . as $dep | .vulns[] | "| \($dep.name) | \($dep.version) | \(.id) | \(.fix_versions | join(", ")) |"' "$REPORT" >> security-summary.md
+          else
+            echo "No known vulnerabilities found." >> security-summary.md
+          fi
+        fi
+        echo "" >> security-summary.md
+
+        # --- Node.js Dependencies (npm audit) ---
+        echo "### Node.js Dependencies (npm audit)" >> security-summary.md
+        REPORT="dependency-scan-reports/frontend/npm-audit-report.json"
+        # The top-level vulnerabilities map and every severity bucket must be
+        # present. The total is the sum of the five buckets only;
+        # metadata.vulnerabilities also carries a "total" key, so summing
+        # every value would double-count.
+        # shellcheck disable=SC2016  # $v is a jq variable, not a shell one
+        NPM_COUNTS_FILTER='.metadata.vulnerabilities as $v
+          | if (.vulnerabilities | type) == "object"
+              and all(["info", "low", "moderate", "high", "critical"][]; ($v[.] | type) == "number")
+            then [($v.info + $v.low + $v.moderate + $v.high + $v.critical), $v.critical, $v.high, $v.moderate, $v.low, $v.info] | @tsv
+            else error("incomplete npm audit report") end'
+        if [ ! -s "$REPORT" ]; then
+          report_error "Node.js dependency audit report unavailable"
+        elif ! NPM_COUNTS=$(jq -r "$NPM_COUNTS_FILTER" "$REPORT" 2> /dev/null); then
+          report_error "Node.js dependency audit report is not valid npm audit JSON"
+        else
+          IFS=$'\t' read -r TOTAL CRIT HIGH MOD LOW INFO <<< "$NPM_COUNTS"
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "**$TOTAL vulnerabilities:** $CRIT critical, $HIGH high, $MOD moderate, $LOW low, $INFO info" >> security-summary.md
+            echo "" >> security-summary.md
+            # List top-level vulnerable packages
+            echo "| Package | Severity | Via | Fix Available |" >> security-summary.md
+            echo "|---------|----------|----|---------------|" >> security-summary.md
+            # limit() rather than `| head`, which would SIGPIPE jq under pipefail.
+            jq -r 'limit(20; .vulnerabilities | to_entries[]) | "| \(.key) | \(.value.severity // "?") | \(.value.via | if type == "array" then [.[] | if type == "string" then . else .name // "?" end] | join(", ") else "?" end) | \(if .value.fixAvailable then "Yes" else "No" end) |"' "$REPORT" >> security-summary.md
+          else
+            echo "No vulnerabilities found." >> security-summary.md
+          fi
+        fi
+        echo "" >> security-summary.md
+
+        # --- Python SAST (Bandit) ---
+        echo "### Python SAST (Bandit)" >> security-summary.md
+        REPORT="sast-reports/bandit-report.json"
+        if [ ! -s "$REPORT" ]; then
+          report_error "Bandit SAST report unavailable"
+        elif ! jq -e '.results | type == "array"' "$REPORT" > /dev/null 2>&1; then
+          report_error "Bandit SAST report is not valid Bandit JSON"
+        else
+          ISSUE_COUNT=$(jq '.results | length' "$REPORT")
+          if [ "$ISSUE_COUNT" -gt 0 ]; then
+            HIGH_SEV=$(jq '[.results[] | select(.issue_severity == "HIGH")] | length' "$REPORT")
+            MED_SEV=$(jq '[.results[] | select(.issue_severity == "MEDIUM")] | length' "$REPORT")
+            LOW_SEV=$(jq '[.results[] | select(.issue_severity == "LOW")] | length' "$REPORT")
+            echo "**$ISSUE_COUNT issues:** $HIGH_SEV high, $MED_SEV medium, $LOW_SEV low severity" >> security-summary.md
+            echo "" >> security-summary.md
+            # Show high/medium issues with file locations
+            if [ "$((HIGH_SEV + MED_SEV))" -gt 0 ]; then
+              echo "**High/Medium severity issues:**" >> security-summary.md
+              echo "" >> security-summary.md
+              echo "| Severity | Confidence | File | Line | Issue |" >> security-summary.md
+              echo "|----------|------------|------|------|-------|" >> security-summary.md
+              jq -r 'limit(30; .results[] | select(.issue_severity == "HIGH" or .issue_severity == "MEDIUM")) | "| \(.issue_severity) | \(.issue_confidence) | \(.filename | split("/") | .[-2:] | join("/")) | \(.line_number) | \(.issue_text[0:80]) |"' "$REPORT" >> security-summary.md
+            fi
+          else
+            echo "No security issues found." >> security-summary.md
+          fi
+        fi
+        echo "" >> security-summary.md
 
         cat security-summary.md
+        if [ "$ERRORS" -gt 0 ]; then
+          echo "::error::$ERRORS required security report(s) missing or invalid"
+          exit 1
+        fi
 
+    # always(): when the summary step fails closed, the partial summary with
+    # its ERROR line is the diagnostic, so it must still be uploaded.
     - name: Upload Security Summary
+      if: always()
       uses: actions/upload-artifact@v7
       with:
         name: security-summary
@@ -378,13 +460,15 @@ jobs:
     # integration"; the summary is still uploaded as an artifact. Guard against
     # forks and keep a future permission surprise from failing the workflow.
     - name: Comment PR with Security Summary
-      if: github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
+      if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
       continue-on-error: true
       uses: actions/github-script@v9
       with:
         script: |
           const fs = require('fs');
-          const summary = fs.readFileSync('security-summary.md', 'utf8');
+          const summary = fs.existsSync('security-summary.md')
+            ? fs.readFileSync('security-summary.md', 'utf8')
+            : '**ERROR:** security summary was not generated; see the workflow logs.';
           
           // Find and update existing security comment, or create a new one
           const comments = await github.rest.issues.listComments({
