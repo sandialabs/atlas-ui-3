@@ -40,6 +40,10 @@ SECRET_SUFFIXES = ("_KEY", "_SECRET", "_PASSWORD", "_TOKEN", "_SALT")
 
 results: List[tuple] = []
 
+# Header auth without the proxy secret is only allowed behind a NetworkPolicy
+# that admits nothing but the (header-stripping) auth proxy.
+ISOLATED = {"networkPolicy.enabled": True, "networkPolicy.ingressFrom[0].podSelector.matchLabels.app": "auth-proxy"}
+
 # The two settings every install must make: the chart has no default image
 # and generates no credentials unless asked. Every render below starts from
 # these; a test overrides them with --set when it needs to.
@@ -380,7 +384,7 @@ def _review_fixes() -> None:
     assert cm["FEATURE_HEADER_AUTH_ENABLED"] == "false"
     assert cm["REDIS_KEY_PREFIX"] == f"atlas-{FULL}", cm["REDIS_KEY_PREFIX"]
     docs = render({"env.FEATURE_OIDC_AUTH_ENABLED": "true", "env.FEATURE_PROXY_SECRET_ENABLED": "false",
-                   "env.FEATURE_HEADER_AUTH_ENABLED": "true"})
+                   "env.FEATURE_HEADER_AUTH_ENABLED": "true", **ISOLATED})
     assert env_configmap(docs)["FEATURE_HEADER_AUTH_ENABLED"] == "true", "an explicit value must win"
     assert env_configmap(render())["FEATURE_HEADER_AUTH_ENABLED"] == "true", "validated flags are written out"
     spec = api_deployment(render())["spec"]["template"]["spec"]
@@ -419,7 +423,8 @@ def _review_round_2() -> None:
     render_fails(supplied, "no PROXY_SECRET is supplied")
     # The app defaults FEATURE_PROXY_SECRET_ENABLED to true: an empty value is not "off".
     render_fails({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": ""}, "no PROXY_SECRET is supplied")
-    render({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": "false", "env.FEATURE_HEADER_AUTH_ENABLED": "true"})
+    render({**supplied, "env.FEATURE_PROXY_SECRET_ENABLED": "false", "env.FEATURE_HEADER_AUTH_ENABLED": "true",
+            **ISOLATED})
     render({**supplied, "secrets.values.PROXY_SECRET": "p" * 40})
     render(files=[values_file({**{"secrets": {"generate": False, "values": {"MCP_TOKEN_ENCRYPTION_KEY": "x" * 40},
                                               "extraEnvFromKeys": ["PROXY_SECRET"]}},
@@ -467,7 +472,7 @@ def _review_round_3() -> None:
     render({"extraEnv[0].name": "OPENAI_API_KEY", "extraEnv[0].valueFrom.secretKeyRef.name": "s",
             "extraEnv[0].valueFrom.secretKeyRef.key": "k"})
     no_generate = {"secrets.generate": False, "env.FEATURE_PROXY_SECRET_ENABLED": "false",
-                   "env.FEATURE_HEADER_AUTH_ENABLED": "true", "postgresql.auth.password": "pg",
+                   "env.FEATURE_HEADER_AUTH_ENABLED": "true", "postgresql.auth.password": "pg", **ISOLATED,
                    "redis.auth.password": "rd"}
     # A configMapRef cannot supply a credential; a secretRef the chart cannot
     # read counts only for the keys listed in secrets.extraEnvFromKeys.
@@ -513,7 +518,12 @@ def _review_round_6() -> None:
     assert "atlas/generated-keys" not in secret["metadata"]["annotations"], "nothing was generated"
     # Proxy secret off, OIDC off: header identity must be accepted explicitly.
     render_fails({"env.FEATURE_PROXY_SECRET_ENABLED": "false"}, "would trust the X-User-Email header")
-    cm = env_configmap(render({"env.FEATURE_PROXY_SECRET_ENABLED": "false", "env.FEATURE_HEADER_AUTH_ENABLED": "true"}))
+    header_only = {"env.FEATURE_PROXY_SECRET_ENABLED": "false", "env.FEATURE_HEADER_AUTH_ENABLED": "true"}
+    cm = env_configmap(render({**header_only, **ISOLATED}))
+    # ...and then only behind a NetworkPolicy naming the proxy, without the bundled nginx.
+    render_fails(header_only, "set networkPolicy.enabled=true")
+    render_fails({**header_only, "networkPolicy.enabled": True}, "set networkPolicy.enabled=true")
+    render_fails({**header_only, **ISOLATED, "nginx.enabled": True}, "cannot use the bundled nginx")
     assert cm["FEATURE_HEADER_AUTH_ENABLED"] == "true"
     render_fails({"env.FEATURE_HEADER_AUTH_ENABLED": "false"}, "no way to sign anyone in")
     # Scaled deployments need a real S3 endpoint, in env or extraEnv.
@@ -593,6 +603,10 @@ def _review_pr1298() -> None:
     render_fails({"env.OIDC_SESSION_STORE": "redsi"}, "is not one of auto, memory, redis")
     render_fails({"env.OIDC_SESSION_STORE": "redis", "redis.enabled": False}, "needs the shared Redis")
     render({"env.OIDC_SESSION_STORE": " Redis "})
+    render_fails({"env.OIDC_SESSION_STORE": "   "}, "is not one of auto, memory, redis")
+    render_fails({"env.SESSION_REPOSITORY_TYPE": "redis", "redis.enabled": False}, "needs Redis: set redis.enabled")
+    render_fails({"env.SESSION_REPOSITORY_TYPE": "postgres"}, "is not memory or redis")
+    render({"env.SESSION_REPOSITORY_TYPE": "memory", "redis.enabled": False})
     # helm test fails a degraded deployment.
     test_pod = next(d for d in render() if d["kind"] == "Pod")
     assert 'status != "healthy"' in test_pod["spec"]["containers"][0]["command"][-1]

@@ -569,8 +569,8 @@ env:
   # Accept the identity header at all. With the proxy secret off, any client
   # could claim any identity by sending the header: with OIDC on the chart
   # sets this to "false" (unless set here); with OIDC off the render fails
-  # until you set it to "true" yourself (only a trusted proxy may reach the
-  # pods, see networkPolicy).
+  # until you set it to "true" yourself, and then requires networkPolicy
+  # (enabled, ingressFrom = your header-stripping proxy) and no bundled nginx.
   # FEATURE_HEADER_AUTH_ENABLED: "true"
   # AUTH_USER_HEADER: "X-User-Email"
   # AUTH_USER_HEADER_TYPE: "email-string"

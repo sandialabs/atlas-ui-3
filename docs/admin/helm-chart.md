@@ -75,7 +75,9 @@ override any key it sets, and `extraEnv` may not set these keys or the
 chart-managed ones at all: set them under `env`. The same keys (and
 `DB_PASSWORD` / `REDIS_PASSWORD`) are refused in `secrets.values` and
 `secrets.existingSecretKeys`. `OIDC_SESSION_STORE` must be `auto`, `memory`
-or `redis`, and `redis` needs the chart's Redis or `externalRedis`. A literal `extraEnv` value
+or `redis` (whitespace-only is refused, as ATLAS refuses it), and `redis` needs
+the chart's Redis or `externalRedis`; likewise `SESSION_REPOSITORY_TYPE`, which
+the chart sets itself, may only be `memory` without Redis. A literal `extraEnv` value
 that is a URL with a password is refused like one in `env`.
 
 `VITE_*` flags are compiled into the frontend: set them as build arguments
@@ -192,12 +194,12 @@ exists, so without the proxy secret any client could claim an identity by
 sending the header; the chart therefore sets `FEATURE_HEADER_AUTH_ENABLED=false`
 when OIDC is on and the proxy secret is off, unless you set it yourself. With
 the proxy secret off and OIDC off, the render fails unless you set
-`FEATURE_HEADER_AUTH_ENABLED: "true"` explicitly, accepting that only a
-trusted, header-stripping proxy may reach the pods (enable `networkPolicy`).
-The bundled nginx (`nginx.enabled`) is a transport proxy, not that proxy: it
-forwards identity headers unchanged so an authenticating proxy in front of
-the ingress can set them, so it must not be the only thing in front of
-ATLAS in this mode;
+`FEATURE_HEADER_AUTH_ENABLED: "true"` explicitly, and then also requires
+`networkPolicy.enabled` with `networkPolicy.ingressFrom` naming only your
+header-stripping auth proxy. The bundled nginx is refused in that mode: it is
+a transport proxy that forwards identity headers unchanged (so an
+authenticating proxy in front of the ingress can set them) and is reachable
+from inside the cluster;
 with both header auth and OIDC off it fails because nobody could sign in. See
 [Authentication](authentication.md).
 

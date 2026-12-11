@@ -450,7 +450,9 @@ extraEnv may not set them, so nothing overrides what was validated.
 {{- list "FEATURE_PROXY_SECRET_ENABLED" "FEATURE_HEADER_AUTH_ENABLED" "FEATURE_OIDC_AUTH_ENABLED" "FEATURE_CHAT_HISTORY_ENABLED" "USE_MOCK_S3" "OIDC_SESSION_STORE" "SESSION_REPOSITORY_TYPE" "REDIS_KEY_PREFIX" "CHAT_HISTORY_DB_URL" "REDIS_URL" "DB_PASSWORD" "REDIS_PASSWORD" "ATLAS_HOST" "PORT" "APP_CONFIG_DIR" | toJson -}}
 {{- end -}}
 
-{{/* OIDC_SESSION_STORE as the backend reads it (trimmed, lowercased, default auto). */}}
+{{/* OIDC_SESSION_STORE as the backend reads it: unset/empty is auto, anything
+else trimmed and lowercased (a whitespace-only value stays empty, which ATLAS
+rejects, and so does atlas.validate). */}}
 {{- define "atlas.oidcSessionStore" -}}
-{{- index (.Values.env | default dict) "OIDC_SESSION_STORE" | default "auto" | toString | trim | lower | default "auto" -}}
+{{- index (.Values.env | default dict) "OIDC_SESSION_STORE" | default "auto" | toString | trim | lower -}}
 {{- end -}}

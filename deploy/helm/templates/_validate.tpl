@@ -62,6 +62,13 @@ logins in one pod. Only release tags can be compared. */ -}}
 {{- fail (printf "The bundled %s needs a password: set %s.auth.password or %s.auth.existingSecret, or set secrets.generate=true to let the chart generate and keep one." (ternary "PostgreSQL" "Redis" (eq $svc "postgresql")) $svc $svc) -}}
 {{- end -}}
 {{- end -}}
+{{- $sessionRepo := index (.Values.env | default dict) "SESSION_REPOSITORY_TYPE" | default "" | toString | trim | lower -}}
+{{- if and $sessionRepo (not (has $sessionRepo (list "memory" "redis"))) -}}
+{{- fail (printf "env.SESSION_REPOSITORY_TYPE=%q is not memory or redis. The chart sets it to redis whenever Redis is configured; leave it unset." $sessionRepo) -}}
+{{- end -}}
+{{- if and (eq $sessionRepo "redis") (not (include "atlas.redis.enabled" .)) -}}
+{{- fail "env.SESSION_REPOSITORY_TYPE=\"redis\" needs Redis: set redis.enabled=true or externalRedis (the chart then sets it itself)." -}}
+{{- end -}}
 {{- $sessionStore := include "atlas.oidcSessionStore" . -}}
 {{- if not (has $sessionStore (list "auto" "memory" "redis")) -}}
 {{- fail (printf "env.OIDC_SESSION_STORE=%q is not one of auto, memory, redis (ATLAS would refuse to start)." $sessionStore) -}}
@@ -78,6 +85,17 @@ header off; without OIDC the operator must accept the risk explicitly. */ -}}
 {{- end -}}
 {{- if and (not $oidc) (not (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_HEADER_AUTH_ENABLED"))) -}}
 {{- fail "FEATURE_HEADER_AUTH_ENABLED is off and OIDC is off, so ATLAS has no way to sign anyone in: enable one of them." -}}
+{{- end -}}
+{{- /* Header identity with no proxy secret is only as safe as the network
+path: require a NetworkPolicy naming the trusted proxy as the only peer, and
+refuse the bundled nginx, which forwards client identity headers. */ -}}
+{{- if and (not (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_PROXY_SECRET_ENABLED"))) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_HEADER_AUTH_ENABLED")) (not (include "atlas.headerAuthDefaultOff" .)) -}}
+{{- if not (and .Values.networkPolicy.enabled .Values.networkPolicy.ingressFrom) -}}
+{{- fail "Header auth without the proxy secret trusts X-User-Email from any peer that reaches the pods: set networkPolicy.enabled=true with networkPolicy.ingressFrom naming only your header-stripping auth proxy, or turn FEATURE_PROXY_SECRET_ENABLED back on." -}}
+{{- end -}}
+{{- if .Values.nginx.enabled -}}
+{{- fail "Header auth without the proxy secret cannot use the bundled nginx: it forwards client identity headers and is reachable in-cluster. Put your header-stripping auth proxy in networkPolicy.ingressFrom instead, or turn FEATURE_PROXY_SECRET_ENABLED back on." -}}
+{{- end -}}
 {{- end -}}
 {{- if and $oidc (not (include "atlas.secretProvided" (dict "ctx" . "key" "OIDC_SESSION_SECRET"))) -}}
 {{- fail "FEATURE_OIDC_AUTH_ENABLED is on but no OIDC_SESSION_SECRET is supplied, so ATLAS would turn OIDC login off at startup: provide it in secrets.values or secrets.existingSecretKeys, or set secrets.generate=true." -}}
