@@ -493,7 +493,8 @@ async def test_elicitation_timeout_emits_a_settle_frame(monkeypatch):
         "srv", tool_call, update_cb, EMAIL,
     )
     handler = host._create_elicitation_handler("srv")
-    result = await handler("Need a value", None, SimpleNamespace(requestedSchema={}), None)
+    handshake_era = SimpleNamespace(session=SimpleNamespace(protocol_version="2025-11-25"), meta=None)
+    result = await handler("Need a value", None, SimpleNamespace(requestedSchema={}), handshake_era)
     assert result.action == "cancel"
     settled = [frame for frame in frames if frame.get("type") == "tool_error"]
     assert settled
