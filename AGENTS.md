@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Last updated: 2026-12-09
+Last updated: 2026-12-10
 
 This project is developed for the U.S. Department of Energy (DOE). Operational security (OPSEC) requirements apply to all project artifacts -- see the Security section for details. Note: `AGENTS.md` is an industry-standard configuration format recognized by all major AI coding agents. The filename itself is not an OPSEC violation.
 
@@ -248,6 +248,7 @@ Distinguish between unnecessary interface clutter and information essential to u
 - **Compliance Levels**: `atlas/config/compliance-levels.json`
 - **MCP Examples**: `atlas/config/mcp-example-configs/`
 - **Environment**: `.env` (copy from `.env.example`)
+- **Helm chart**: `deploy/helm/values.yaml` (`env`, `secrets`) and `deploy/helm/files/config/` mirror all of the above; see "Helm Chart" below
 
 ### Feature Flags (AppSettings)
 - `FEATURE_TOOLS_ENABLED` - MCP tools
@@ -258,6 +259,16 @@ Distinguish between unnecessary interface clutter and information essential to u
 - `FEATURE_AUDIO_STT_ENABLED` / `FEATURE_AUDIO_TTS_ENABLED` - Dictation and read-aloud over OpenAI-compatible audio endpoints (`AUDIO_STT_*` / `AUDIO_TTS_*`; independent of the chat models; see `docs/admin/audio-stt-tts.md`)
 - `VITE_FEATURE_ANIMATED_LOGO` - Animated logo (build-time Vite flag; must also be added to `Dockerfile` ARG and `test_docker_env_sync.py` exclusion list)
 - `VITE_FEATURE_RAG_CITATIONS` - Perplexity-style inline citations & collapsible Sources section for RAG responses (build-time Vite flag; defaults to `false`; must also be added to `Dockerfile` ARG and `test_docker_env_sync.py` exclusion list)
+
+### Helm Chart: Keep Every Setting and Config File in Sync
+
+`deploy/helm/` is the supported Kubernetes/OpenShift deployment (guide: `docs/admin/helm-chart.md`). **Every environment variable and every config file or config option ATLAS reads must also be added to the Helm chart, and kept up to date there, in the same PR that adds or changes it:**
+
+- **New or changed environment variable** (an `AppSettings` field, a `.env.example` entry, or a variable read with `os.environ`): add it to `deploy/helm/values.yaml` under `env` (active with a safe default, or as a commented `# NAME: "default"` line in the matching group). Credentials (`*_KEY`, `*_SECRET`, `*_PASSWORD`, `*_TOKEN`, `*_SALT`) go in the commented `secrets.values` list instead, never in `env`. If the chart must set it itself (like `CHAT_HISTORY_DB_URL` or `REDIS_URL`), wire it in `templates/` and add it to the chart-managed list at the top of `env`. Renamed or removed variables are renamed or removed in the chart too.
+- **New config file, or a new/changed option in one**: update the example in `deploy/helm/files/config/` (or add the file there) so it still loads, list it in the `config.files` comment in `values.yaml`, and make sure the deployment mounts it (`templates/deployment.yaml`, `atlas.configFiles` in `templates/_helpers.tpl`).
+- **New writable path, port, probe or startup requirement**: reflect it in `templates/deployment.yaml` (volumes, probes, init containers) and in `deploy/kubernetes/` when it applies there.
+
+`atlas/tests/test_helm_chart_sync.py` fails when an `AppSettings` or `.env.example` variable is missing from `values.yaml`, when a credential sits in `env`, or when a chart config file no longer loads with the server's models. `bash test/helm_render_checks.sh` (CI) runs `helm lint --strict` and `helm template` across the supported configurations; run both before pushing.
 
 ## Per-User LLM API Keys
 
@@ -509,4 +520,4 @@ The run must end with no failures. Tests marked `xfail(strict=True)` describe #1
 
 ### Staging deployment (issue #1129)
 
-`deploy/kubernetes/` holds the Kubernetes/OpenShift staging overlay (three replicas, shared Redis/PostgreSQL/S3, no affinity or sticky sessions); runbook in `docs/admin/kubernetes-staging.md`. It is deployment validation, not a per-PR gate. `bash test/k8s_render_checks.sh` (CI) renders it offline; keep it passing when changing settings, probes or the image recipe. Schema migrations run from every pod's `migrate` init container under a PostgreSQL advisory lock (`atlas/modules/chat_history/schema_migration.py`); a new Alembic revision needs no deployment change.
+`deploy/helm/` is the general-purpose Helm chart (see "Helm Chart: Keep Every Setting and Config File in Sync"; render checks in `bash test/helm_render_checks.sh`). `deploy/kubernetes/` holds the Kubernetes/OpenShift staging overlay (three replicas, shared Redis/PostgreSQL/S3, no affinity or sticky sessions); runbook in `docs/admin/kubernetes-staging.md`. It is deployment validation, not a per-PR gate. `bash test/k8s_render_checks.sh` (CI) renders it offline; keep it passing when changing settings, probes or the image recipe. Schema migrations run from every pod's `migrate` init container under a PostgreSQL advisory lock (`atlas/modules/chat_history/schema_migration.py`); a new Alembic revision needs no deployment change.

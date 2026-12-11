@@ -1,0 +1,115 @@
+{{- if .Values.redis.enabled }}
+{{- $name := include "atlas.redis.fullname" . -}}
+{{- $r := .Values.redis -}}
+{{- $secretName := $r.auth.existingSecret | default (include "atlas.secretName" .) -}}
+{{- $secretKey := ternary $r.auth.existingSecretPasswordKey "REDIS_PASSWORD" (ne $r.auth.existingSecret "") -}}
+# Single-instance Redis for live session state and run coordination, without
+# persistence. maxmemory stays unset (noeviction): evicting a run's claim
+# record cancels the run. Use externalRedis for a managed/HA Redis.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "session-store") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "atlas.selectorLabels" (dict "ctx" . "component" "session-store") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Restart Redis when the chart-managed password changes, so it never
+        # keeps an old password the restarted API no longer sends.
+        checksum/auth: {{ printf "%s/%s/%s" (include "atlas.redis.password" .) $r.auth.existingSecret $r.auth.existingSecretPasswordKey | sha256sum }}
+      labels:
+        {{- include "atlas.labels" (dict "ctx" . "component" "session-store") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with include "atlas.imagePullSecrets" . | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      securityContext:
+        {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" $r.podSecurityContext) | nindent 8 }}
+      containers:
+        - name: redis
+          image: {{ include "atlas.imageRef" (dict "image" $r.image "defaultTag" "7-alpine") | quote }}
+          imagePullPolicy: {{ $r.image.pullPolicy }}
+          args:
+            - redis-server
+            - --requirepass
+            - $(REDIS_PASSWORD)
+            - --appendonly
+            - "no"
+            - --save
+            - ""
+            - --maxclients
+            - {{ $r.maxClients | quote }}
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $secretKey }}
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: {{ $secretKey }}
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: redis
+            periodSeconds: 20
+          {{- with $r.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $r.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+      {{- with $r.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $r.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $r.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "session-store") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "atlas.selectorLabels" (dict "ctx" . "component" "session-store") | nindent 4 }}
+  ports:
+    - name: redis
+      port: {{ $r.service.port }}
+      targetPort: redis
+{{- end }}

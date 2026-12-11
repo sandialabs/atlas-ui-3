@@ -98,6 +98,18 @@ def test_apply_bumps_sources_and_reshapes_changelog(release_bump, sandbox):
     assert "## [0.6.0] - 2026-09-22" in changelog
 
 
+def test_apply_bumps_helm_chart_app_version(release_bump, sandbox):
+    _write_changelog(sandbox, "### PR #1 - 2026-10-01\n- A change.")
+    chart = sandbox / "deploy" / "helm" / "Chart.yaml"
+    chart.parent.mkdir(parents=True)
+    chart.write_text('apiVersion: v2\nname: atlas\nversion: 0.1.0\nappVersion: "0.6.0"\n')
+    assert release_bump.main(["apply", "--version", "0.7.0", "--date", "2026-10-06"]) == 0
+    text = chart.read_text()
+    assert 'appVersion: "0.7.0"' in text
+    # The chart's own version is not the app version.
+    assert "version: 0.1.0" in text
+
+
 def test_apply_refuses_empty_release(release_bump, sandbox):
     _write_changelog(sandbox, "")
     assert release_bump.main(["apply", "--version", "0.7.0", "--date", "2026-10-06"]) == 2

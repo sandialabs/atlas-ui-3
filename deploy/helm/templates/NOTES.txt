@@ -1,0 +1,53 @@
+ATLAS {{ .Values.image.tag | default .Chart.AppVersion }} is deployed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+Watch the rollout (the first start runs schema migrations and MCP discovery):
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "atlas.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+{{- $url := include "atlas.publicUrl" . }}
+{{- if $url }}
+
+ATLAS URL: {{ $url }}
+{{- else }}
+
+No ingress, route or publicUrl is configured. To try it locally:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "atlas.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+  curl http://127.0.0.1:{{ .Values.service.port }}/api/health
+{{- end }}
+
+Run the release test:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+Authentication:
+{{- if include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED") }}
+  OIDC login is enabled. Register this redirect URI with your identity provider:
+    {{ index (.Values.env | default dict) "OIDC_REDIRECT_URI" | default (printf "%s/auth/oidc/callback" ($url | default "https://<public-host>")) }}
+{{- else if include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_PROXY_SECRET_ENABLED") }}
+  Header auth behind an authenticating proxy. The proxy must set
+  {{ index (.Values.env | default dict) "AUTH_USER_HEADER" | default "X-User-Email" }} and send the shared secret in {{ index (.Values.env | default dict) "PROXY_SECRET_HEADER" | default "X-Proxy-Secret" }}.
+  {{- if has "PROXY_SECRET" (include "atlas.generatedKeys" . | fromJsonArray) }}
+  The secret was generated; read it with:
+    kubectl -n {{ .Release.Namespace }} get secret {{ include "atlas.secretName" . }} -o jsonpath='{.data.PROXY_SECRET}' | base64 -d
+  {{- end }}
+  Requests without it are rejected (health endpoints excepted).
+{{- else }}
+  WARNING: neither OIDC nor the proxy secret is enabled. Make sure only a
+  trusted proxy can reach ATLAS, or anyone can claim any identity by header.
+{{- end }}
+{{- if and (not (include "atlas.database.enabled" .)) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) }}
+
+NOTE: chat history uses the image's DuckDB file under {{ .Values.persistence.data.mountPath }}
+{{- if not .Values.persistence.data.enabled }} on an emptyDir: it is lost when the pod restarts{{ end }}.
+Configure postgresql or externalDatabase for durable history.
+{{- end }}
+{{- if ne (index (.Values.env | default dict) "USE_MOCK_S3" | default "false" | toString | lower) "false" }}
+
+NOTE: env.USE_MOCK_S3 is true: uploaded files live inside the pod and are
+lost on restart. Configure S3 (env.USE_MOCK_S3=false, env.S3_*, secrets) for production.
+{{- end }}
+{{- if .Values.postgresql.enabled }}
+
+The bundled PostgreSQL is a single unreplicated instance without backups.
+Use externalDatabase for production.
+{{- end }}
