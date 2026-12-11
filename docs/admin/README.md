@@ -46,6 +46,7 @@ For administrators responsible for deploying, configuring, and managing Atlas UI
 - [Context Tracking and Compaction](context-compaction.md) - Context meter, manual/automatic compaction, model context windows and settings
 - [Parallel Conversation Runs](parallel-conversation-runs.md) - Concurrent agent runs, per-user caps, and background execution
 - [Agent Runs REST API](agent-runs-api.md) - Master-key service API to launch, poll, follow up and cancel agent runs on behalf of users
+- [Inbound A2A (Agent2Agent) endpoint](a2a.md) - Protocol interoperability, configuration, and operational limitations
 - [PyPI Release Guide](pypi-releases.md) - Publishing the `atlas-chat` package
 
 ## UI Customization

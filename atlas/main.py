@@ -133,6 +133,7 @@ from atlas.modules.config.settings import agent_mode_available, warn_removed_age
 from atlas.modules.file_storage.manager import FileManager
 from atlas.modules.help.help_config import report_help_config_problem, resolve_help_config
 from atlas.routes.admin_routes import admin_router
+from atlas.routes.a2a_routes import router as a2a_router
 from atlas.routes.agent_run_routes import router as agent_run_router
 from atlas.routes.audio_routes import audio_router
 
@@ -1852,6 +1853,8 @@ app.include_router(llm_default_model_router)
 app.include_router(mcp_auth_router)
 app.include_router(conversation_router)
 app.include_router(agent_run_router)
+# Inbound A2A: 404 unless FEATURE_A2A_ENABLED (and the agent-runs ground) is on.
+app.include_router(a2a_router)
 app.include_router(user_prompt_router)
 app.include_router(prompt_library_router)
 app.include_router(persona_router)

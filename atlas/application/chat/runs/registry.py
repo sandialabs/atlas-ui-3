@@ -349,6 +349,9 @@ class RunRegistry:
         self._listeners: Dict[str, List[Callable[[RunRecord], None]]] = {}
         # Every-run observers, any owner (the lease coordinator, #1128).
         self._observers: List[Callable[[RunRecord], None]] = []
+        # Opt-in per-run token listeners (A2A token streaming). Empty unless
+        # something subscribes, so the token hot path pays one truthiness test.
+        self._token_listeners: Dict[str, List[Callable[[str, bool, bool], None]]] = {}
 
     # ------------------------------------------------------------------
     # Configuration
@@ -859,6 +862,43 @@ class RunRegistry:
         if record is None or record.is_terminal:
             return
         record.stream.observe(token, is_first, is_last)
+        if self._token_listeners:
+            self._notify_token(run_id, token, is_first, is_last)
+
+    def _notify_token(self, run_id: str, token: str, is_first: bool, is_last: bool) -> None:
+        for listener in list(self._token_listeners.get(run_id, ())):
+            try:
+                listener(token, is_first, is_last)
+            except Exception:  # a bad listener must never break the run
+                logger.debug("Run token listener raised", exc_info=True)
+
+    def add_token_listener(
+        self, run_id: str, listener: Callable[[str, bool, bool], None]
+    ) -> Callable[[], None]:
+        """Call ``listener(token, is_first, is_last)`` for each streamed token of a run.
+
+        Invoked synchronously from ``note_stream_token`` -- on the event loop,
+        inside the run's own task, after the replay buffer has taken the token
+        -- so a listener must not block or await; hand the token off and
+        return. A listener that raises is logged and skipped. Nothing is
+        delivered for a terminal or unknown run, and the run's listeners are
+        dropped when it is removed. Returns an unsubscribe callable (safe to
+        call twice, or from inside the listener).
+        """
+        self._token_listeners.setdefault(run_id, []).append(listener)
+
+        def _unsubscribe() -> None:
+            listeners = self._token_listeners.get(run_id)
+            if not listeners:
+                return
+            try:
+                listeners.remove(listener)
+            except ValueError:
+                pass
+            if not listeners:
+                self._token_listeners.pop(run_id, None)
+
+        return _unsubscribe
 
     def note_event(self, run_id: Optional[str], frame: Any) -> None:
         """Keep a run's status in step with the frames it emits.
@@ -1135,6 +1175,7 @@ class RunRegistry:
 
     def remove(self, run_id: str) -> None:
         record = self._runs.pop(run_id, None)
+        self._token_listeners.pop(run_id, None)
         if record is None:
             return
         if record.parent_run_id:
