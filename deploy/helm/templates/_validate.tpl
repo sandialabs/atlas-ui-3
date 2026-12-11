@@ -20,7 +20,7 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- fail "More than one ATLAS replica needs real S3 storage: set env.USE_MOCK_S3=\"false\" and the env.S3_* settings (the mock keeps files inside one pod)." -}}
 {{- end -}}
 {{- if include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED") -}}
-{{- if eq (include "atlas.oidcSessionStore" .) "memory" -}}
+{{- if eq (include "atlas.oidcSessionStore" $) "memory" -}}
 {{- fail "More than one ATLAS replica with OIDC needs shared login sessions: remove env.OIDC_SESSION_STORE=\"memory\" (auto uses the chart's Redis) or set it to \"redis\"." -}}
 {{- end -}}
 {{- /* Shared OIDC sessions arrived after 0.16.0 (#1293); older images keep
@@ -61,6 +61,13 @@ logins in one pod. Only release tags can be compared. */ -}}
 {{- if and (index $.Values $svc).enabled (not $auth.existingSecret) (not $auth.password) (not $.Values.secrets.generate) -}}
 {{- fail (printf "The bundled %s needs a password: set %s.auth.password or %s.auth.existingSecret, or set secrets.generate=true to let the chart generate and keep one." (ternary "PostgreSQL" "Redis" (eq $svc "postgresql")) $svc $svc) -}}
 {{- end -}}
+{{- end -}}
+{{- $sessionStore := include "atlas.oidcSessionStore" . -}}
+{{- if not (has $sessionStore (list "auto" "memory" "redis")) -}}
+{{- fail (printf "env.OIDC_SESSION_STORE=%q is not one of auto, memory, redis (ATLAS would refuse to start)." $sessionStore) -}}
+{{- end -}}
+{{- if and (eq $sessionStore "redis") (not (include "atlas.redis.enabled" .)) -}}
+{{- fail "env.OIDC_SESSION_STORE=\"redis\" needs the shared Redis: set redis.enabled=true or externalRedis (ATLAS would refuse to start)." -}}
 {{- end -}}
 {{- /* Header identity without the proxy secret is spoofable by anything that
 can reach the API port. With OIDC on, atlas.headerAuthDefaultOff turns the
@@ -111,6 +118,11 @@ header off; without OIDC the operator must accept the risk explicitly. */ -}}
 {{- end -}}
 {{- $chartSecretKeys := concat (include "atlas.secretValueKeys" . | fromJsonArray) (.Values.secrets.existingSecretKeys | default list) -}}
 {{- $guarded := include "atlas.guardedEnvKeys" . | fromJsonArray -}}
+{{- range $chartSecretKeys -}}
+{{- if has . $guarded -}}
+{{- fail (printf "secrets.values / secrets.existingSecretKeys %s is a setting the chart validates or manages (it would collide with or override the chart's value): use env, or postgresql/externalDatabase and redis/externalRedis for connection settings." .) -}}
+{{- end -}}
+{{- end -}}
 {{- range .Values.extraEnv -}}
 {{- if has .name $guarded -}}
 {{- fail (printf "extraEnv %s is a setting the chart validates or manages: set it under env (or the chart's postgresql/redis settings) instead." .name) -}}

@@ -586,6 +586,13 @@ def _review_pr1298() -> None:
                                       "extraVolumeMounts": [{"name": "db-ca", "mountPath": "/etc/db-ca"}]})])
     migrate = api_deployment(docs)["spec"]["template"]["spec"]["initContainers"][0]
     assert {"name": "db-ca", "mountPath": "/etc/db-ca"} in migrate["volumeMounts"], migrate["volumeMounts"]
+    # Chart-managed names are refused in secret sources too, and the session store is checked.
+    render_fails({"secrets.values.DB_PASSWORD": "x"}, "is a setting the chart validates or manages")
+    render_fails({"secrets.existingSecret": "s", "secrets.existingSecretKeys[0]": "PORT"},
+                 "is a setting the chart validates or manages")
+    render_fails({"env.OIDC_SESSION_STORE": "redsi"}, "is not one of auto, memory, redis")
+    render_fails({"env.OIDC_SESSION_STORE": "redis", "redis.enabled": False}, "needs the shared Redis")
+    render({"env.OIDC_SESSION_STORE": " Redis "})
     # helm test fails a degraded deployment.
     test_pod = next(d for d in render() if d["kind"] == "Pod")
     assert 'status != "healthy"' in test_pod["spec"]["containers"][0]["command"][-1]
