@@ -158,6 +158,7 @@ from atlas.routes.litellm_gateway_routes import default_model_router as llm_defa
 from atlas.routes.litellm_gateway_routes import router as litellm_gateway_router
 from atlas.routes.llm_auth_routes import router as llm_auth_router
 from atlas.routes.mcp_auth_routes import router as mcp_auth_router
+from atlas.routes.memory_routes import router as memory_router
 from atlas.routes.oidc_auth_routes import api_router as oidc_api_router
 from atlas.routes.oidc_auth_routes import browser_router as oidc_browser_router
 from atlas.routes.persona_routes import router as persona_router
@@ -1853,6 +1854,7 @@ app.include_router(mcp_auth_router)
 app.include_router(conversation_router)
 app.include_router(agent_run_router)
 app.include_router(user_prompt_router)
+app.include_router(memory_router)
 app.include_router(prompt_library_router)
 app.include_router(persona_router)
 app.include_router(workspace_router)
@@ -2827,6 +2829,9 @@ async def websocket_endpoint(websocket: WebSocket):
                             # never deliberately chosen, so a stranded-sources
                             # warning would fire on every turn (#930 review).
                             data_sources_auto=data.get("data_sources_auto", False),
+                            # The "Use memory" switch: only an explicit true
+                            # turns built-in memory on for this turn.
+                            use_memory=data.get("use_memory") is True,
                             user_email=user_email,  # Use authenticated user from connection
                             agent_mode=data.get("agent_mode", False),
                             agent_max_steps=data.get("agent_max_steps", 10),

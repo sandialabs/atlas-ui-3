@@ -23,6 +23,7 @@ from atlas.modules.mcp_tools.atlas_server import (
     DISCOVER_TOOL_NAME,
     LAUNCH_GATED_TOOL_NAMES,
     SEARCH_TOOL_NAME,
+    is_memory_tool,
     launch_tool_enabled,
     normalize_tool_name,
     search_tools_enabled,
@@ -91,6 +92,10 @@ def _atlas_tools_info(
         if full_name in (SEARCH_TOOL_NAME, DISCOVER_TOOL_NAME) and not search_enabled:
             continue
         if full_name in LAUNCH_GATED_TOOL_NAMES and not launch_enabled:
+            continue
+        if is_memory_tool(full_name):
+            # Memory tools are never picked in the tools panel: the "Use
+            # memory" switch adds all of them to a turn server-side.
             continue
         function = schema["function"]
         tool_name = full_name.removeprefix(f"{ATLAS_SERVER_NAME}_")
@@ -269,6 +274,7 @@ async def get_config_shell(
             "chat_history_save_modes": ["none", "local", "server"] if app_settings.feature_chat_history_enabled else [],
             "custom_prompts": app_settings.custom_prompts_effective,
             "prompt_library": app_settings.prompt_library_effective,
+            "memory": app_settings.memory_effective,
             "compliance_levels": app_settings.feature_compliance_levels_enabled,
             "compliance_level_required": app_settings.compliance_level_required_effective,
             "splash_screen": app_settings.feature_splash_screen_enabled,
@@ -604,6 +610,7 @@ async def get_config(
             "chat_history_save_modes": ["none", "local", "server"] if app_settings.feature_chat_history_enabled else [],
             "custom_prompts": app_settings.custom_prompts_effective,
             "prompt_library": app_settings.prompt_library_effective,
+            "memory": app_settings.memory_effective,
             "compliance_levels": app_settings.feature_compliance_levels_enabled,
             "compliance_level_required": app_settings.compliance_level_required_effective,
             "splash_screen": app_settings.feature_splash_screen_enabled,

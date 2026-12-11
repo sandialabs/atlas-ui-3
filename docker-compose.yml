@@ -65,6 +65,8 @@ services:
       - FEATURE_CUSTOM_PROMPTS_ENABLED=false
       # Team-shared prompt library (issue #1169; needs custom prompts and chat history)
       - FEATURE_PROMPT_LIBRARY_ENABLED=false
+      # Built-in memory (requires chat history); see docs/admin/memory.md
+      - FEATURE_MEMORY_ENABLED=false
       # Parallel conversation runs (issue #884). Applies to agent-mode turns
       # saved to the server; see docs/admin/parallel-conversation-runs.md.
       # Counts every run that has not finished, including one paused on a tool

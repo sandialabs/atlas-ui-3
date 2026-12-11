@@ -62,6 +62,7 @@ from .preprocessors.message_builder import build_session_context
 from .utilities import error_handler, file_processor
 from .utilities.conversation_loader import load_messages_into_history
 from .utilities.interrupted_turn import MODEL_FAILURE_ERRORS, close_open_turn
+from .utilities.memory_turn import memory_refusal_for_turn
 
 logger = logging.getLogger(__name__)
 
@@ -884,6 +885,23 @@ class ChatService:
                 )
         session.context["compliance_level"] = active_classification
         session.context["model_data_classifications"] = model_classifications
+
+        # Built-in memory for this turn, decided here from trusted state and
+        # set every turn so a previous turn's value never lingers. Only an
+        # explicit ``use_memory=True`` from the client turns it on; it stays
+        # off in incognito and, when compliance levels are enforced, without a
+        # concrete level ("All Levels"). The orchestrator offers or strips the
+        # memory tools from this flag and execution re-checks it.
+        use_memory = kwargs.pop("use_memory", False) is True
+        memory_refusal = memory_refusal_for_turn(
+            use_memory=use_memory,
+            app_settings=getattr(_config_manager, "app_settings", None),
+            incognito=turn_is_incognito,
+            compliance_level=active_classification,
+        )
+        session.context["memory_requested"] = use_memory
+        session.context["memory_enabled"] = use_memory and memory_refusal is None
+        session.context["memory_refusal"] = memory_refusal if use_memory else None
 
         # Opt-in fine-tune capture: when both the system flag and this user's
         # consent are on, activate a capture context for the turn so the LLM

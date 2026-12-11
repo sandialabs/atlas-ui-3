@@ -1,0 +1,370 @@
+"""Built-in memory: policy, lifecycle and partition isolation over a real DuckDB.
+
+The isolation matrix is the core guarantee: memories, topics, revisions and
+references of one (user, classification) partition never surface in, or touch,
+another partition -- whichever operation is used.
+"""
+
+import json
+from itertools import product
+from types import SimpleNamespace
+
+import pytest
+
+from atlas.modules.chat_history.database import reset_engine
+from atlas.modules.memory.memory_partition import (
+    UNCLASSIFIED,
+    MemoryPartition,
+    MemoryUnavailable,
+    resolve_partition,
+)
+from atlas.modules.memory.memory_policy import (
+    MemoryPolicyError,
+    parse_expiry,
+    utcnow,
+    validate_summary,
+)
+from atlas.modules.memory.memory_repository import MemoryConflict, MemoryNotFound
+
+
+@pytest.fixture(autouse=True)
+def _clean_engine():
+    reset_engine()
+    yield
+    reset_engine()
+
+
+@pytest.fixture
+def factory(tmp_path):
+    from atlas.modules.chat_history import get_session_factory, init_database
+
+    init_database(f"duckdb:///{tmp_path / 'memory.db'}")
+    return get_session_factory()
+
+
+@pytest.fixture
+def service(factory):
+    from atlas.modules.memory.memory_service import MemoryService
+
+    return MemoryService(factory, max_per_partition=50)
+
+
+def _seed_topics(service, partition, *names):
+    for name in names:
+        service.create_topic(
+            partition, name, f"Everything about {name} for this test partition.",
+            f"Needed for the {name} test fixture; nothing else fits here.",
+        )
+
+
+def _write(service, partition, summary="The deploy port is 8443 on staging.", topics=("ops-notes", "network-facts")):
+    return service.write(partition, summary=summary, body="Seen in the runbook.", topics=list(topics))
+
+
+# -- policy -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [
+    "Too short.",
+    "No terminal punctuation here at all",
+    "First sentence is here. Second sentence follows it.",
+    "x" * 300 + ".",
+    "The service listens on port 8080. It restarts nightly.",
+    "Use the backup plan B. Then page the on-call engineer.",
+    "Deploys run at 09:00. 2 replicas stay up during them.",
+    "Use v2. for the API and the new client.",
+])
+def test_summary_must_be_one_sentence(bad):
+    with pytest.raises(MemoryPolicyError):
+        validate_summary(bad)
+
+
+def test_summary_allows_listed_abbreviations():
+    assert validate_summary("Use the v2 API, e.g. the new client, for exports etc. on staging.")
+    assert validate_summary("Prefer Postgres vs. DuckDB for shared deployments.")
+
+
+@pytest.mark.parametrize("value", ["1000000000d", "99999999y", "9999999999999w"])
+def test_huge_relative_expiry_is_a_policy_error(value):
+    with pytest.raises(MemoryPolicyError):
+        parse_expiry(value, utcnow())
+
+
+def test_expiry_parsing():
+    now = utcnow()
+    assert parse_expiry(None, now) is None
+    assert parse_expiry("never", now) is None
+    assert parse_expiry("7d", now) > now
+    with pytest.raises(MemoryPolicyError):
+        parse_expiry("2001-01-01", now)
+
+
+def test_write_requires_two_existing_topics(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes")
+    with pytest.raises(MemoryPolicyError, match="at least 2"):
+        _write(service, p, topics=("ops-notes",))
+    with pytest.raises(MemoryPolicyError, match="unknown topic"):
+        _write(service, p, topics=("ops-notes", "missing-topic"))
+
+
+def test_near_duplicate_topic_needs_justification_naming_it(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "deploy-notes")
+    with pytest.raises(MemoryPolicyError, match="looks close"):
+        service.create_topic(p, "deploy-steps", "How deployments are performed step by step.",
+                             "A different focus than other deployment material.")
+    created = service.create_topic(
+        p, "deploy-steps", "How deployments are performed step by step.",
+        "deploy-notes holds observations; this holds ordered procedures only.",
+    )
+    assert created["compared_against"] == ["deploy-notes"]
+
+
+# -- lifecycle ----------------------------------------------------------------
+
+
+def test_lifecycle_edit_append_invalidate(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    m = _write(service, p)
+    edited = service.edit(p, m["id"], old="runbook", new="staging runbook")
+    assert edited["body"] == "Seen in the staging runbook."
+    assert edited["revision"] == 2
+    appended = service.append(p, m["id"], text="Confirmed twice.")
+    assert appended["body"].endswith("Confirmed twice.")
+    newer = _write(service, p, summary="The deploy port moved to 9443 on staging.")
+    retired = service.invalidate(p, m["id"], reason="Port changed in the November rollout.",
+                                 superseded_by=newer["id"])
+    assert retired["status"] == "superseded"
+    with pytest.raises(MemoryPolicyError, match="frozen"):
+        service.edit(p, m["id"], summary="Another one-sentence summary for it.")
+    history = service.read(p, m["id"], include_history=True)["history"]
+    assert [h["change_kind"] for h in history] == ["create", "edit:body", "append", "invalidate"]
+    assert {h["actor"] for h in history} == {"model"}
+    # Retired memories drop out of default search.
+    assert [r["id"] for r in service.search(p, "port")["results"]] == [newer["id"]]
+
+
+def test_append_never_shortens_expiry(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    m = service.write(p, summary="The VPN token rotates every month.", body="b",
+                      topics=["ops-notes", "network-facts"], expires_at="60d")
+    after = service.append(p, m["id"], text="more", extend_expiry_to="1d")
+    assert after["expires_at"] == m["expires_at"]
+
+
+def test_search_ranks_summary_over_body(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    body_hit = service.write(p, summary="The office closes early on Fridays.",
+                             body="Unrelated mention of kubernetes.", topics=["ops-notes", "network-facts"])
+    summary_hit = service.write(p, summary="Kubernetes upgrades happen on Tuesdays.",
+                                body="b", topics=["ops-notes", "network-facts"])
+    assert [r["id"] for r in service.search(p, "kubernetes")["results"]] == [summary_hit["id"]]
+    full = [r["id"] for r in service.search(p, "kubernetes", scope="full")["results"]]
+    assert full == [summary_hit["id"], body_hit["id"]]
+
+
+def test_search_bounds_and_topic_filter_run_in_the_database(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts", "team-habits")
+    ops = [
+        service.write(p, summary=f"Ops fact number {i} is recorded here.", body="x" * 1000,
+                      topics=["ops-notes", "network-facts"])
+        for i in range(5)
+    ]
+    habit = service.write(p, summary="The team prefers short standups.", body="b",
+                          topics=["team-habits", "network-facts"])
+    newest = service.search(p, limit=3)
+    assert newest["truncated"] is True and len(newest["results"]) == 3
+    assert all("body" not in r for r in newest["results"])
+    exact = service.search(p, limit=6)
+    assert exact["truncated"] is False and len(exact["results"]) == 6
+    only_habits = service.search(p, topics=["team-habits"])
+    assert [r["id"] for r in only_habits["results"]] == [habit["id"]]
+    ops_ids = {r["id"] for r in service.search(p, topics=["ops-notes"], limit=50)["results"]}
+    assert ops_ids == {m["id"] for m in ops}
+    assert service.search(p, topics=["no-such-topic"])["results"] == []
+
+
+def test_concurrent_edit_has_one_winner(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    m = _write(service, p)
+    service.user_update(p, m["id"], {"body": "User rewrote it."}, expected_revision=1)
+    with pytest.raises(MemoryConflict):
+        service.user_update(p, m["id"], {"body": "Stale tab edit."}, expected_revision=1)
+
+
+def test_disable_hides_from_model_paths_only(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    m = _write(service, p)
+    service.set_disabled(p, m["id"], True)
+    assert service.search(p, "port")["results"] == []
+    with pytest.raises(MemoryNotFound):
+        service.read(p, m["id"])
+    with pytest.raises(MemoryNotFound):
+        service.edit(p, m["id"], summary="Changed while disabled, which must fail.")
+    assert service.list_topics(p)[0]["active_count"] == 0
+    user_view = service.search(p, "port", for_model=False)["results"]
+    assert [r["disabled"] for r in user_view] == [True]
+    service.set_disabled(p, m["id"], False)
+    assert [r["id"] for r in service.search(p, "port")["results"]] == [m["id"]]
+
+
+def test_delete_removes_every_trace(service, factory):
+    from atlas.modules.chat_history.memory_models import (
+        MemoryRecord,
+        MemoryRevisionRecord,
+        MemoryTopicMemberRecord,
+    )
+
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    old = _write(service, p)
+    new = _write(service, p, summary="The deploy port moved to 9443 on staging.")
+    service.invalidate(p, new["id"], reason="Wrong, reverted the same day.", superseded_by=old["id"])
+    deleted = service.delete(p, old["id"])
+    assert deleted is True
+    with factory() as s:
+        for model, col in ((MemoryRecord, MemoryRecord.id),
+                           (MemoryRevisionRecord, MemoryRevisionRecord.memory_id),
+                           (MemoryTopicMemberRecord, MemoryTopicMemberRecord.memory_id)):
+            assert s.query(model).filter(col == old["id"]).count() == 0
+        assert s.query(MemoryRecord).filter(MemoryRecord.superseded_by_id == old["id"]).count() == 0
+    deleted = service.delete(p, old["id"])
+    assert deleted is False
+
+
+def test_quota_per_partition(factory):
+    from atlas.modules.memory.memory_service import MemoryService
+
+    svc = MemoryService(factory, max_per_partition=1)
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(svc, p, "ops-notes", "network-facts")
+    _write(svc, p)
+    with pytest.raises(MemoryPolicyError, match="memory is full"):
+        _write(svc, p, summary="A second memory over the quota line.")
+
+
+# -- partition isolation -------------------------------------------------------
+
+USERS = ("alice@x.com", "bob@x.com")
+LEVELS = ("Public", "Internal", "HIPAA", UNCLASSIFIED)
+PARTITIONS = [MemoryPartition(u, lvl) for u, lvl in product(USERS, LEVELS)]
+
+
+def _populate(service):
+    written = {}
+    for p in PARTITIONS:
+        tag = f"{p.user_email.split('@')[0]}{LEVELS.index(p.classification)}"
+        _seed_topics(service, p, "shared-name", f"only-{tag}")
+        written[p] = service.write(
+            p, summary=f"Secret {tag} codeword is zebra.", body=f"body {tag}",
+            topics=["shared-name", f"only-{tag}"],
+        )
+    return written
+
+
+def test_isolation_matrix(service):
+    written = _populate(service)
+    for p in PARTITIONS:
+        mine = written[p]["id"]
+        found = [r["id"] for r in service.search(p, "zebra", for_model=False)["results"]]
+        assert found == [mine]
+        topics = {t["name"] for t in service.list_topics(p)}
+        assert len(topics) == 2 and "shared-name" in topics
+        assert [t["name"] for t in service.suggest_topics(p, "zebra codeword only")] != []
+        assert len(service.export(p)) == 1
+        for other in PARTITIONS:
+            if other == p:
+                continue
+            foreign = written[other]["id"]
+            with pytest.raises(MemoryNotFound):
+                service.read(p, foreign)
+            with pytest.raises(MemoryNotFound):
+                service.read(p, foreign, for_model=False)
+            with pytest.raises(MemoryNotFound):
+                service.edit(p, foreign, summary="Hijacked from another partition here.")
+            with pytest.raises(MemoryNotFound):
+                service.append(p, foreign, text="x")
+            with pytest.raises(MemoryNotFound):
+                service.invalidate(p, foreign, reason="cross partition attempt")
+            with pytest.raises(MemoryNotFound):
+                service.invalidate(p, mine, reason="cross partition supersede", superseded_by=foreign)
+            with pytest.raises(MemoryNotFound):
+                service.set_disabled(p, foreign, True)
+            with pytest.raises(MemoryPolicyError):
+                service.user_update(p, foreign, {"body": "x"})
+            deleted = service.delete(p, foreign)
+            assert deleted is False
+            # A topic name private to another partition does not resolve here.
+            other_only = next(t["name"] for t in service.list_topics(other) if t["name"] != "shared-name")
+            with pytest.raises(MemoryPolicyError, match="unknown topic"):
+                service.write(p, summary="Filing under a foreign topic must fail.", body="b",
+                              topics=["shared-name", other_only])
+    # Clearing one partition leaves every other untouched.
+    target = PARTITIONS[0]
+    assert service.delete_all(target) == 1
+    for p in PARTITIONS[1:]:
+        assert len(service.export(p)) == 1
+
+
+def test_no_row_ever_references_another_partition(service, factory):
+    from atlas.modules.chat_history.memory_models import (
+        MemoryRecord,
+        MemoryRevisionRecord,
+        MemoryTopicMemberRecord,
+        MemoryTopicRecord,
+    )
+
+    written = _populate(service)
+    for p in PARTITIONS:
+        service.edit(p, written[p]["id"], add_topics=[], summary="Updated secret codeword is still zebra.")
+    with factory() as s:
+        memories = {m.id: (m.user_email, m.classification) for m in s.query(MemoryRecord)}
+        topics = {t.id: (t.user_email, t.classification) for t in s.query(MemoryTopicRecord)}
+        for member in s.query(MemoryTopicMemberRecord):
+            key = (member.user_email, member.classification)
+            assert memories[member.memory_id] == key
+            assert topics[member.topic_id] == key
+        for rev in s.query(MemoryRevisionRecord):
+            assert memories[rev.memory_id] == (rev.user_email, rev.classification)
+            assert all(t in {"shared-name"} or t.startswith("only-") for t in json.loads(rev.topics_json))
+
+
+# -- partition resolution ------------------------------------------------------
+
+
+def _settings(compliance: bool):
+    return SimpleNamespace(feature_compliance_levels_enabled=compliance)
+
+
+def test_partition_without_compliance_is_single_bucket():
+    p = resolve_partition("Alice@X.com ", "HIPAA", _settings(False))
+    assert p == MemoryPartition("alice@x.com", UNCLASSIFIED)
+
+
+def test_partition_requires_a_level_when_enforced():
+    with pytest.raises(MemoryUnavailable, match="needs a compliance level"):
+        resolve_partition("a@x.com", None, _settings(True))
+
+
+def test_partition_canonicalizes_aliases_and_refuses_unknown_levels():
+    from atlas.core.compliance import get_compliance_manager
+
+    manager = get_compliance_manager()
+    assert manager.levels, "package compliance-levels.json should define levels"
+    assert resolve_partition("a@x.com", "SOC 2", _settings(True), manager).classification == "SOC2"
+    with pytest.raises(MemoryUnavailable, match="not defined"):
+        resolve_partition("a@x.com", "TopSecretish", _settings(True), manager)
+    with pytest.raises(MemoryUnavailable, match="no compliance levels"):
+        resolve_partition("a@x.com", "SOC2", _settings(True), SimpleNamespace(levels={}))
+
+
+def test_partition_requires_a_user():
+    with pytest.raises(MemoryUnavailable):
+        resolve_partition("", None, _settings(False))

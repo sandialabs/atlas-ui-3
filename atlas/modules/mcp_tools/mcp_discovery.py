@@ -21,11 +21,14 @@ from .atlas_server import (
     atlas_tool_schemas,
     is_atlas_tool,
     launch_tool_enabled,
+    memory_read_only,
+    memory_tools_enabled,
     normalize_tool_name,
     search_tools_enabled,
 )
 from .mcp_connect_timeout import connected_client
 from .mcp_errors import _is_unauthorized_error
+from .memory_tool_schemas import MEMORY_TOOL_NAMES
 from .sleep_tool import sleep_tool_enabled
 
 logger = logging.getLogger(__name__)
@@ -143,6 +146,21 @@ def _atlas_tool_flags() -> tuple:
     return sleep_enabled, search_enabled, launch_enabled
 
 
+def _memory_tool_flags() -> tuple:
+    """(memory_enabled, memory_writes_enabled) for the built-in memory tools.
+
+    Deployment-level only: whether a turn may use memory is decided by the
+    orchestrator (the user's switch, incognito, the compliance level) and
+    re-checked at execution, so a schema here never grants access by itself.
+    """
+    try:
+        settings = _client().config_manager.app_settings
+    except Exception:
+        return False, False
+    enabled = memory_tools_enabled(settings)
+    return enabled, enabled and not memory_read_only(settings)
+
+
 def _build_tool_index(available_tools) -> Dict[str, Dict[str, Any]]:
     """Full tool name -> {server, tool} for every discovered and built-in tool.
 
@@ -150,7 +168,8 @@ def _build_tool_index(available_tools) -> Dict[str, Dict[str, Any]]:
     map to ``tool: None`` and are dispatched by name at execution time.
     """
     index: Dict[str, Dict[str, Any]] = {
-        name: {'server': ATLAS_SERVER_NAME, 'tool': None} for name in ATLAS_TOOL_NAMES
+        name: {'server': ATLAS_SERVER_NAME, 'tool': None}
+        for name in (*ATLAS_TOOL_NAMES, *MEMORY_TOOL_NAMES)
     }
     for server_name, server_data in (available_tools or {}).items():
         if server_name == ATLAS_SERVER_NAME or server_name in LEGACY_SERVER_NAMES:
@@ -735,6 +754,7 @@ class DiscoveryMixin:
         missing = []
         withheld = []
         sleep_enabled, search_enabled, launch_enabled = _atlas_tool_flags()
+        memory_enabled, memory_writes_enabled = _memory_tool_flags()
         seen_atlas = set()
         for requested in tool_names:
             normalized = normalize_tool_name(requested)
@@ -747,6 +767,8 @@ class DiscoveryMixin:
                     sleep_enabled=sleep_enabled,
                     search_enabled=search_enabled,
                     launch_enabled=launch_enabled,
+                    memory_enabled=memory_enabled,
+                    memory_writes_enabled=memory_writes_enabled,
                 ))
                 continue
             entry = index.get(requested)

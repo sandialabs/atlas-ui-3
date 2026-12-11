@@ -972,6 +972,26 @@ class AppSettings(BaseSettings):
     # prompts, so enabling custom prompts never turns on cross-user sharing.
     # Effective only together with custom prompts and chat history (see
     # ``prompt_library_effective``).
+    # Built-in memory: per-user durable memories, partitioned by compliance
+    # level, offered to the model only when the user turns on "Use memory".
+    # Effective only together with chat history (``memory_effective``).
+    feature_memory_enabled: bool = Field(
+        False,
+        description="Enable built-in memory (requires chat history)",
+        validation_alias=AliasChoices("FEATURE_MEMORY_ENABLED"),
+    )
+    memory_read_only: bool = Field(
+        False,
+        description="Offer only the read memory tools to the model",
+        validation_alias=AliasChoices("MEMORY_READ_ONLY"),
+    )
+    memory_max_per_partition: int = Field(
+        5000,
+        ge=1,
+        le=100000,
+        description="Maximum memories per user per compliance level",
+        validation_alias=AliasChoices("MEMORY_MAX_PER_PARTITION"),
+    )
     feature_prompt_library_enabled: bool = Field(
         False,
         description="Enable the team-shared prompt library (requires custom prompts and chat history)",
@@ -1121,6 +1141,12 @@ class AppSettings(BaseSettings):
             self.feature_compliance_levels_enabled
             and self.feature_compliance_level_required
         )
+
+    @property
+    def memory_effective(self) -> bool:
+        """Whether built-in memory is usable: memories persist in the
+        chat-history database, so the feature needs chat history too."""
+        return bool(self.feature_memory_enabled and self.feature_chat_history_enabled)
 
     @property
     def workspaces_effective(self) -> bool:

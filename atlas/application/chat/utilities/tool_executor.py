@@ -21,6 +21,7 @@ from atlas.modules.mcp_tools.atlas_server import (
     ATLAS_SERVER_NAME,
     CANVAS_TOOL_NAME,
     LEGACY_SERVER_NAMES,
+    is_memory_tool,
     matcher_candidates,
     normalize_tool_name,
 )
@@ -571,15 +572,20 @@ async def execute_single_tool(
                 if (not result.success and result.error)
                 else None
             )
+            # Built-in memory text never reaches telemetry or log sidecars:
+            # keep the measurements, drop every content-bearing field.
+            memory_call = is_memory_tool(tool_name)
+            if memory_call:
+                error_attr = "memory tool refused" if error_attr else None
             set_attrs(span, {
                 "success": bool(result.success),
                 "duration_ms": (_time.monotonic_ns() - tool_start_ns) // 1_000_000,
                 "output_size": size_bytes(telemetry_content),
                 "output_sha256": sha256_full(telemetry_content),
-                "output_preview": preview(telemetry_content),
+                "output_preview": None if memory_call else preview(telemetry_content),
                 "error_message": error_attr,
             })
-            if result.success:
+            if result.success and not memory_call:
                 write_tool_output_sidecar(telemetry_content)
             return result
 
@@ -968,6 +974,10 @@ async def execute_single_tool(
                     # atlas_launch_subagent refuses to start a sub-conversation from an
                     # incognito turn, since the child would persist one (#925).
                     "incognito": session_context.get("incognito", False),
+                    # The user's "Use memory" switch for this turn, as decided
+                    # server-side (service.py). Memory tools refuse unless it
+                    # is exactly True.
+                    "memory_enabled": session_context.get("memory_enabled") is True,
                     # pass update callback so MCP client can emit progress
                     "update_callback": update_callback,
                     # Per-turn scratchpad (agent mode only) that the built-in
@@ -1205,10 +1215,17 @@ def prepare_tool_arguments(tool_call, session_context: Dict[str, Any], tool_mana
                     # execute_single_tool turns this into a failed ToolResult, so
                     # the model is told and can reissue.
                     name = getattr(tool_call.function, "name", "<unknown>")
-                    logger.warning(
-                        "Failed to parse tool arguments as JSON for %s. Raw: %r",
-                        name, raw_args,
-                    )
+                    if is_memory_tool(name):
+                        # Memory arguments carry memory text, which is never logged.
+                        logger.warning(
+                            "Failed to parse tool arguments as JSON for %s (%d chars, not logged)",
+                            name, len(str(raw_args)),
+                        )
+                    else:
+                        logger.warning(
+                            "Failed to parse tool arguments as JSON for %s. Raw: %r",
+                            name, raw_args,
+                        )
                     raise ToolError(
                         f"The arguments for '{name}' were not valid JSON, so the "
                         "tool was not run."
