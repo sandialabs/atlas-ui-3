@@ -586,7 +586,12 @@ export function createWebSocketHandler(deps) {
               }))
 
             if (canvasFiles.length > 0) {
-              setCanvasFiles(canvasFiles, { origin: 'progress_artifacts' })
+              // Inline files have no storage key; the producing call keeps
+              // one call's previews apart from another's of the same name.
+              setCanvasFiles(canvasFiles, {
+                origin: 'progress_artifacts',
+                producerId: data.invocation_id || updateData.invocation_id || updateData.tool_call_id || data.tool_call_id || null,
+              })
               if (display.primary_file) {
                 const idx = canvasFiles.findIndex(f => f.filename === display.primary_file)
                 setCurrentCanvasFileIndex(idx >= 0 ? idx : 0)

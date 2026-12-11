@@ -143,10 +143,22 @@ describe('canvas history: files and previews', () => {
   })
 
   it('a progress preview refreshing the same files updates one entry', () => {
-    const frame = b64 => ({ type: 'files', files: [{ filename: 'step.png', type: 'image', isInline: true, content_base64: b64 }], origin: 'progress_artifacts' })
+    const frame = b64 => ({ type: 'files', files: [{ filename: 'step.png', type: 'image', isInline: true, content_base64: b64 }], origin: 'progress_artifacts', producerId: 'call_p' })
     const h = run([frame('AAA'), frame('BBB')])
     expect(h.entries).toHaveLength(1)
     expect(h.entries[0].files[0].content_base64).toBe('BBB')
+  })
+
+  it('inline files of the same name from different calls stay separate entries', () => {
+    const frame = (producerId, b64) => ({ type: 'files', files: [{ filename: 'mcp_image_0.png', type: 'image', isInline: true, content_base64: b64 }], origin: 'progress_artifacts', producerId })
+    let h = run([frame('call_a', 'AAA'), frame('call_b', 'BBB')])
+    expect(h.entries.map(e => e.files[0].content_base64)).toEqual(['AAA', 'BBB'])
+    // A document between two previews: the next image is a new, shown entry,
+    // never a rewrite of the older one.
+    h = run([doc('d', 'Doc'), frame('call_a', 'CCC')], h)
+    expect(kinds(h)).toEqual(['files', 'files', 'text', 'files'])
+    expect(h.entries[0].files[0].content_base64).toBe('AAA')
+    expect(shown(h).files[0].content_base64).toBe('CCC')
   })
 
   it('repeated progress text from one tool updates one entry', () => {
@@ -226,6 +238,28 @@ describe('canvas history: rehydration and reconnect', () => {
     h = reduce(h, { type: 'mergeDocuments', docs: canvasDocumentEntries(serverRows) })
     expect(h.entries.map(e => e.text)).toEqual(['first doc', 'second doc'])
     expect(shown(h).text).toBe('second doc')
+  })
+
+  it('distinct stored documents with identical text are all kept, newest shown', () => {
+    const rows = ['A', 'B', 'A'].map((text, i) => ({ type: 'canvas_artifact', artifact_id: `run:${i}:c`, canvas_content: text }))
+    const h = run([
+      { type: 'switch', fromId: null, toId: 'conv', docs: canvasDocumentEntries(rows), cache: new Map() },
+      // The #1157 restore path re-shows the newest text.
+      { type: 'text', text: 'A' },
+    ])
+    expect(h.entries.map(e => e.text)).toEqual(['A', 'B', 'A'])
+    expect(selectedCanvasIndex(h)).toBe(2)
+  })
+
+  it('panel text shown before the documents merge takes the stored identity', () => {
+    const h = run([
+      { type: 'text', text: 'Stored doc' },
+      { type: 'mergeDocuments', docs: canvasDocumentEntries([{ type: 'canvas_artifact', artifact_id: 'r:0:c', canvas_content: 'Stored doc' }]) },
+      { type: 'mergeDocuments', docs: canvasDocumentEntries([{ type: 'canvas_artifact', artifact_id: 'r:0:c', canvas_content: 'Stored doc' }]) },
+    ])
+    expect(h.entries).toHaveLength(1)
+    expect(h.entries[0].invocationId).toBe(null)
+    expect(h.entries[0].restored).toBe(true)
   })
 
   it('stored rows with a reused bare id stay separate entries', () => {

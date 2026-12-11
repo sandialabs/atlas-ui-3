@@ -81,7 +81,13 @@ export function useFiles() {
   const setCanvasFiles = useCallback((files, meta = {}) => {
     setCanvasFilesState(files)
     if (Array.isArray(files) && files.length > 0) {
-      dispatchCanvas({ type: 'files', files, fileIndex: meta?.fileIndex || 0, origin: meta?.origin || 'canvas_files' })
+      dispatchCanvas({
+        type: 'files',
+        files,
+        fileIndex: meta?.fileIndex || 0,
+        origin: meta?.origin || 'canvas_files',
+        producerId: meta?.producerId || null,
+      })
     }
   }, [])
 

@@ -155,13 +155,14 @@ export function canvasDocumentEntries(messages) {
     const meta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {}
     const invocationId = msg.invocation_id || meta.invocation_id || null
     const toolCallId = msg.tool_call_id || meta.tool_call_id || null
-    const artifactId = msg.artifact_id || meta.artifact_id || invocationId || toolCallId || 'anon'
+    const artifactId = msg.artifact_id || meta.artifact_id || invocationId || toolCallId || null
     out.push({
-      id: uniqueId(out, `doc:${artifactId}`),
+      id: uniqueId(out, `doc:${artifactId || 'anon'}`),
       kind: 'text',
       text,
       invocationId,
       toolCallId,
+      artifactId,
       toolName: msg.tool_name || meta.tool_name || 'atlas_canvas',
       open: false,
       restored: true,
@@ -170,19 +171,36 @@ export function canvasDocumentEntries(messages) {
   return out
 }
 
-// Add stored documents this history does not hold yet. An entry already
-// present -- by id, or by identical text -- keeps its place and its text: the
-// stored copy of an in-flight run can be older than what the panel streamed.
-// Unseen documents (written while the socket was down, or by another tab)
-// are appended, so they become the newest entry.
+function hasDocumentIdentity(entry) {
+  return Boolean(entry.invocationId || entry.toolCallId || entry.artifactId)
+}
+
+// Add stored documents this history does not hold yet. A document this tab
+// already holds keeps its place and its text: the stored copy of an in-flight
+// run can be older than what the panel streamed. Unseen documents (written
+// while the socket was down, or by another tab) are appended, so they become
+// the newest entry.
+//
+// Identity decides, not text: two writes with the same content are two
+// documents. Text only matches where one side has no write identity -- an
+// unidentified stored row, or panel text a restore path showed before the
+// documents were merged; such an entry takes the stored document's identity.
 export function mergeCanvasDocuments(history, docs) {
   if (!Array.isArray(docs) || docs.length === 0) return history
   let entries = history.entries
   let changed = false
   for (const doc of docs) {
-    const known = entries.some(e => e.id === doc.id) ||
-      entries.some(e => e.kind === 'text' && e.text === doc.text)
-    if (known) continue
+    if (entries.some(e => e.id === doc.id)) continue
+    const sameText = (e) => e.kind === 'text' && e.text === doc.text
+    if (!hasDocumentIdentity(doc) && entries.some(sameText)) continue
+    const anonymous = entries.findIndex(e => sameText(e) && !hasDocumentIdentity(e))
+    if (anonymous !== -1) {
+      const next = entries.slice()
+      next[anonymous] = { ...entries[anonymous], ...doc, panelId: undefined }
+      entries = next
+      changed = true
+      continue
+    }
     entries = entries.concat({ ...doc, id: uniqueId(entries, doc.id) })
     changed = true
   }
@@ -231,11 +249,23 @@ export function upsertCanvasText(history, text, { id = null, toolName = '' } = {
 // A set of files for the panel. The same set again (a files_update followed by
 // the canvas_files frame for the same output, or a progress preview that
 // refreshes the same names) updates its entry instead of adding one.
-export function upsertCanvasFiles(history, files, { fileIndex = 0, origin = 'canvas_files' } = {}) {
+//
+// Stored files are named by their storage key, which is unique. Inline files
+// have only a filename, and different calls reuse names (mcp_image_0.png), so
+// an inline preview updates only the newest entry, and only when that entry
+// came from the same producing call (a provider can reuse call_0 per turn).
+export function upsertCanvasFiles(history, files, { fileIndex = 0, origin = 'canvas_files', producerId = null } = {}) {
   if (!Array.isArray(files) || files.length === 0) return history
-  const signature = filesSignature(files)
+  const inline = files.some(f => !f?.s3_key && !f?.url)
+  const signature = (inline ? `${producerId || 'anon'}::` : '') + filesSignature(files)
   const entries = history.entries
-  let index = entries.findIndex(e => e.kind === 'files' && e.signature === signature)
+  let index = -1
+  if (inline) {
+    const last = entries[entries.length - 1]
+    if (last && last.kind === 'files' && last.signature === signature) index = entries.length - 1
+  } else {
+    index = entries.findIndex(e => e.kind === 'files' && e.signature === signature)
+  }
   if (index === -1) {
     // files_update and canvas_files describe one tool output; the second
     // frame may list a subset (only canvas-viewable files), in a different
