@@ -192,7 +192,12 @@ function isCanvasDocument(entry) {
 // documents. Text only matches where one side has no write identity -- an
 // unidentified stored row, or panel text a restore path showed before the
 // documents were merged; such an entry takes the stored document's identity.
-export function mergeCanvasDocuments(history, docs) {
+//
+// `older`: the documents come from a snapshot of a run still in flight, which
+// is behind what this tab streamed. Unseen ones go before this tab's live,
+// not yet stored entries instead of after them, so they do not become the
+// newest entry and pull the view back from the newer live output.
+export function mergeCanvasDocuments(history, docs, { older = false } = {}) {
   if (!Array.isArray(docs) || docs.length === 0) return history
   let entries = history.entries
   let changed = false
@@ -218,7 +223,11 @@ export function mergeCanvasDocuments(history, docs) {
       changed = true
       continue
     }
-    entries = entries.concat({ ...doc, id: uniqueId(entries, doc.id) })
+    const added = { ...doc, id: uniqueId(entries, doc.id) }
+    const firstLive = older ? entries.findIndex(e => !e.restored) : -1
+    entries = firstLive === -1
+      ? entries.concat(added)
+      : [...entries.slice(0, firstLive), added, ...entries.slice(firstLive)]
     changed = true
   }
   return changed ? withEntries(history, entries) : history
@@ -450,7 +459,7 @@ export function canvasHistoryReducer(history, action) {
     case 'files': return upsertCanvasFiles(history, action.files, action)
     case 'fileIndex': return setCanvasEntryFileIndex(history, action.id, action.fileIndex)
     case 'customUI': return upsertCanvasCustomUI(history, action.customUI)
-    case 'mergeDocuments': return mergeCanvasDocuments(history, action.docs)
+    case 'mergeDocuments': return mergeCanvasDocuments(history, action.docs, action)
     case 'select': return selectCanvasEntry(history, action.id)
     case 'step': return stepCanvasEntry(history, action.delta)
     case 'follow': return followLatestCanvas(history)

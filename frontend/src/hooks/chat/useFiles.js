@@ -110,8 +110,8 @@ export function useFiles() {
     dispatchCanvas({ type: 'settleDocument', ...ref })
   }, [])
 
-  const mergeCanvasDocuments = useCallback((docs) => {
-    dispatchCanvas({ type: 'mergeDocuments', docs })
+  const mergeCanvasDocuments = useCallback((docs, options = {}) => {
+    dispatchCanvas({ type: 'mergeDocuments', docs, older: Boolean(options?.older) })
   }, [])
 
   const selectCanvasEntry = useCallback((id) => dispatchCanvas({ type: 'select', id }), [])

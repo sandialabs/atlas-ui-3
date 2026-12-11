@@ -2449,8 +2449,10 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// stored document. A document this tab already showed is left alone,
 		// so a file view that cleared the panel is not replaced by it.
 		// Every stored document the joined tab has not seen joins the canvas
-		// history; one it already holds is left alone (issue #1297).
-		mergeCanvasDocumentsRef.current?.(canvasDocumentEntries(conversationData.messages))
+		// history; one it already holds is left alone (issue #1297). An
+		// in-flight snapshot is behind the live stream, so what it adds is
+		// filed as older and does not take the view from newer live output.
+		mergeCanvasDocumentsRef.current?.(canvasDocumentEntries(conversationData.messages), { older: stillInFlight })
 		const restoredCanvas = latestCanvasArtifactContent(conversationData.messages)
 		const panelNow = canvasContentRef.current || ''
 		if (restoredCanvas && restoredCanvas !== panelNow && !canvasSeen(seenCanvasRef.current, conversationData.id, restoredCanvas) && !(stillInFlight && panelNow)) {

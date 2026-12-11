@@ -316,6 +316,17 @@ describe('canvas history: rehydration and reconnect', () => {
     expect(h.entries.map(e => e.text)).toEqual(['newer streamed text'])
   })
 
+  it('an in-flight snapshot files missed documents before newer live output', () => {
+    let h = run([doc('b', 'live B', 'run:1:b')])
+    const stored = canvasDocumentEntries([{ type: 'canvas_artifact', artifact_id: 'run:0:a', invocation_id: 'run:0:a', canvas_content: 'missed A' }])
+    h = reduce(h, { type: 'mergeDocuments', docs: stored, older: true })
+    expect(h.entries.map(e => e.text)).toEqual(['missed A', 'live B'])
+    expect(shown(h).text).toBe('live B')
+    // Following still works: the next live write shows.
+    h = reduce(h, doc('c', 'live C', 'run:1:c'))
+    expect(shown(h).text).toBe('live C')
+  })
+
   it('a document saved while disconnected is appended and shown', () => {
     let h = run([doc('call_0', 'first doc', 'run:0:call_0'), settle('call_0', 'run:0:call_0')])
     h = reduce(h, { type: 'mergeDocuments', docs: canvasDocumentEntries(serverRows) })
