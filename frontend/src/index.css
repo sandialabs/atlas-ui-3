@@ -1229,8 +1229,9 @@
      viewport-fit=cover, so the browser keeps the page inside the safe area
      (notch, home indicator). Opting in would need every fixed overlay
      (header menu, sidebar drawer, RAG panel, toasts) to pad for the insets.
-     The on-screen keyboard is handled by --app-viewport-height
-     (utils/visualViewportHeight.js), which tracks the visual viewport.
+     The on-screen keyboard is handled by --app-viewport-height and
+     --app-viewport-top (utils/visualViewportHeight.js), which track the
+     visual viewport.
    - Toolbar panels open from the toolbar row, not from each trigger, so a
      panel from a trigger near the right edge is not clipped off-screen. */
 @media (max-width: 639px) {
@@ -1284,6 +1285,33 @@
        under 3rem -- a visible height under the chrome plus 6.5rem -- where
        nothing above the composer fits anyway. */
     max-height: min(24rem, max(3rem, calc(var(--app-viewport-height, 100vh) - var(--atlas-chat-top, 5rem) - 4rem)));
+  }
+}
+
+/* iOS keyboard panning: anchor the chat shell to the visual viewport, not
+   the larger layout viewport. The transcript remains the scroll container. */
+@media (max-width: 639px) and (pointer: coarse) {
+  html[style*="--app-viewport-height"] #root {
+    position: fixed;
+    top: var(--app-viewport-top, 0px);
+    left: 0;
+    right: 0;
+    height: var(--app-viewport-height, 100dvh);
+    overflow: hidden;
+  }
+
+  /* Keep the focused text at 16px even if the root font is smaller. */
+  .composer-textarea {
+    font-size: max(16px, 1rem);
+  }
+
+  .composer-aux {
+    max-height: min(4.5rem, calc(var(--app-viewport-height, 100dvh) * 0.2));
+  }
+
+  /* Give the transcript room when the keyboard leaves a short viewport. */
+  .composer-shell:focus-within .composer-textarea {
+    min-height: min(4rem, calc(var(--app-viewport-height, 100dvh) * 0.16));
   }
 }
 

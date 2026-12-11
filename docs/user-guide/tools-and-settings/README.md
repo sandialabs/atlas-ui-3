@@ -1,6 +1,6 @@
 # Tools and Settings Panel (issue #836)
 
-Last updated: 2026-12-05
+Last updated: 2026-12-11
 
 The top bar used to carry three separate entry points -- a wrench for tools and
 integrations, a gear for settings, and a sun/moon for the theme. They are now
@@ -159,7 +159,10 @@ composer and shortens the switch to **Auto: On/Off**. The feedback button
 floats above the composer instead of taking a column beside it, and hides
 while you type; a phone or tablet held in landscape (a short touch screen)
 places it the same way, so the message box keeps the full width there too. The
-layout follows the on-screen keyboard.
+layout follows the on-screen keyboard. On narrow touch screens, the chat
+also follows the visible viewport if the browser pans when the message box
+takes focus. The panels above the composer remain scrollable, and the message
+box leaves room for the transcript.
 
 **General → Max Agent Iterations** bounds how many tool steps one agent turn
 may take. The slider's upper end is the ceiling your ATLAS administrator
