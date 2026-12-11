@@ -6,6 +6,9 @@ These tests verify that Atlas can parse tool results from both:
 """
 
 import json
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -13,6 +16,7 @@ from pydantic import BaseModel
 
 from atlas.domain.messages.models import ToolCall
 from atlas.modules.mcp_tools.client import MCPToolManager
+from atlas.modules.mcp_tools.mcp_result_processor import _describe_without_payloads
 
 
 class MockTextContent:
@@ -20,6 +24,31 @@ class MockTextContent:
     def __init__(self, text: str):
         self.text = text
         self.type = "text"
+
+
+IMAGE_DATA = "aW1hZ2UgYnl0ZXM="
+
+
+# Dataclasses, because their repr shows the field values as the SDK objects' does.
+@dataclass
+class ImageBlock:
+    data: str = IMAGE_DATA
+    mimeType: str = "image/png"
+    mime_type: str = "image/png"
+    type: str = "image"
+
+
+@dataclass
+class TextBlock:
+    text: str
+    type: str = "text"
+
+
+@dataclass
+class ContentOnlyResult:
+    content: list
+    structured_content: Optional[Any] = None
+    data: Optional[Any] = None
 
 
 class MockMCPResultWithStructuredContent:
@@ -123,6 +152,50 @@ class TestMCPToolResultParsing:
 
         assert "results" in normalized
         assert normalized["results"]["content"] == "Screenshot captured successfully"
+
+    def test_normalize_keeps_a_json_array_and_leaves_the_image_out(self):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        raw_result = ContentOnlyResult([TextBlock("[1, 2, 3]"), ImageBlock()])
+
+        normalized = manager._normalize_mcp_tool_result(raw_result)
+        artifacts, _, _ = manager._extract_v2_components(raw_result, "plots_series")
+
+        assert IMAGE_DATA not in json.dumps(normalized, default=str)
+        assert normalized == {"results": [1, 2, 3]}
+        assert [artifact["b64"] for artifact in artifacts] == [IMAGE_DATA]
+
+    @pytest.mark.parametrize("text, expected", [("[]", []), ('[{"id": 1}, {"id": 2}]', [{"id": 1}, {"id": 2}])])
+    def test_normalize_keeps_a_json_array_from_content_text(self, text, expected):
+        manager = MCPToolManager.__new__(MCPToolManager)
+
+        normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([TextBlock(text)]))
+
+        assert normalized == {"results": expected}
+
+    def test_normalize_describes_an_unextractable_result_without_its_image_data(self):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        raw_result = ContentOnlyResult([TextBlock("see the plot"), ImageBlock()], structured_content=[1])
+
+        normalized = manager._normalize_mcp_tool_result(raw_result)
+
+        assert normalized == {"results": "see the plot\n[image content omitted: image/png]"}
+
+    @pytest.mark.parametrize(
+        "raw_result, described",
+        [
+            (ContentOnlyResult([SimpleNamespace(type="image", data=IMAGE_DATA, mime_type="image/png")]),
+             "[image content omitted: image/png]"),
+            (ContentOnlyResult([SimpleNamespace(type="image", data=IMAGE_DATA, mimeType=IMAGE_DATA + "\nmore")]),
+             "[image content omitted]"),
+            (ContentOnlyResult([SimpleNamespace(type="text", text={"not": "a string"})]),
+             "[text content omitted]"),
+            (ContentOnlyResult([]), "<ContentOnlyResult result with no readable content>"),
+            (object(), "<object result with no readable content>"),
+        ],
+        ids=["mime_type", "unusual-mime", "non-string-text", "no-blocks", "no-content"],
+    )
+    def test_describe_without_payloads_names_blocks_and_never_copies_them(self, raw_result, described):
+        assert _describe_without_payloads(raw_result) == described
 
     @pytest.mark.asyncio
     async def test_execute_tool_extracts_artifacts_from_structured_content(self):

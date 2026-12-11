@@ -6,6 +6,7 @@ inlined into the textual result to avoid prompt bloat.
 """
 import json
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,30 @@ def _to_jsonable(value: Any) -> Any:
         return value
 
 
+def _short_label(value: Any) -> Optional[str]:
+    """A server sets these labels, so only a short plain one reaches the model."""
+    return value if isinstance(value, str) and re.fullmatch(r"[\w.+/-]{1,64}", value) else None
+
+
+def _describe_without_payloads(raw_result: Any) -> str:
+    """Describe a result nothing could be extracted from, without its data.
+
+    ``str(raw_result)`` would carry the base64 of every image block into the
+    text sent to the model.
+    """
+    parts = []
+    contents = getattr(raw_result, "content", None)
+    for item in contents if isinstance(contents, (list, tuple)) else ():
+        kind = getattr(item, "type", None)
+        text = getattr(item, "text", None)
+        if kind == "text" and isinstance(text, str):
+            parts.append(text)
+            continue
+        mime_type = _short_label(getattr(item, "mimeType", None)) or _short_label(getattr(item, "mime_type", None))
+        parts.append(f"[{_short_label(kind) or 'unknown'} content omitted{f': {mime_type}' if mime_type else ''}]")
+    return "\n".join(parts) or f"<{type(raw_result).__name__} result with no readable content>"
+
+
 class ResultProcessorMixin:
     """Normalize MCP tool results and extract v2 artifact components."""
 
@@ -52,7 +77,8 @@ class ResultProcessorMixin:
         Notes:
         - We never inline base64 file contents here to avoid prompt bloat.
         - Handles legacy key forms (result, meta-data, metadata).
-        - Falls back to stringifying the raw result if structured extraction fails.
+        - Falls back to the text blocks, with other blocks named but not
+          included, if structured extraction fails.
         """
         normalized: Dict[str, Any] = {}
         structured: Dict[str, Any] = {}
@@ -87,7 +113,11 @@ class ResultProcessorMixin:
                             if combined_text.strip().startswith(("{", "[")):
                                 try:
                                     logger.info("MCP tool result normalization: using content text JSON fallback for structured extraction")
-                                    structured = json.loads(combined_text)
+                                    parsed = json.loads(combined_text)
+                                    if not isinstance(parsed, dict):
+                                        # A list would fail the dict check below and nothing would be extracted.
+                                        return {"results": parsed}
+                                    structured = parsed
                                 except Exception:  # pragma: no cover - defensive
                                     # Not valid JSON, use as plain text result
                                     structured = {"results": combined_text}
@@ -145,7 +175,7 @@ class ResultProcessorMixin:
                     normalized.setdefault("results", str(pruned))
 
         if not normalized:
-            normalized = {"results": str(raw_result)}
+            normalized = {"results": _describe_without_payloads(raw_result)}
         return normalized
 
     def _extract_v2_components(self, raw_result: Any, tool_name: str):

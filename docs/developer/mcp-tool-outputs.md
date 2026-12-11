@@ -1,6 +1,6 @@
 # MCP Tool Outputs
 
-Last updated: 2026-09-10
+Last updated: 2026-12-09
 
 This guide covers the different ways MCP tools can return data to Atlas, including text results, artifacts, images, and iframes. MCP servers are independent processes that expose functions (tools) that the LLM can call.
 
@@ -78,6 +78,8 @@ For more details on how the canvas chooses viewers (including iframe support for
 When a tool returns an object (a `dict`), FastMCP 3.x advertises an auto-generated `output_schema` for it and, on the **client side**, validates the `structuredContent` of the response against that schema. The validator rebuilds a pydantic model / dataclass for the object — named `Root` when the schema carries no `title` (FastMCP prunes titles from advertised output schemas) — so `CallToolResult.data` arrives as a *model instance*, not a plain `dict`. `json.dumps` cannot serialize such an instance directly and raises `Object of type Root is not JSON serializable`.
 
 `atlas/modules/mcp_tools/mcp_result_processor.py` coerces `data` (and `structured_content`) to plain JSON-able Python via `pydantic_core.to_jsonable_python` before the dict-shaped result contract is built, and the final `json.dumps` in `execute_tool` carries a `default=str` backstop. Tools that return `str` are unaffected (their scalar result is wrapped with `x-fastmcp-wrap-result` and unwrapped back to a string on the client). The practical takeaway for server authors: returning a `dict` is supported and will not break the agent loop.
+
+A tool that returns its data only as text is read the same way. Text holding a JSON object is parsed into the contract, and text holding a JSON array is passed to the model as `results` (issue #1290). Content blocks that are not text are never written into the tool result text: an image reaches the canvas and the model through the path described under "Returning Images with ImageContent" below. If nothing can be extracted from a result, the text is its text blocks, with each other block replaced by a one-line note of its type.
 
 ## Returning Images with ImageContent
 
