@@ -50,16 +50,38 @@ hljs.registerLanguage('shell', bash)
 hljs.registerLanguage('sh', bash)
 
 // DOMPurify configuration that permits KaTeX-generated HTML.
-// KaTeX renders almost exclusively with <span> (allowed by default) but also
-// uses <svg>, <path>, and a handful of MathML elements for some symbols.
+// KaTeX renders with `output: 'htmlAndMathml'`: visual <span>/<svg> markup
+// (allowed by default) plus a MathML tree that screen readers announce and
+// that copy-paste uses (#1300). The MathML tags and attributes KaTeX can emit
+// are listed explicitly so the tree survives sanitization intact; DOMPurify
+// drops `semantics`/`annotation` by default, and some layout attributes
+// (`columnalign`, `columnspacing`, ...) are not in its default list.
 // `target` is explicitly allowlisted because DOMPurify 3.x drops it by
 // default, which would strip the target="_blank" the link renderer adds and
 // cause chat-response links to navigate the tab away from ATLAS (#859). An
 // `afterSanitizeAttributes` hook below constrains the widened allowlist to
 // anchors-only and normalizes target to _blank + rel="noopener noreferrer".
+export const KATEX_MATHML_TAGS = [
+  'math', 'semantics', 'annotation', 'mrow', 'mi', 'mo', 'mn', 'ms', 'mtext',
+  'mspace', 'msup', 'msub', 'msubsup', 'mfrac', 'msqrt', 'mroot', 'mover',
+  'munder', 'munderover', 'mtable', 'mtr', 'mtd', 'mlabeledtr', 'mstyle',
+  'mpadded', 'mphantom', 'menclose', 'merror', 'mglyph', 'mmultiscripts',
+  'mprescripts', 'none',
+]
+
+export const KATEX_MATHML_ATTRS = [
+  'encoding', 'mathvariant', 'mathcolor', 'mathbackground', 'mathsize',
+  'stretchy', 'fence', 'separator', 'lspace', 'rspace', 'minsize', 'maxsize',
+  'symmetric', 'largeop', 'movablelimits', 'accent', 'accentunder',
+  'displaystyle', 'scriptlevel', 'linethickness', 'columnalign',
+  'columnspacing', 'columnlines', 'rowalign', 'rowspacing', 'rowlines',
+  'frame', 'framespacing', 'equalrows', 'equalcolumns', 'side', 'notation',
+  'width', 'height', 'depth', 'voffset', 'display', 'xmlns',
+]
+
 export const DOMPURIFY_CONFIG = {
-  ADD_TAGS: ['annotation', 'semantics', 'math', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'mspace', 'mtext', 'details', 'summary'],
-  ADD_ATTR: ['target', 'encoding', 'mathvariant', 'stretchy', 'fence', 'separator', 'lspace', 'rspace', 'data-ref', 'data-citation-target', 'data-section-ref', 'role', 'tabindex', 'aria-label'],
+  ADD_TAGS: [...KATEX_MATHML_TAGS, 'details', 'summary'],
+  ADD_ATTR: ['target', ...KATEX_MATHML_ATTRS, 'data-ref', 'data-citation-target', 'data-section-ref', 'role', 'tabindex', 'aria-label'],
 }
 
 const renderer = new marked.Renderer()
@@ -198,6 +220,12 @@ renderer.code = function(code, language) {
     <pre class="p-4 overflow-x-auto bg-gray-900 m-0 rounded-b-lg"><code class="hljs language-${safeLang} text-sm leading-relaxed">${highlightedCode}</code></pre>
   </div>`
 }
+
+// Renderer overrides shared with the math-aware Marked instance
+// (mathMarkdownRenderer.js), so chat, Canvas and every other markdown surface
+// render links and code identically.
+export const MARKDOWN_RENDERER_OVERRIDES = { link: renderer.link, code: renderer.code }
+export const MARKDOWN_BASE_OPTIONS = { breaks: true, gfm: true }
 
 marked.setOptions({
   renderer: renderer,
