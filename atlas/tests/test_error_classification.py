@@ -144,3 +144,15 @@ class TestErrorClassification:
         error_class, user_msg, log_msg = classify_llm_error(error)
 
         assert error_class == ContextWindowExceededError
+
+    def test_classify_unknown_model_names_the_model(self):
+        """A missing local model is reported by name, not as a generic failure."""
+        error = ValueError("Model no-such-model not found in configuration")
+
+        error_class, user_msg, log_msg = classify_llm_error(error)
+
+        from atlas.domain.errors import ValidationError
+        assert error_class == ValidationError
+        assert "no-such-model" in user_msg
+        assert "not configured" in user_msg
+        assert "no-such-model" in log_msg
