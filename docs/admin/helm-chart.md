@@ -31,7 +31,7 @@ layout.
 helm upgrade --install atlas deploy/helm \
   --namespace atlas --create-namespace \
   --set image.repository=registry.example.com/atlas/atlas-ui-3 \
-  --set image.tag=0.15.0 \
+  --set image.tag=0.16.0 \
   --set secrets.generate=true \
   --set secrets.values.OPENAI_API_KEY=sk-... \
   --set-file config.files.llmconfig\\.yml=./my-llmconfig.yml
@@ -65,6 +65,15 @@ A few variables are set by the chart and must not be set in `env`:
 `SESSION_REPOSITORY_TYPE`. `BACKEND_PUBLIC_URL` and, with OIDC on,
 `OIDC_REDIRECT_URI` / `OIDC_POST_LOGOUT_REDIRECT_URI` are derived from
 `publicUrl` (or the ingress/route host) unless you set them in `env`.
+
+The settings the chart validates (`FEATURE_PROXY_SECRET_ENABLED`,
+`FEATURE_HEADER_AUTH_ENABLED`, `FEATURE_OIDC_AUTH_ENABLED`,
+`FEATURE_CHAT_HISTORY_ENABLED`, `USE_MOCK_S3`, `OIDC_SESSION_STORE`) are always
+written to the env ConfigMap with the normalized value the checks used. That
+ConfigMap is the last `envFrom` source, so an `extraEnvFrom` source cannot
+override any key it sets, and `extraEnv` may not set these keys or the
+chart-managed ones at all: set them under `env`. A literal `extraEnv` value
+that is a URL with a password is refused like one in `env`.
 
 `VITE_*` flags are compiled into the frontend: set them as build arguments
 when you build the image, not in the chart.
@@ -199,7 +208,10 @@ chart refuses to render otherwise:
   `S3_ENDPOINT` (in `env` or `extraEnv`); without it ATLAS would use
   `http://localhost:9000`, which nothing in the pod serves.
 - OIDC login sessions: `OIDC_SESSION_STORE` defaults to `auto`, which uses the
-  chart's Redis; the chart refuses `memory` with more than one replica.
+  chart's Redis; the chart refuses `memory` with more than one replica. Shared
+  OIDC sessions need ATLAS 0.17.0 or later, so a scaled OIDC render also
+  refuses an older release tag (`image.tag` or the default `appVersion`).
+  Non-release tags and digests are not compared.
 
 Per-pod paths (`/data`, `/app/runtime`, `/app/logs`) are `emptyDir` by
 default (pods get `fsGroup: 10001`, so enabled claims are writable). MCP
@@ -220,7 +232,12 @@ The startup probe reads `/api/health` and admits a pod only when it is
 answer (3 minutes for MCP discovery). Readiness and liveness use the cheap
 `/api/heartbeat`, so a database blip degrades `/api/health` without removing
 every replica. Rollouts add one pod at a time with `maxUnavailable: 0`, and
-pods drain for `preStopSleepSeconds` before shutdown. When the strict probe
+pods drain for `preStopSleepSeconds` before shutdown. With chat history on
+DuckDB on a persistent `/data` claim (no PostgreSQL), the Deployment uses
+`Recreate` instead: DuckDB's file lock admits one process, so an overlapping
+new pod could never start. `helm test` fails unless `/api/health` reports
+`healthy`. The `migrate` init container gets the same `extraVolumeMounts` as
+ATLAS, for database CA bundles referenced by `sslrootcert`. When the strict probe
 fails, its message (`kubectl describe pod`) includes the `/api/health` report,
 so a stuck rollout shows which check is failing. Set
 `probes.startup.strict=false` to gate on `/api/heartbeat` only.

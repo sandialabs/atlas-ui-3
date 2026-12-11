@@ -7,7 +7,7 @@ optional bundled PostgreSQL and Redis. Full guide:
 ```bash
 helm upgrade --install atlas deploy/helm -n atlas --create-namespace \
   --set image.repository=registry.example.com/atlas/atlas-ui-3 \
-  --set image.tag=0.15.0 \
+  --set image.tag=0.16.0 \
   --set secrets.generate=true \
   --set secrets.values.OPENAI_API_KEY=sk-...
 helm test atlas -n atlas

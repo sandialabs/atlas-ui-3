@@ -29,7 +29,12 @@ spec:
           base = "http://{{ include "atlas.fullname" . }}:{{ .Values.service.port }}"
           for path in ("/api/heartbeat", "/api/health"):
               with urllib.request.urlopen(base + path, timeout=10) as r:
-                  print(path, r.status, r.read().decode()[:300])
+                  body = r.read().decode()
+                  print(path, r.status, body[:300])
+          # /api/health answers 200 even when degraded: read its status.
+          status = json.loads(body).get("status")
+          if status != "healthy":
+              raise SystemExit("ATLAS reports %r, not healthy" % status)
       {{- with .Values.securityContext }}
       securityContext:
         {{- toYaml . | nindent 8 }}

@@ -382,7 +382,7 @@ def _review_fixes() -> None:
     docs = render({"env.FEATURE_OIDC_AUTH_ENABLED": "true", "env.FEATURE_PROXY_SECRET_ENABLED": "false",
                    "env.FEATURE_HEADER_AUTH_ENABLED": "true"})
     assert env_configmap(docs)["FEATURE_HEADER_AUTH_ENABLED"] == "true", "an explicit value must win"
-    assert "FEATURE_HEADER_AUTH_ENABLED" not in env_configmap(render())
+    assert env_configmap(render())["FEATURE_HEADER_AUTH_ENABLED"] == "true", "validated flags are written out"
     spec = api_deployment(render())["spec"]["template"]["spec"]
     assert spec["securityContext"]["fsGroup"] == 10001
     pre_stop = spec["containers"][0]["lifecycle"]["preStop"]["exec"]["command"]
@@ -523,10 +523,16 @@ def _review_round_6() -> None:
     render({**scaled, "extraEnv[0].name": "S3_ENDPOINT", "extraEnv[0].value": "https://s3.example.com"})
     # OIDC login sessions must be shared too (#1293): "memory" is one replica only.
     oidc = {**scaled, "env.S3_ENDPOINT": "https://s3.example.com", "env.FEATURE_OIDC_AUTH_ENABLED": "true",
-            "env.FEATURE_PROXY_SECRET_ENABLED": "false"}
+            "env.FEATURE_PROXY_SECRET_ENABLED": "false", "image.tag": "0.17.0"}
     render_fails({**oidc, "env.OIDC_SESSION_STORE": "memory"}, "shared login sessions")
+    render_fails({**oidc, "env.OIDC_SESSION_STORE": " Memory "}, "shared login sessions")
+    # Shared OIDC sessions need 0.17.0+ (#1293); non-release tags and digests are not compared.
+    render_fails({**oidc, "image.tag": "0.16.0"}, "needs ATLAS 0.17.0 or later")
+    render_fails({**oidc, "image.tag": "v0.16.2"}, "needs ATLAS 0.17.0 or later")
+    render({**oidc, "image.tag": "0.17.0"})
+    render({**oidc, "image.tag": "main-571d256"})
     cm = env_configmap(render(oidc))
-    assert cm["SESSION_REPOSITORY_TYPE"] == "redis" and "OIDC_SESSION_STORE" not in cm, "auto must resolve to Redis"
+    assert cm["SESSION_REPOSITORY_TYPE"] == "redis" and cm["OIDC_SESSION_STORE"] == "auto", "auto must resolve to Redis"
 
 
 @check("review round 6: credentials from extraEnv / extraEnvFrom are never generated over")
@@ -548,6 +554,41 @@ def _review_round_6_precedence() -> None:
     render_fails({"secrets.values.OPENAI_API_KEY": "sk", "extraEnv[0].name": "OPENAI_API_KEY",
                   "extraEnv[0].valueFrom.secretKeyRef.name": "s", "extraEnv[0].valueFrom.secretKeyRef.key": "k"},
                  "keep one source")
+
+
+@check("PR #1298 review: guarded settings win over extraEnv/extraEnvFrom, names, DuckDB rollout, migrate mounts, helm test")
+def _review_pr1298() -> None:
+    # The chart ConfigMap is the last envFrom source; the validated settings are always in it.
+    docs = render({"extraEnvFrom[0].configMapRef.name": "site-env"})
+    container = next(c for c in api_deployment(docs)["spec"]["template"]["spec"]["containers"] if c["name"] == "atlas")
+    assert container["envFrom"][-1]["configMapRef"]["name"] == f"{FULL}-env", container["envFrom"]
+    cm = env_configmap(docs)
+    for key, value in {"FEATURE_PROXY_SECRET_ENABLED": "true", "FEATURE_OIDC_AUTH_ENABLED": "false",
+                       "USE_MOCK_S3": "true", "OIDC_SESSION_STORE": "auto"}.items():
+        assert cm[key] == value, (key, cm.get(key))
+    assert env_configmap(render({"env.USE_MOCK_S3": " TRUE "}))["USE_MOCK_S3"] == "true"
+    for name in ("USE_MOCK_S3", "OIDC_SESSION_STORE", "FEATURE_PROXY_SECRET_ENABLED", "REDIS_URL"):
+        render_fails({"extraEnv[0].name": name, "extraEnv[0].value": "x"}, "a setting the chart validates")
+    render_fails({"extraEnv[0].name": "SEARCH_BACKEND_URL", "extraEnv[0].value": "https://u:pw@search.example.com"},
+                 "is a URL with a password")
+    # Companion names keep their suffix under a 63-character fullname.
+    long_name = "a" * 63
+    docs = render({"fullnameOverride": long_name, "nginx.enabled": True})
+    services = sorted(d["metadata"]["name"] for d in of_kind(docs, "Service"))
+    assert len(set(services)) == len(services) == 4 and all(len(n) <= 63 for n in services), services
+    assert any(n.endswith("-postgresql") for n in services) and any(n.endswith("-redis") for n in services)
+    # DuckDB history on a persistent volume cannot overlap pods during a rollout.
+    duck = {"postgresql.enabled": False, "persistence.data.enabled": True}
+    assert api_deployment(render(duck))["spec"]["strategy"] == {"type": "Recreate"}
+    assert api_deployment(render())["spec"]["strategy"]["type"] == "RollingUpdate"
+    # Migrations see the same extra mounts (database CA bundles).
+    docs = render(files=[values_file({"extraVolumes": [{"name": "db-ca", "secret": {"secretName": "db-ca"}}],
+                                      "extraVolumeMounts": [{"name": "db-ca", "mountPath": "/etc/db-ca"}]})])
+    migrate = api_deployment(docs)["spec"]["template"]["spec"]["initContainers"][0]
+    assert {"name": "db-ca", "mountPath": "/etc/db-ca"} in migrate["volumeMounts"], migrate["volumeMounts"]
+    # helm test fails a degraded deployment.
+    test_pod = next(d for d in render() if d["kind"] == "Pod")
+    assert 'status != "healthy"' in test_pod["spec"]["containers"][0]["command"][-1]
 
 
 def main() -> int:

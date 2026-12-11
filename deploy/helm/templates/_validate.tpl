@@ -16,11 +16,19 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- if not (include "atlas.secretProvided" (dict "ctx" . "key" "CAPABILITY_TOKEN_SECRET")) -}}
 {{- fail "More than one ATLAS replica needs one shared CAPABILITY_TOKEN_SECRET (otherwise each pod signs file-download tokens with its own key): set secrets.generate=true or supply it in secrets.values / secrets.existingSecretKeys." -}}
 {{- end -}}
-{{- if ne (index (.Values.env | default dict) "USE_MOCK_S3" | default "false" | toString | lower) "false" -}}
+{{- if include "atlas.envTrue" (dict "ctx" . "key" "USE_MOCK_S3") -}}
 {{- fail "More than one ATLAS replica needs real S3 storage: set env.USE_MOCK_S3=\"false\" and the env.S3_* settings (the mock keeps files inside one pod)." -}}
 {{- end -}}
-{{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED")) (eq (index (.Values.env | default dict) "OIDC_SESSION_STORE" | default "auto" | toString | lower) "memory") -}}
+{{- if include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_OIDC_AUTH_ENABLED") -}}
+{{- if eq (include "atlas.oidcSessionStore" .) "memory" -}}
 {{- fail "More than one ATLAS replica with OIDC needs shared login sessions: remove env.OIDC_SESSION_STORE=\"memory\" (auto uses the chart's Redis) or set it to \"redis\"." -}}
+{{- end -}}
+{{- /* Shared OIDC sessions arrived after 0.16.0 (#1293); older images keep
+logins in one pod. Only release tags can be compared. */ -}}
+{{- $tag := .Values.image.tag | default .Chart.AppVersion | toString -}}
+{{- if and (not .Values.image.digest) (regexMatch "^v?[0-9]+\\.[0-9]+\\.[0-9]+$" $tag) (semverCompare "<0.17.0-0" $tag) -}}
+{{- fail (printf "More than one ATLAS replica with OIDC needs ATLAS 0.17.0 or later (shared login sessions); image tag %s keeps each login in one pod. Set image.tag to 0.17.0 or later, or run one replica." $tag) -}}
+{{- end -}}
 {{- end -}}
 {{- $s3EndpointInExtraEnv := false -}}
 {{- range .Values.extraEnv -}}{{- if eq .name "S3_ENDPOINT" -}}{{- $s3EndpointInExtraEnv = true -}}{{- end -}}{{- end -}}
@@ -102,7 +110,14 @@ header off; without OIDC the operator must accept the risk explicitly. */ -}}
 {{- end -}}
 {{- end -}}
 {{- $chartSecretKeys := concat (include "atlas.secretValueKeys" . | fromJsonArray) (.Values.secrets.existingSecretKeys | default list) -}}
+{{- $guarded := include "atlas.guardedEnvKeys" . | fromJsonArray -}}
 {{- range .Values.extraEnv -}}
+{{- if has .name $guarded -}}
+{{- fail (printf "extraEnv %s is a setting the chart validates or manages: set it under env (or the chart's postgresql/redis settings) instead." .name) -}}
+{{- end -}}
+{{- if and .value (regexMatch $urlWithPassword (toString .value)) -}}
+{{- fail (printf "extraEnv %s is a URL with a password and would be stored in the Deployment: use valueFrom.secretKeyRef, secrets.values or secrets.existingSecret." .name) -}}
+{{- end -}}
 {{- if has .name $chartSecretKeys -}}
 {{- fail (printf "extraEnv %s is also set through secrets.values / secrets.existingSecretKeys: keep one source." .name) -}}
 {{- end -}}

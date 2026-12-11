@@ -6,7 +6,7 @@
 
 image:
   repository: registry.example.com/atlas/atlas-ui-3
-  tag: "0.15.0"
+  # tag defaults to the chart appVersion (the current ATLAS release).
 
 # Generate the encryption/signing keys and the bundled database and Redis
 # passwords, kept across upgrades. Only for `helm install/upgrade` against the

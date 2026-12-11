@@ -19,9 +19,16 @@ spec:
   {{- end }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
   progressDeadlineSeconds: {{ .Values.progressDeadlineSeconds }}
+  {{- if and (not $postgres) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) .Values.persistence.data.enabled }}
+  # DuckDB chat history on a volume: its file lock admits one process, so a
+  # rolling update's overlapping pod could never start. Replace, don't overlap.
+  strategy:
+    type: Recreate
+  {{- else }}
   {{- with .Values.strategy }}
   strategy:
     {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- end }}
   selector:
     matchLabels:
@@ -84,6 +91,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- /* Database TLS material (sslrootcert, client certs) mounted through
+            extraVolumeMounts must be visible to migrations too. */}}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
         {{- end }}
         {{- with .Values.extraInitContainers }}
         {{- toYaml . | nindent 8 }}
@@ -97,12 +109,14 @@ spec:
             - name: http
               containerPort: {{ .Values.service.port }}
               protocol: TCP
+          # The chart's ConfigMap comes last so it wins over extraEnvFrom for
+          # every key it sets (the validated settings among them).
           envFrom:
-            - configMapRef:
-                name: {{ $fullname }}-env
             {{- with .Values.extraEnvFrom }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+            - configMapRef:
+                name: {{ $fullname }}-env
           env:
             {{- include "atlas.secretEnv" . | trim | nindent 12 }}
             {{- if $postgres }}

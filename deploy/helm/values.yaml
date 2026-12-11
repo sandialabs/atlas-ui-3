@@ -466,13 +466,15 @@ persistence:
   # -- Size limit of each emptyDir used when a claim is not enabled (and of /tmp).
   emptyDirSizeLimit: 1Gi
 
-# -- Extra volumes / mounts for the ATLAS container (CA bundles, OIDC private
-# key, PPTX template, ...).
+# -- Extra volumes / mounts for the ATLAS and migrate containers (CA bundles,
+# OIDC private key, PPTX template, ...).
 extraVolumes: []
 extraVolumeMounts: []
-# -- Extra env entries in Kubernetes form (valueFrom, fieldRef, ...).
+# -- Extra env entries in Kubernetes form (valueFrom, fieldRef, ...). They may
+# not set the settings the chart validates or manages (set those in `env`).
 extraEnv: []
-# -- Extra envFrom sources (configMapRef / secretRef).
+# -- Extra envFrom sources (configMapRef / secretRef). The chart's env
+# ConfigMap comes after them, so it wins for every key it sets.
 extraEnvFrom: []
 # -- Extra init containers / sidecars.
 extraInitContainers: []

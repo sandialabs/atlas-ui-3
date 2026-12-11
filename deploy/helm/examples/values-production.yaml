@@ -18,7 +18,9 @@ replicaCount: 3
 
 image:
   repository: registry.example.com/atlas/atlas-ui-3
-  tag: "0.15.0"
+  # Three OIDC replicas share login sessions through Redis, which needs
+  # ATLAS 0.17.0 or later (the chart refuses an older release tag here).
+  tag: "0.17.0"
 
 publicUrl: https://atlas.example.com
 

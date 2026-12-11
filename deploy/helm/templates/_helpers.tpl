@@ -22,17 +22,18 @@ Naming
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{/* Names of the companion resources. */}}
+{{/* Names of the companion resources: the base is shortened first so the
+suffix survives the 63-character limit and never collides with the API's. */}}
 {{- define "atlas.postgresql.fullname" -}}
-{{- printf "%s-postgresql" (include "atlas.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- printf "%s-postgresql" (include "atlas.fullname" . | trunc 52 | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "atlas.redis.fullname" -}}
-{{- printf "%s-redis" (include "atlas.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- printf "%s-redis" (include "atlas.fullname" . | trunc 57 | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "atlas.nginx.fullname" -}}
-{{- printf "%s-nginx" (include "atlas.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- printf "%s-nginx" (include "atlas.fullname" . | trunc 57 | trimSuffix "-") -}}
 {{- end -}}
 
 {{- define "atlas.secretName" -}}
@@ -138,10 +139,10 @@ default applies: mirror it here for the flags the chart reasons about.
 Takes {"ctx": $, "key": "NAME"}.
 */}}
 {{- define "atlas.envTrue" -}}
-{{- $appDefaults := dict "FEATURE_PROXY_SECRET_ENABLED" "true" "FEATURE_HEADER_AUTH_ENABLED" "true" -}}
+{{- $appDefaults := dict "FEATURE_PROXY_SECRET_ENABLED" "true" "FEATURE_HEADER_AUTH_ENABLED" "true" "USE_MOCK_S3" "false" -}}
 {{- $v := "" -}}
 {{- if include "atlas.envSet" . -}}
-{{- $v = index (.ctx.Values.env | default dict) .key | toString | lower -}}
+{{- $v = index (.ctx.Values.env | default dict) .key | toString | trim | lower -}}
 {{- else -}}
 {{- $v = index $appDefaults .key | default "false" -}}
 {{- end -}}
@@ -438,4 +439,18 @@ secret env var (see atlas.secretProvided). Takes {"ctx": $, "key": "NAME"}.
 {{- end -}}
 {{- end -}}
 {{- if $found -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Settings the chart validates. The env ConfigMap always carries them with the
+value the checks used (normalized), it is the last envFrom source, and
+extraEnv may not set them, so nothing overrides what was validated.
+*/}}
+{{- define "atlas.guardedEnvKeys" -}}
+{{- list "FEATURE_PROXY_SECRET_ENABLED" "FEATURE_HEADER_AUTH_ENABLED" "FEATURE_OIDC_AUTH_ENABLED" "FEATURE_CHAT_HISTORY_ENABLED" "USE_MOCK_S3" "OIDC_SESSION_STORE" "SESSION_REPOSITORY_TYPE" "REDIS_KEY_PREFIX" "CHAT_HISTORY_DB_URL" "REDIS_URL" "ATLAS_HOST" "PORT" "APP_CONFIG_DIR" | toJson -}}
+{{- end -}}
+
+{{/* OIDC_SESSION_STORE as the backend reads it (trimmed, lowercased, default auto). */}}
+{{- define "atlas.oidcSessionStore" -}}
+{{- index (.Values.env | default dict) "OIDC_SESSION_STORE" | default "auto" | toString | trim | lower | default "auto" -}}
 {{- end -}}
