@@ -152,6 +152,50 @@ describe('canvas history: files and previews', () => {
     expect(h2.entries).toHaveLength(2)
   })
 
+  it('parallel calls previewing the same filename never overwrite each other', () => {
+    const preview = (producerId, b64) => ({ type: 'files', files: [{ filename: 'mcp_image_0.png', type: 'image', isInline: true, content_base64: b64 }], origin: 'progress_artifacts', producerId })
+    const storedA = { filename: 'mcp_image_0.png', type: 'image', s3_key: 'u/gen/A_mcp_image_0.png' }
+    const storedB = { filename: 'mcp_image_0.png', type: 'image', s3_key: 'u/gen/B_mcp_image_0.png' }
+    let h = run([preview('call_A', 'AAA'), preview('call_B', 'BBB'), doc('d', 'Doc')])
+    const pinB = h.entries[1].id
+    h = run([
+      { type: 'select', id: pinB },
+      { type: 'files', files: [storedA], origin: 'files_update' },
+      { type: 'files', files: [storedA], origin: 'canvas_files' },
+      { type: 'files', files: [storedB], origin: 'files_update' },
+      { type: 'files', files: [storedB], origin: 'canvas_files' },
+    ], h)
+    // Both previews are intact; each stored copy is one entry of its own.
+    expect(h.entries.map(e => e.text || e.files[0].content_base64 || e.files[0].s3_key))
+      .toEqual(['AAA', 'BBB', 'Doc', storedA.s3_key, storedB.s3_key])
+    expect(h.selectedId).toBe(pinB)
+    expect(shown(h).files[0].content_base64).toBe('BBB')
+
+    // The same race with nothing in between: A's stored copy arrives right
+    // after B's preview and must not land on it.
+    const direct = run([
+      preview('call_A', 'AAA'), preview('call_B', 'BBB'),
+      { type: 'files', files: [storedA], origin: 'files_update' },
+      { type: 'files', files: [storedA], origin: 'canvas_files' },
+      { type: 'files', files: [storedB], origin: 'files_update' },
+      { type: 'files', files: [storedB], origin: 'canvas_files' },
+    ])
+    expect(direct.entries.map(e => e.files[0].content_base64 || e.files[0].s3_key))
+      .toEqual(['AAA', 'BBB', storedA.s3_key, storedB.s3_key])
+  })
+
+  it('a stored copy folds into its preview even when other output came between', () => {
+    const stored = { filename: 'chart.png', type: 'image', s3_key: 'u/gen/1_chart.png' }
+    const h = run([
+      { type: 'files', files: [{ filename: 'chart.png', isInline: true, content_base64: 'P' }], origin: 'progress_artifacts', producerId: 'c1' },
+      doc('d1', 'A document written meanwhile'),
+      { type: 'files', files: [stored], origin: 'files_update' },
+      { type: 'files', files: [stored], origin: 'canvas_files' },
+    ])
+    expect(kinds(h)).toEqual(['files', 'text'])
+    expect(h.entries[0].files).toEqual([stored])
+  })
+
   it('the display hint picks the file inside the newest files entry', () => {
     const h = run([{ type: 'files', files: [image, pdf] }, { type: 'fileIndex', id: null, fileIndex: 1 }])
     expect(h.entries[0].fileIndex).toBe(1)

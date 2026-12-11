@@ -266,6 +266,31 @@ export function upsertCanvasText(history, text, { id = null, toolName = '' } = {
 // The stages one tool output's files arrive in, earliest first.
 const FILE_STAGE = { progress_artifacts: 0, files_update: 1, canvas_files: 2 }
 
+// The entry an earlier stage of this stored output made, or -1.
+//
+// A stored stage after files_update matches by storage key, which is unique.
+// Against an inline preview only the filename is shared, and the stored frames
+// do not name the producing call, so parallel calls can both have previewed a
+// file of that name. Folding then happens only when exactly one preview still
+// waits for its stored copy: an ambiguous stored copy becomes its own entry,
+// which may repeat a preview but never overwrites another call's.
+function earlierStageIndex(entries, files, origin) {
+  const keys = new Set(files.map(fileKey))
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i]
+    if (e.kind !== 'files' || e.origin === 'progress_artifacts') continue
+    if (!(FILE_STAGE[e.origin] < FILE_STAGE[origin])) continue
+    if (e.files.some(f => keys.has(fileKey(f)))) return i
+  }
+  const names = new Set(files.map(f => str(f?.filename)))
+  const previews = []
+  entries.forEach((e, i) => {
+    if (e.kind === 'files' && e.origin === 'progress_artifacts' && e.awaitingStored &&
+        e.files.some(f => names.has(str(f?.filename)))) previews.push(i)
+  })
+  return previews.length === 1 ? previews[0] : -1
+}
+
 // A set of files for the panel. The same set again (a files_update followed by
 // the canvas_files frame for the same output, or a progress preview that
 // refreshes the same names) updates its entry instead of adding one.
@@ -286,24 +311,19 @@ export function upsertCanvasFiles(history, files, { fileIndex = 0, origin = 'can
   } else {
     index = entries.findIndex(e => e.kind === 'files' && e.signature === signature)
   }
-  if (index === -1) {
+  if (index === -1 && origin !== 'progress_artifacts') {
     // One tool result arrives in stages: an inline progress_artifacts
     // preview, then files_update and canvas_files with the stored copy. A
     // later stage may list a subset (only canvas-viewable files), reorder
-    // them, or add an iframe. Fold it into the entry the earlier stage made.
-    // The inline preview has no storage key yet, so it matches by filename.
-    const last = entries[entries.length - 1]
-    if (last && last.kind === 'files' && FILE_STAGE[last.origin] < FILE_STAGE[origin]) {
-      const byName = last.origin === 'progress_artifacts'
-      const keyOf = byName ? (f => str(f?.filename)) : fileKey
-      const keys = new Set(last.files.map(keyOf))
-      if (files.some(f => keys.has(keyOf(f)))) index = entries.length - 1
-    }
+    // them, or add an iframe; it folds into the entry an earlier stage made.
+    index = earlierStageIndex(entries, files, origin)
   }
   const safeIndex = Math.min(Math.max(0, fileIndex | 0), files.length - 1)
+  // An inline preview waits for its stored copy; a stored stage does not.
+  const awaitingStored = origin === 'progress_artifacts'
   if (index !== -1) {
     const next = entries.slice()
-    next[index] = { ...entries[index], files, signature, fileIndex: safeIndex, origin }
+    next[index] = { ...entries[index], files, signature, fileIndex: safeIndex, origin, awaitingStored }
     return { ...history, entries: next }
   }
   return withEntries(history, entries.concat({
@@ -313,6 +333,7 @@ export function upsertCanvasFiles(history, files, { fileIndex = 0, origin = 'can
     signature,
     fileIndex: safeIndex,
     origin,
+    awaitingStored,
   }))
 }
 
