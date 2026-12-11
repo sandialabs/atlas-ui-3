@@ -125,6 +125,11 @@ export function useFiles() {
   // is kept for this tab session (live-only entries have no stored copy), the
   // target's own history comes back, and its stored documents are merged in.
   // Ids are conversation ids; null is an unsaved chat, which is not cached.
+  // Undo of New Chat: the history exactly as it was left.
+  const restoreCanvasHistory = useCallback((history) => {
+    dispatchCanvas({ type: 'restore', history })
+  }, [])
+
   const switchCanvasConversation = useCallback((fromId, toId, docs = []) => {
     dispatchCanvas({ type: 'switch', fromId, toId, docs, cache: canvasCacheRef.current })
   }, [])
@@ -144,6 +149,7 @@ export function useFiles() {
     followLatestCanvas,
     setCanvasEntryFileIndex,
     switchCanvasConversation,
+    restoreCanvasHistory,
     taggedFiles, toggleFileTag, clearTaggedFiles,
     getTaggedFilesContent,
     getFileType

@@ -30,6 +30,10 @@ const h = vi.hoisted(() => ({
   toastSuccess: vi.fn(),
   toastInfo: vi.fn((() => { let n = 0; return () => ++n })()),
   toastDismiss: vi.fn(),
+  // canvas history (issue #1297)
+  canvasHistory: { entries: [], selectedId: null },
+  restoreCanvasHistory: vi.fn(),
+  switchCanvasConversation: vi.fn(),
   // selection spies
   applyWorkspace: vi.fn(),
   snapshotSelections: vi.fn(() => ({})),
@@ -139,6 +143,9 @@ vi.mock('../hooks/chat/useFiles', () => ({
     setSessionFiles: vi.fn(),
     getFileType: vi.fn(),
     canvasContent: null,
+    canvasHistory: h.canvasHistory,
+    restoreCanvasHistory: h.restoreCanvasHistory,
+    switchCanvasConversation: h.switchCanvasConversation,
     sessionFiles: { files: [], total_files: 0, categories: {} },
   }),
 }))
@@ -269,6 +276,35 @@ describe('New Chat over an existing transcript', () => {
     await act(async () => { await result.current.loadSavedConversation(CONVERSATION) })
     await act(async () => { result.current.clearChat({ skipConfirm: true }) })
     expect(lastUndoAction()).toBeUndefined()
+  })
+})
+
+describe('Undo keeps the canvas history (issue #1297)', () => {
+  it('puts back file entries and earlier documents of an unsaved chat', async () => {
+    const history = {
+      entries: [
+        { id: 'files:k/plot.png', kind: 'files', files: [{ filename: 'plot.png', s3_key: 'k/plot.png' }], fileIndex: 0 },
+        { id: 'doc:c1', kind: 'text', text: 'Earlier analysis', toolCallId: 'c1' },
+        { id: 'doc:c2', kind: 'text', text: 'Final report', toolCallId: 'c2' },
+      ],
+      selectedId: 'doc:c1',
+    }
+    h.canvasHistory = history
+    try {
+      const { result } = renderChat()
+      await act(async () => { await result.current.loadSavedConversation({ ...CONVERSATION, id: null }) })
+      await act(async () => { result.current.clearChat() })
+      // New Chat empties the panel's history for the fresh chat...
+      expect(h.switchCanvasConversation).toHaveBeenLastCalledWith(null, null, [])
+
+      h.restoreCanvasHistory.mockClear()
+      await act(async () => { await lastUndoAction().onClick() })
+      // ...and Undo restores it exactly, selection included.
+      expect(h.restoreCanvasHistory).toHaveBeenCalledTimes(1)
+      expect(h.restoreCanvasHistory).toHaveBeenCalledWith(history)
+    } finally {
+      h.canvasHistory = { entries: [], selectedId: null }
+    }
   })
 })
 

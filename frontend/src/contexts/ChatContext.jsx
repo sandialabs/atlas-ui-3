@@ -1665,8 +1665,12 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// for conversation ... not found"), so a made-up id produces an error
 		// frame and no re-seed while the UI happily shows the transcript back.
 		// With no id we skip the backend round-trip entirely and say so.
+		// The canvas history rides along in memory only (issue #1297): an
+		// unsaved chat has no cache entry to come back to, and files and
+		// custom UI have no stored row. Not part of the shared view snapshot,
+		// which the sign-in round trip writes to storage.
 		const undoSnapshot = (!skipConfirm && hasContent && !mustStopCurrentTurn)
-			? buildViewSnapshotRef.current()
+			? { ...buildViewSnapshotRef.current(), canvasHistory: files.canvasHistory || null }
 			: null
 
 		// A second New Chat supersedes any offer still on screen.
@@ -1749,6 +1753,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 						if (!restore) return
 						Promise.resolve(restore(undoSnapshot)).then(() => {
 							if (undoSnapshot.canvasContent) files.setCanvasContent(undoSnapshot.canvasContent)
+							// Put the canvas history back exactly as New Chat left it.
+							if (undoSnapshot.canvasHistory) files.restoreCanvasHistory?.(undoSnapshot.canvasHistory)
 						})
 					},
 				},

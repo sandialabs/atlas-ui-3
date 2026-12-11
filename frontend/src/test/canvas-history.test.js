@@ -272,6 +272,19 @@ describe('canvas history: rehydration and reconnect', () => {
   })
 })
 
+describe('canvas history: undo restore', () => {
+  it('restores a saved history exactly and ignores a missing one', () => {
+    const saved = run([{ type: 'files', files: [image] }, doc('a', 'A'), settle('a'), doc('b', 'B')])
+    const pinned = reduce(saved, { type: 'select', id: saved.entries[1].id })
+    let h = run([{ type: 'switch', fromId: null, toId: null, docs: [], cache: new Map() }], pinned)
+    expect(h.entries).toEqual([])
+    h = reduce(h, { type: 'restore', history: pinned })
+    expect(kinds(h)).toEqual(['files', 'text', 'text'])
+    expect(shown(h).text).toBe('A')
+    expect(reduce(h, { type: 'restore', history: null })).toBe(h)
+  })
+})
+
 describe('canvas history: conversation switching', () => {
   it('keeps histories apart and brings a conversation\'s own entries back', () => {
     const cache = new Map()

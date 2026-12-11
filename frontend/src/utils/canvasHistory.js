@@ -410,6 +410,11 @@ export function canvasHistoryReducer(history, action) {
     case 'step': return stepCanvasEntry(history, action.delta)
     case 'follow': return followLatestCanvas(history)
     case 'switch': return switchCanvasConversation(history, action)
+    case 'restore': {
+      const restored = action.history
+      if (!restored || !Array.isArray(restored.entries)) return history
+      return withEntries({ entries: restored.entries, selectedId: restored.selectedId ?? null }, restored.entries)
+    }
     default: return history
   }
 }
