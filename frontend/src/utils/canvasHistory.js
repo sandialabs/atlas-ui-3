@@ -1,0 +1,385 @@
+// Conversation-wide canvas history (issue #1297).
+//
+// Every output the canvas shows -- a direct atlas_canvas document, tool files
+// (images, PDFs, HTML, plots), inline progress artifacts, injected custom UI --
+// becomes one entry in an ordered list. New entries are appended, never swapped
+// in over an older one, so the user can page back through everything the
+// conversation produced.
+//
+// Selection: `selectedId === null` means "follow the newest entry". Picking an
+// older entry pins it, so a new arrival does not yank the view away while the
+// user is reading; picking the newest entry again resumes following.
+//
+// Navigation is display-only. Nothing here sends a frame, touches the
+// transcript the model sees, or reruns a tool.
+//
+// Pure functions only; useFiles holds the state and ChatContext feeds it.
+
+import { canvasArtifactBody, isCanvasArtifactMessage } from './canvasArtifacts'
+
+export const EMPTY_CANVAS_HISTORY = Object.freeze({ entries: [], selectedId: null })
+
+// A long agent run can emit many progress previews. Documents restored from
+// the conversation are never dropped; only the oldest live-only entries are.
+export const MAX_CANVAS_ENTRIES = 200
+
+function str(value) {
+  return value == null ? '' : String(value)
+}
+
+// One id per entry, unique within the list. A taken base gets a #n suffix so
+// a provider that reuses call_0 across turns still yields separate entries.
+function uniqueId(entries, base) {
+  if (!entries.some(e => e.id === base)) return base
+  let n = 2
+  while (entries.some(e => e.id === `${base}#${n}`)) n += 1
+  return `${base}#${n}`
+}
+
+function fileKey(file) {
+  if (!file || typeof file !== 'object') return ''
+  return str(file.s3_key || file.url || file.filename)
+}
+
+function filesSignature(files) {
+  return files.map(fileKey).sort().join('|')
+}
+
+function capEntries(entries, selectedId) {
+  if (entries.length <= MAX_CANVAS_ENTRIES) return entries
+  const out = entries.slice()
+  let i = 0
+  while (out.length > MAX_CANVAS_ENTRIES && i < out.length) {
+    const e = out[i]
+    if (!e.restored && e.id !== selectedId) {
+      out.splice(i, 1)
+    } else {
+      i += 1
+    }
+  }
+  return out
+}
+
+function withEntries(history, entries) {
+  const capped = capEntries(entries, history.selectedId)
+  const selectedId = history.selectedId && capped.some(e => e.id === history.selectedId)
+    ? history.selectedId
+    : null
+  return { entries: capped, selectedId }
+}
+
+// Short human label for the header selector.
+export function canvasEntryLabel(entry) {
+  if (!entry) return ''
+  if (entry.kind === 'files') {
+    const files = entry.files || []
+    const current = files[entry.fileIndex || 0] || files[0]
+    const name = str(current?.filename) || 'File'
+    return files.length > 1 ? `${name} (+${files.length - 1} more)` : name
+  }
+  if (entry.kind === 'custom_ui') {
+    const tool = str(entry.customUI?.toolName)
+    return tool ? `Custom UI: ${tool}` : 'Custom UI'
+  }
+  const text = str(entry.text)
+  const firstLine = text.split('\n').map(line => line.replace(/^[#>*\-\s]+/, '').trim()).find(Boolean) || 'Document'
+  return firstLine.length > 60 ? `${firstLine.slice(0, 57)}...` : firstLine
+}
+
+// --- Documents (atlas_canvas writes) --------------------------------------
+
+// A live canvas-tool frame. A tracked frame matches on invocation id; a bare
+// tool_call_id matches only a write that is still open, so a reused call_0 in
+// a later turn is a new document (mirrors sameCanvasArtifact in the handlers).
+function findDocument(entries, ref) {
+  if (ref.invocationId) {
+    return entries.findIndex(e => e.kind === 'text' && e.invocationId === ref.invocationId)
+  }
+  if (!ref.toolCallId) return -1
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i]
+    if (e.kind === 'text' && !e.invocationId && e.toolCallId === ref.toolCallId && e.open) return i
+  }
+  return -1
+}
+
+export function upsertCanvasDocument(history, { invocationId, toolCallId, toolName, text }) {
+  if (!text) return history
+  const ref = { invocationId: invocationId || null, toolCallId: toolCallId || null }
+  const entries = history.entries
+  const index = findDocument(entries, ref)
+  if (index !== -1) {
+    if (entries[index].text === text) return history
+    // A streaming update rewrites the same entry in place.
+    const next = entries.slice()
+    next[index] = { ...entries[index], text }
+    return { ...history, entries: next }
+  }
+  const base = `doc:${ref.invocationId || ref.toolCallId || 'anon'}`
+  return withEntries(history, entries.concat({
+    id: uniqueId(entries, base),
+    kind: 'text',
+    text,
+    invocationId: ref.invocationId,
+    toolCallId: ref.toolCallId,
+    toolName: toolName || 'atlas_canvas',
+    open: true,
+  }))
+}
+
+// The canvas tool finished. A failed write never became the document, so it
+// leaves the history; a successful one stops matching a reused bare id.
+export function settleCanvasDocument(history, { invocationId, toolCallId, failed = false }) {
+  const index = findDocument(history.entries, { invocationId: invocationId || null, toolCallId: toolCallId || null })
+  if (index === -1) return history
+  const entry = history.entries[index]
+  if (failed && entry.open) {
+    return withEntries(history, history.entries.filter((_, i) => i !== index))
+  }
+  if (!entry.open) return history
+  const next = history.entries.slice()
+  next[index] = { ...entry, open: false }
+  return { ...history, entries: next }
+}
+
+// Document entries for the canvas_artifact rows of a stored conversation, in
+// transcript order. Ids follow the live frames (`doc:<invocation or call id>`),
+// so a document this tab already holds is recognised on rehydration.
+export function canvasDocumentEntries(messages) {
+  if (!Array.isArray(messages)) return []
+  const out = []
+  for (const msg of messages) {
+    if (!isCanvasArtifactMessage(msg)) continue
+    const text = canvasArtifactBody(msg)
+    if (!text) continue
+    const meta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {}
+    const invocationId = msg.invocation_id || meta.invocation_id || null
+    const toolCallId = msg.tool_call_id || meta.tool_call_id || null
+    const artifactId = msg.artifact_id || meta.artifact_id || invocationId || toolCallId || 'anon'
+    out.push({
+      id: uniqueId(out, `doc:${artifactId}`),
+      kind: 'text',
+      text,
+      invocationId,
+      toolCallId,
+      toolName: msg.tool_name || meta.tool_name || 'atlas_canvas',
+      open: false,
+      restored: true,
+    })
+  }
+  return out
+}
+
+// Add stored documents this history does not hold yet. An entry already
+// present -- by id, or by identical text -- keeps its place and its text: the
+// stored copy of an in-flight run can be older than what the panel streamed.
+// Unseen documents (written while the socket was down, or by another tab)
+// are appended, so they become the newest entry.
+export function mergeCanvasDocuments(history, docs) {
+  if (!Array.isArray(docs) || docs.length === 0) return history
+  let entries = history.entries
+  let changed = false
+  for (const doc of docs) {
+    const known = entries.some(e => e.id === doc.id) ||
+      entries.some(e => e.kind === 'text' && e.text === doc.text)
+    if (known) continue
+    entries = entries.concat({ ...doc, id: uniqueId(entries, doc.id) })
+    changed = true
+  }
+  return changed ? withEntries(history, entries) : history
+}
+
+// --- Panel-only text --------------------------------------------------------
+
+// Text with no canvas-tool identity: a tool's progress preview, or a restore
+// path re-showing a stored document. Identical text already in the history is
+// not a new entry. With an id, repeated frames update one entry; without one,
+// a frame replaces the newest entry only when that is also anonymous text.
+export function upsertCanvasText(history, text, { id = null, toolName = '' } = {}) {
+  if (!text) return history
+  const entries = history.entries
+  if (id) {
+    const index = entries.findIndex(e => e.kind === 'text' && e.panelId === id && e.open)
+    if (index !== -1) {
+      if (entries[index].text === text) return history
+      const next = entries.slice()
+      next[index] = { ...entries[index], text }
+      return { ...history, entries: next }
+    }
+  }
+  if (entries.some(e => e.kind === 'text' && e.text === text)) return history
+  if (!id) {
+    const last = entries[entries.length - 1]
+    if (last && last.kind === 'text' && last.panelId === 'anon' && last.open) {
+      const next = entries.slice()
+      next[next.length - 1] = { ...last, text }
+      return { ...history, entries: next }
+    }
+  }
+  return withEntries(history, entries.concat({
+    id: uniqueId(entries, `text:${id || 'anon'}`),
+    kind: 'text',
+    text,
+    panelId: id || 'anon',
+    toolName,
+    open: true,
+  }))
+}
+
+// --- Files ------------------------------------------------------------------
+
+// A set of files for the panel. The same set again (a files_update followed by
+// the canvas_files frame for the same output, or a progress preview that
+// refreshes the same names) updates its entry instead of adding one.
+export function upsertCanvasFiles(history, files, { fileIndex = 0, origin = 'canvas_files' } = {}) {
+  if (!Array.isArray(files) || files.length === 0) return history
+  const signature = filesSignature(files)
+  const entries = history.entries
+  let index = entries.findIndex(e => e.kind === 'files' && e.signature === signature)
+  if (index === -1) {
+    // files_update and canvas_files describe one tool output; the second
+    // frame may list a subset (only canvas-viewable files), in a different
+    // order, or add an iframe. Fold it into the entry the first one made.
+    const last = entries[entries.length - 1]
+    if (last && last.kind === 'files' && last.origin === 'files_update' && origin !== 'files_update') {
+      const keys = new Set(last.files.map(fileKey))
+      if (files.some(f => keys.has(fileKey(f)))) index = entries.length - 1
+    }
+  }
+  const safeIndex = Math.min(Math.max(0, fileIndex | 0), files.length - 1)
+  if (index !== -1) {
+    const next = entries.slice()
+    next[index] = { ...entries[index], files, signature, fileIndex: safeIndex, origin }
+    return { ...history, entries: next }
+  }
+  return withEntries(history, entries.concat({
+    id: uniqueId(entries, `files:${signature || 'anon'}`),
+    kind: 'files',
+    files,
+    signature,
+    fileIndex: safeIndex,
+    origin,
+  }))
+}
+
+// Move within the files of one entry (the in-panel "1 of 3" control), or of
+// the newest files entry when no id is given (a display hint from the tool).
+export function setCanvasEntryFileIndex(history, id, fileIndex) {
+  let index = -1
+  if (id) {
+    index = history.entries.findIndex(e => e.id === id)
+  } else {
+    for (let i = history.entries.length - 1; i >= 0; i -= 1) {
+      if (history.entries[i].kind === 'files') { index = i; break }
+    }
+  }
+  if (index === -1) return history
+  const entry = history.entries[index]
+  if (entry.kind !== 'files') return history
+  const safeIndex = Math.min(Math.max(0, fileIndex | 0), entry.files.length - 1)
+  if (safeIndex === entry.fileIndex) return history
+  const next = history.entries.slice()
+  next[index] = { ...entry, fileIndex: safeIndex }
+  return { ...history, entries: next }
+}
+
+// --- Custom UI --------------------------------------------------------------
+
+export function upsertCanvasCustomUI(history, customUI) {
+  if (!customUI || !customUI.content) return history
+  const entries = history.entries
+  const key = customUI.toolCallId ? `ui:${customUI.toolCallId}` : null
+  if (key) {
+    const index = entries.findIndex(e => e.kind === 'custom_ui' && e.key === key)
+    if (index !== -1) {
+      const next = entries.slice()
+      next[index] = { ...entries[index], customUI }
+      return { ...history, entries: next }
+    }
+  } else if (entries.some(e => e.kind === 'custom_ui' && e.customUI?.content === customUI.content)) {
+    return history
+  }
+  return withEntries(history, entries.concat({
+    id: uniqueId(entries, key || 'ui:anon'),
+    kind: 'custom_ui',
+    key,
+    customUI,
+  }))
+}
+
+// --- Selection --------------------------------------------------------------
+
+export function selectedCanvasIndex(history) {
+  const { entries, selectedId } = history
+  if (entries.length === 0) return -1
+  if (selectedId) {
+    const index = entries.findIndex(e => e.id === selectedId)
+    if (index !== -1) return index
+  }
+  return entries.length - 1
+}
+
+export function selectCanvasEntry(history, id) {
+  const index = history.entries.findIndex(e => e.id === id)
+  if (index === -1) return history
+  // Choosing the newest entry resumes following new output.
+  const selectedId = index === history.entries.length - 1 ? null : id
+  if (selectedId === history.selectedId) return history
+  return { ...history, selectedId }
+}
+
+export function stepCanvasEntry(history, delta) {
+  const current = selectedCanvasIndex(history)
+  if (current === -1) return history
+  const target = Math.min(Math.max(0, current + delta), history.entries.length - 1)
+  if (target === current) return history
+  return selectCanvasEntry(history, history.entries[target].id)
+}
+
+export function followLatestCanvas(history) {
+  return history.selectedId === null ? history : { ...history, selectedId: null }
+}
+
+// --- Conversation switch -----------------------------------------------------
+
+// Conversations whose canvas history a tab keeps after leaving them.
+export const MAX_CACHED_CANVAS_CONVERSATIONS = 20
+
+// The view moves to another conversation. The history being left is kept in
+// `cache` (live-only entries -- files, custom UI -- have no stored copy), the
+// target's own history comes back, and its stored documents are merged in.
+// Ids are conversation ids; null is an unsaved chat, which is not cached.
+// Idempotent for the same input, so a double-invoked reducer is harmless.
+export function switchCanvasConversation(history, { fromId = null, toId = null, docs = [], cache = null }) {
+  if (cache && fromId && fromId !== toId && history.entries.length > 0) {
+    cache.delete(fromId)
+    cache.set(fromId, history)
+    while (cache.size > MAX_CACHED_CANVAS_CONVERSATIONS) {
+      cache.delete(cache.keys().next().value)
+    }
+  }
+  let base = EMPTY_CANVAS_HISTORY
+  if (toId && fromId === toId) base = history
+  else if (toId && cache && cache.has(toId)) base = cache.get(toId)
+  // Opening a conversation shows its newest output, as a fresh load would.
+  return mergeCanvasDocuments({ ...base, selectedId: null }, docs)
+}
+
+// --- Reducer ----------------------------------------------------------------
+
+export function canvasHistoryReducer(history, action) {
+  switch (action.type) {
+    case 'document': return upsertCanvasDocument(history, action)
+    case 'settleDocument': return settleCanvasDocument(history, action)
+    case 'text': return upsertCanvasText(history, action.text, action)
+    case 'files': return upsertCanvasFiles(history, action.files, action)
+    case 'fileIndex': return setCanvasEntryFileIndex(history, action.id, action.fileIndex)
+    case 'customUI': return upsertCanvasCustomUI(history, action.customUI)
+    case 'mergeDocuments': return mergeCanvasDocuments(history, action.docs)
+    case 'select': return selectCanvasEntry(history, action.id)
+    case 'step': return stepCanvasEntry(history, action.delta)
+    case 'follow': return followLatestCanvas(history)
+    case 'switch': return switchCanvasConversation(history, action)
+    default: return history
+  }
+}
