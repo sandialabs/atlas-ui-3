@@ -18,6 +18,7 @@ import {
   normalizeKatexMathml,
 } from '../utils/mathMarkdownRenderer'
 import { DOMPURIFY_CONFIG } from '../utils/markdownRenderer'
+import { processCitationBadges } from '../utils/ragCitations'
 import {
   scanInlineMath,
   scanBlockMath,
@@ -281,6 +282,15 @@ describe('D6: code blocks, code spans and placeholder-like text', () => {
     expect(host.querySelector('em').textContent).toContain('here')
   })
 
+  it('keeps * and _ inside \\(...\\) and \\[...\\] from pairing with emphasis', () => {
+    const host = render('*note \\(a*b\\) here* and _x \\[c_d\\] y_')
+    expect(texOf(host)).toEqual(['a*b', 'c_d'])
+    const ems = host.querySelectorAll('em')
+    expect(ems).toHaveLength(2)
+    expect(ems[0].textContent).toContain('here')
+    expect(ems[1].textContent).toContain('y')
+  })
+
   it('masks math interiors for the emphasis tokenizer without changing length', () => {
     const src = '*x $a*b$ y* $5 and $10'
     const masked = maskInlineMath(src)
@@ -334,6 +344,15 @@ describe('D8: MathML output survives sanitization', () => {
     expect(host.querySelector('math mover')).not.toBeNull()
     expect(host.querySelector('math munder')).not.toBeNull()
     expect(normalizeKatexMathml('<span>no math</span>')).toBe('<span>no math</span>')
+  })
+
+  it('does not turn brackets in math into citation badges', () => {
+    const html = processCitationBadges(renderMarkdownWithMath('Root $\\sqrt[3]{x}$ and $x_{[1]}$ per source [2].'))
+    const host = document.createElement('div')
+    host.innerHTML = sanitizeMathHtml(html)
+    expect(texOf(host)).toEqual(['\\sqrt[3]{x}', 'x_{[1]}'])
+    const chips = [...host.querySelectorAll('[data-citation-target]')].map(b => b.textContent)
+    expect(chips).toEqual(['2'])
   })
 
   it('emits MathML with the TeX annotation for copy-paste and screen readers', () => {

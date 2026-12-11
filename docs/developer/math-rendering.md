@@ -42,7 +42,10 @@ Scanning rules (modeled on Pandoc's `tex_math_dollars`):
   followed by a digit); otherwise there is no math. "costs $5 and $10",
   "$PATH and $USER" and "$5, while $x^2$" stay prose; `$x^2$` and `$2^n$` render.
 - `\$` in prose renders as a literal `$`.
-- `*` and `_` inside `$...$` do not pair with emphasis outside it.
+- `*` and `_` inside math (any delimiter) do not pair with emphasis outside it,
+  `|` inside math does not split GFM table cells, and math renders inside link labels.
+- RAG citation badges (`[1]`) are never inserted inside `<math>`, so TeX
+  annotations such as `\sqrt[3]{x}` stay intact.
 
 ## Output and sanitization
 

@@ -205,6 +205,40 @@ export function maskTablePipesInMath(block) {
   }).join('\n')
 }
 
+// Backslash-delimited math cannot be found in marked's masked string: its
+// escape masking has already turned `\(` into `++`. So mask those spans from
+// the original text, which is offset-aligned with the masked copy. `src` is
+// the remaining inline text and `masked` the masked copy of the whole run.
+export function maskBackslashMath(src, masked) {
+  const offset = masked.length - src.length
+  if (offset < 0 || !/\\[([]/.test(src)) return masked
+  const out = masked.split('')
+  let i = 0
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === '`') {
+      const run = /^`+/.exec(src.slice(i))[0]
+      const close = src.indexOf(run, i + run.length)
+      i = close < 0 ? i + run.length : close + run.length
+      continue
+    }
+    if (ch === '\\') {
+      if (src[i + 1] === '(' || src[i + 1] === '[') {
+        const hit = scanInlineMath(src.slice(i), i > 0 ? src[i - 1] : '')
+        if (hit) {
+          for (let k = i + 2; k < i + hit.raw.length - 2; k++) out[offset + k] = 'a'
+          i += hit.raw.length
+          continue
+        }
+      }
+      i += 2
+      continue
+    }
+    i += 1
+  }
+  return out.join('')
+}
+
 // marked extension factory. `renderMath(tex, displayMode)` returns HTML.
 export function createMathExtension(renderMath) {
   return {
@@ -244,6 +278,11 @@ export function createMathExtension(renderMath) {
       },
     ],
     tokenizer: {
+      emStrong(src, maskedSrc, prevChar) {
+        const masked = maskBackslashMath(src, maskedSrc || '')
+        if (masked === maskedSrc) return false
+        return Tokenizer.prototype.emStrong.call(this, src, masked, prevChar)
+      },
       table(src) {
         // Only the block up to the next blank line can belong to a table.
         const blank = BLANK_LINE.exec(src)
