@@ -142,6 +142,8 @@ class AppFactory:
 
             set_run_control_bus(RedisRunControlBus(self.redis, redis_coordinator))
 
+        self._configure_oidc_session_store(app_settings)
+
         # Outcomes of optional startup steps (issue #992): "ok", "failed" or
         # "disabled" per feature, reported by /api/health. A failure's detail
         # stays server-side, in ``startup_errors`` -- the health endpoint is
@@ -237,6 +239,43 @@ class AppFactory:
         if self.startup_outcomes.get("chat_history") == "failed":
             return "Chat history failed to initialize"
         return "Chat history is not enabled"
+
+    def _configure_oidc_session_store(self, app_settings) -> None:
+        """Install the OIDC login session store (issue #1292).
+
+        With a shared Redis pool, sessions (encrypted) live there so every
+        replica can authenticate them; otherwise they stay in this process,
+        which is only correct for a single replica. A deployment that asked
+        for the shared store without Redis fails here, at startup.
+        """
+        from atlas.core.oidc.session_repository import (
+            resolve_session_store_type,
+            set_session_repository,
+        )
+
+        self.oidc_session_store_type = resolve_session_store_type(
+            app_settings, redis_available=self.redis is not None
+        )
+        if self.oidc_session_store_type != "redis":
+            set_session_repository(None)
+            if app_settings.feature_oidc_auth_enabled:
+                logger.info(
+                    "OIDC sessions are kept in-process; run a single replica or set "
+                    "SESSION_REPOSITORY_TYPE=redis to share them"
+                )
+            return
+        if not app_settings.oidc_session_secret and not app_settings.oidc_session_encryption_key:
+            # OIDC login is refused at startup without its secret, so there is
+            # nothing to store; keep the in-process store.
+            set_session_repository(None)
+            return
+        from atlas.core.oidc.session_crypto import build_cipher_from_settings
+        from atlas.infrastructure.redis.oidc_session_store import RedisOIDCSessionRepository
+
+        set_session_repository(
+            RedisOIDCSessionRepository(self.redis, build_cipher_from_settings(app_settings))
+        )
+        logger.info("OIDC sessions are shared through Redis (encrypted)")
 
     async def initialize(self) -> None:
         """Initialize async resources (MCP clients, tool discovery) for headless use."""

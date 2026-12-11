@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.metrics_logger import log_metric
+from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
 from atlas.core.user_identity import normalize_user_email
 from atlas.domain.chat.citation_register import (
     CITATION_REGISTER_KEY,
@@ -1265,6 +1266,25 @@ class ExecutionMixin:
             )
             log_metric("tool_error", user_email, tool_name=actual_tool_name)
             raise
+        except OIDCSessionStoreUnavailable:
+            # The shared sign-in store is down: a temporary condition, not a
+            # missing or revoked credential, so no auth_required prompt.
+            logger.warning(
+                "Tool '%s' on server '%s' deferred: the sign-in store is unavailable",
+                sanitize_for_logging(tool_call.name),
+                sanitize_for_logging(server_name),
+            )
+            log_metric("tool_error", user_email, tool_name=actual_tool_name)
+            message = (
+                f"Server '{server_name}' is temporarily unavailable: sign-in could not"
+                " be checked. Please retry."
+            )
+            return ToolResult(
+                tool_call_id=tool_call.id,
+                content=message,
+                success=False,
+                error=message,
+            )
         except Exception as e:
             logger.error(f"Error executing tool {tool_call.name}: {e}")
 

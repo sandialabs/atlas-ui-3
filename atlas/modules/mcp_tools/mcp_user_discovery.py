@@ -403,7 +403,18 @@ class UserDiscoveryMixin:
         # conversation_id is deliberately None: discovery is not part of any
         # conversation, and borrowing a conversation's client would perturb
         # the persistent session the session manager holds for it.
-        client = await self._get_user_client(server_name, user_email, None)
+        from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+        try:
+            client = await self._get_user_client(server_name, user_email, None)
+        except OIDCSessionStoreUnavailable:
+            # Temporary: no cool-down, so discovery retries once the shared
+            # session store answers again.
+            logger.warning(
+                "Per-user tool discovery deferred for '%s': the sign-in store is unavailable",
+                safe_server.replace("\r", "").replace("\n", ""),
+            )
+            return None
         if client is None:
             logger.debug(
                 "Per-user tool discovery skipped for '%s': user holds no token",

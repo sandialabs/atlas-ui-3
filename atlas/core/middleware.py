@@ -5,7 +5,7 @@ from typing import Optional
 from urllib.parse import urlencode
 
 from fastapi import Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
@@ -55,6 +55,56 @@ def _without_query(url: str) -> str:
     query may hold tokens or personal data that do not belong in a log.
     """
     return url.split("?", 1)[0].split("#", 1)[0]
+
+
+# Seconds a client should wait before retrying while the shared OIDC session
+# store is unreachable.
+AUTH_STORE_RETRY_AFTER_SECONDS = 5
+
+
+_AUTH_STORE_UNAVAILABLE_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Temporarily unavailable</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="10"></head>
+<body style="font-family: sans-serif; max-width: 36rem; margin: 4rem auto; padding: 0 1rem;">
+<h1>Temporarily unavailable</h1>
+<p>Atlas cannot check your sign-in right now. You are still signed in; this
+page will retry on its own in a few seconds.</p>
+<p><a href="">Retry now</a></p>
+</body>
+</html>
+"""
+
+
+def auth_store_unavailable_response(request: Optional[Request] = None) -> Response:
+    """503 for a request whose OIDC session cannot be checked right now.
+
+    Fail closed, but never as a 401 or a sign-in redirect: the session may be
+    perfectly valid, and sending the browser to the identity provider on every
+    store hiccup is the login loop issue #1292 describes. The cookie is left
+    alone so the session works again as soon as the store answers. A page
+    navigation gets a small self-contained page that retries itself (against
+    Atlas, never the identity provider); everything else gets JSON.
+    """
+    headers = {
+        "Cache-Control": "no-store",
+        "Retry-After": str(AUTH_STORE_RETRY_AFTER_SECONDS),
+    }
+    if (
+        request is not None
+        and not request.url.path.startswith("/api/")
+        and is_document_navigation(request)
+    ):
+        return HTMLResponse(_AUTH_STORE_UNAVAILABLE_PAGE, status_code=503, headers=headers)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Authentication service temporarily unavailable. Please retry shortly."},
+        headers={
+            "Cache-Control": "no-store",
+            "Retry-After": str(AUTH_STORE_RETRY_AFTER_SECONDS),
+        },
+    )
 
 
 def unauthorized_json(detail: str) -> JSONResponse:
@@ -124,6 +174,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
         absent, or no live session backs the cookie. The caller then falls
         through to the header-based path -- unless header auth is disabled, in
         which case the request is unauthenticated.
+
+        Raises ``OIDCSessionStoreUnavailable`` when the session store cannot
+        answer; the cookie is then kept, because the session may well be
+        valid -- only an authoritative "no such session" clears it.
         """
         if not self.oidc_enabled:
             return None
@@ -135,8 +189,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
         except (AssertionError, KeyError):
             # SessionMiddleware is not installed (or not outside this one).
             return None
+        if not session_id:
+            return None
         oidc_session = await get_refreshed_session(session_id)
-        if session_id and oidc_session is None:
+        if oidc_session is None:
+            # The shared store answered: the session ended (logout, expiry,
+            # refused refresh) on whichever replica handled it.
             request.session.pop(SESSION_COOKIE_KEY, None)
         return oidc_session.user_id if oidc_session else None
 
@@ -204,12 +262,24 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # An established OIDC login session authenticates the request on its
         # own, ahead of both the proxy-secret gate and the auth header. Atlas
         # terminated this login itself: the browser holds a signed cookie
-        # carrying an opaque id that only resolves against this process's
-        # session store, so reaching the backend directly does not let anyone
-        # forge one. That is strictly stronger than the header-spoofing
-        # protection the proxy secret exists to provide, which is what makes
-        # it safe to run OIDC mode with no reverse proxy in front.
-        oidc_user = await self._resolve_oidc_user(request)
+        # carrying an opaque id that only resolves against Atlas's own
+        # session store (in-process, or shared and encrypted in Redis), so
+        # reaching the backend directly does not let anyone forge one. That
+        # is strictly stronger than the header-spoofing protection the proxy
+        # secret exists to provide, which is what makes it safe to run OIDC mode with no reverse proxy in front.
+        from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+        try:
+            oidc_user = await self._resolve_oidc_user(request)
+        except OIDCSessionStoreUnavailable:
+            # Fail closed without ending the session: no identity is granted,
+            # and no other credential stands in for the one that could not be
+            # checked.
+            logger.warning(
+                "[AUTH] OIDC session store unavailable; refusing %s with 503",
+                sanitize_for_logging(request.url.path),
+            )
+            return auth_store_unavailable_response(request)
         if oidc_user:
             request.state.user_email = oidc_user
             request.state.auth_source = "oidc"

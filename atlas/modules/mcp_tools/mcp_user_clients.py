@@ -135,6 +135,11 @@ class UserClientMixin:
         expires_at = delegated.expires_at
         if expires_at is None:
             expires_at = time.time() + _DELEGATED_TOKEN_DEFAULT_TTL_SECONDS
+        # Never kept longer than other replicas' logout markers live, so a
+        # replica idle through a logout cannot reuse it afterwards (#1292).
+        from atlas.core.oidc.mcp_delegation import REVOCATION_MARKER_MIN_TTL_SECONDS
+
+        expires_at = min(expires_at, time.time() + REVOCATION_MARKER_MIN_TTL_SECONDS)
 
         token_storage = get_token_storage()
         stored = token_storage.store_token_if_unchanged(
@@ -277,7 +282,19 @@ class UserClientMixin:
         Returns:
             FastMCP Client configured with user's token, or None if no token available
         """
+        from atlas.core.oidc.mcp_delegation import (
+            apply_pending_revocation,
+            is_delegated_server,
+        )
         from atlas.modules.mcp_tools.token_storage import get_token_storage
+
+        # A logout handled by another replica leaves this replica's delegated
+        # token and client for the user alive until it checks the shared
+        # revocation marker; check it before either is reused (issue #1292).
+        # A session-store outage raises OIDCSessionStoreUnavailable (retry
+        # later) rather than returning None (authentication required).
+        if is_delegated_server(self.servers_config.get(server_name, {})):
+            await apply_pending_revocation(user_email)
 
         token_storage = get_token_storage()
         cache_key = (normalize_user_email(user_email), server_name, conversation_id)
