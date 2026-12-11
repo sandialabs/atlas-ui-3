@@ -195,6 +195,19 @@ describe('canvas history panel', () => {
     expect(downloadFile).toHaveBeenLastCalledWith('plot.png', 'k/plot.png')
   })
 
+  it('leaving a file while it is still loading does not leave copy disabled', async () => {
+    mount()
+    await canvasWrite('a', 'Readable document')
+    // This file's fetch never settles.
+    global.fetch = vi.fn(() => new Promise(() => {}))
+    await send(htmlFiles)
+    expect(content()).toContain('Loading file...')
+
+    fireEvent.click(screen.getByTestId('canvas-history-prev'))
+    expect(content()).toContain('Readable document')
+    expect(screen.getByTestId('canvas-copy-button').disabled).toBe(false)
+  })
+
   it('isolates conversations and restores a conversation after switching back', async () => {
     mount()
     await send(imageFiles)

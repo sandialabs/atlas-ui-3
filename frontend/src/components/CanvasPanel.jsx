@@ -225,9 +225,12 @@ const CanvasPanel = ({
     const setFileError = (value) => { if (!cancelled) setFileErrorState(value); };
     const setIsLoadingFile = (value) => { if (!cancelled) setIsLoadingFileState(value); };
     const loadCurrentFile = async () => {
+      // A document or custom-UI entry has no file. Clear the loading flag
+      // too: a fetch cancelled by switching away never reaches its finally.
       if (!canvasFiles || canvasFiles.length === 0) {
         setCurrentFileContent(null);
         setFileError(null);
+        setIsLoadingFile(false);
         return;
       }
 
@@ -235,6 +238,7 @@ const CanvasPanel = ({
       if (!currentFile) {
         setCurrentFileContent(null);
         setFileError(null);
+        setIsLoadingFile(false);
         return;
       }
 
