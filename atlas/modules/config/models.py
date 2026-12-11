@@ -102,6 +102,24 @@ class LiteLLMGatewayDelegation(BaseModel):
     scope: Optional[str] = None
 
 
+class OpenRouterProviderPolicy(BaseModel):
+    """Strict provider routing for explicitly approved external inference."""
+    model_config = ConfigDict(extra="forbid")
+    only: List[str] = Field(min_length=1)
+    allow_fallbacks: Literal[False] = False
+    data_collection: Literal["deny"] = "deny"
+    zdr: Literal[True] = True
+
+    @field_validator("only")
+    @classmethod
+    def validate_provider_slugs(cls, values: List[str]) -> List[str]:
+        if any(not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*", v) for v in values):
+            raise ValueError("Invalid OpenRouter provider slug")
+        if len(values) != len(set(values)):
+            raise ValueError("Duplicate OpenRouter provider slug")
+        return values
+
+
 class ModelConfig(BaseModel):
     """Configuration for a single LLM model."""
     model_name: str
@@ -124,6 +142,13 @@ class ModelConfig(BaseModel):
     )
     # Optional extra HTTP headers (e.g. for providers like OpenRouter)
     extra_headers: Optional[Dict[str, str]] = None
+    openrouter_provider_policy: Optional[OpenRouterProviderPolicy] = None
+
+    @model_validator(mode="after")
+    def validate_openrouter_policy(self):
+        if self.openrouter_provider_policy is not None and self.model_url.rstrip("/") not in ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1/chat/completions"):
+            raise ValueError("OpenRouter provider policy requires the official HTTPS endpoint")
+        return self
     # Compliance/security level (e.g., "External", "Internal", "Public").
     # Deprecated in favour of allowed_data_classifications; when only this is
     # set it is read as a one-element allowed_data_classifications list.
