@@ -165,6 +165,28 @@ models:
       "X-Title": "${OPENROUTER_SITE_NAME}"
 ```
 
+### Strict OpenRouter provider routing
+
+To restrict an OpenRouter model to operator-approved inference providers, add the optional `openrouter_provider_policy` field:
+
+```yaml
+models:
+  openrouter-example:
+    model_name: moonshotai/kimi-k3.1-pro
+    model_url: https://openrouter.ai/api/v1
+    api_key: "${OPENROUTER_API_KEY}"
+    compliance_level: External
+    openrouter_provider_policy:
+      only: [digitalocean]
+      allow_fallbacks: false
+      data_collection: deny
+      zdr: true
+```
+
+Use provider slugs listed by OpenRouter. The policy requires a nonempty list of distinct provider slugs, the official HTTPS OpenRouter endpoint, no fallback, no data collection, and zero data retention (ZDR). The last three settings default to their restrictive values; permissive values and unknown policy keys are rejected. If no eligible provider is available, the request fails rather than falling back to an unrestricted route.
+
+The policy is sent on ordinary, streaming and tool-enabled requests. Models without a policy retain their existing routing behavior. Provider routing is separate from model data classification: it does not authorize access to otherwise restricted data. ZDR and data-collection requirements are enforced by OpenRouter and its providers, not independently audited by ATLAS.
+
 **Custom LLM Provider with Authentication Headers:**
 ```yaml
 models:
@@ -360,6 +382,7 @@ model is involved).
 *   **`max_tokens`**: (integer) The maximum number of tokens to generate in a response.
 *   **`context_window`**: (integer, optional) The model's context window in tokens, used by the context meter and compaction. Set it for custom endpoints and aliases LiteLLM does not know; otherwise it is looked up in LiteLLM's model catalog. See [Context Tracking and Compaction](context-compaction.md).
 *   **`temperature`**: (float) A value between 0.0 and 1.0 that controls the creativity of the model's responses. Higher values are more creative.
+*   **`openrouter_provider_policy`**: (optional dictionary) Strict OpenRouter provider allowlist and retention requirements. See [Strict OpenRouter provider routing](#strict-openrouter-provider-routing) above.
 *   **`extra_headers`**: (dictionary) A set of custom HTTP headers to include in the request, which is useful for some proxy services or custom providers. **Environment Variable Support**: Header values can also use the `${VAR_NAME}` syntax for environment variable expansion. This is particularly useful for services like OpenRouter that require headers like `HTTP-Referer` and `X-Title`. If an environment variable is missing, the application will raise a clear error message.
 *   **`api_key_source`**: (string) Controls where the API key comes from. `"system"` (default) resolves from environment variables. `"user"` requires each user to provide their own key via the UI. See [Per-User API Keys](#per-user-api-keys-2026-02-08) above. `"delegated"` sends a token obtained for the logged-in user; see [Delegated API Keys](#delegated-api-keys).
 *   **`delegation`**: (object) For `api_key_source: "delegated"`, and only with it: the `audience`, `resource` and `scope` of the token Atlas obtains for the user. At least one is required.
