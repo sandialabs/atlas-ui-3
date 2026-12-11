@@ -137,6 +137,21 @@ describe('canvas history: files and previews', () => {
     expect(h.entries[0].files).toEqual([pdf])
   })
 
+  it('an inline preview followed by the stored copy of the same output is one entry', () => {
+    const stored = { filename: 'mcp_image_0.png', type: 'image', s3_key: 'u/gen/1_mcp_image_0.png' }
+    const h = run([
+      doc('a', 'Earlier doc'),
+      { type: 'files', files: [{ filename: 'mcp_image_0.png', type: 'image', isInline: true, content_base64: 'AAA' }], origin: 'progress_artifacts', producerId: 'call_1' },
+      { type: 'files', files: [{ ...stored, source: 'tool' }], origin: 'files_update' },
+      { type: 'files', files: [stored], origin: 'canvas_files' },
+    ])
+    expect(kinds(h)).toEqual(['text', 'files'])
+    expect(h.entries[1].files).toEqual([stored])
+    // A stored copy never folds back into an older, different preview.
+    const h2 = run([{ type: 'files', files: [{ filename: 'other.png', isInline: true, content_base64: 'B' }], origin: 'progress_artifacts' }, { type: 'files', files: [stored], origin: 'canvas_files' }])
+    expect(h2.entries).toHaveLength(2)
+  })
+
   it('the display hint picks the file inside the newest files entry', () => {
     const h = run([{ type: 'files', files: [image, pdf] }, { type: 'fileIndex', id: null, fileIndex: 1 }])
     expect(h.entries[0].fileIndex).toBe(1)

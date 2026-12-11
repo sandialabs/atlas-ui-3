@@ -246,6 +246,9 @@ export function upsertCanvasText(history, text, { id = null, toolName = '' } = {
 
 // --- Files ------------------------------------------------------------------
 
+// The stages one tool output's files arrive in, earliest first.
+const FILE_STAGE = { progress_artifacts: 0, files_update: 1, canvas_files: 2 }
+
 // A set of files for the panel. The same set again (a files_update followed by
 // the canvas_files frame for the same output, or a progress preview that
 // refreshes the same names) updates its entry instead of adding one.
@@ -267,13 +270,17 @@ export function upsertCanvasFiles(history, files, { fileIndex = 0, origin = 'can
     index = entries.findIndex(e => e.kind === 'files' && e.signature === signature)
   }
   if (index === -1) {
-    // files_update and canvas_files describe one tool output; the second
-    // frame may list a subset (only canvas-viewable files), in a different
-    // order, or add an iframe. Fold it into the entry the first one made.
+    // One tool result arrives in stages: an inline progress_artifacts
+    // preview, then files_update and canvas_files with the stored copy. A
+    // later stage may list a subset (only canvas-viewable files), reorder
+    // them, or add an iframe. Fold it into the entry the earlier stage made.
+    // The inline preview has no storage key yet, so it matches by filename.
     const last = entries[entries.length - 1]
-    if (last && last.kind === 'files' && last.origin === 'files_update' && origin !== 'files_update') {
-      const keys = new Set(last.files.map(fileKey))
-      if (files.some(f => keys.has(fileKey(f)))) index = entries.length - 1
+    if (last && last.kind === 'files' && FILE_STAGE[last.origin] < FILE_STAGE[origin]) {
+      const byName = last.origin === 'progress_artifacts'
+      const keyOf = byName ? (f => str(f?.filename)) : fileKey
+      const keys = new Set(last.files.map(keyOf))
+      if (files.some(f => keys.has(keyOf(f)))) index = entries.length - 1
     }
   }
   const safeIndex = Math.min(Math.max(0, fileIndex | 0), files.length - 1)

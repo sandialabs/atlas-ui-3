@@ -43,6 +43,24 @@ documents are saved with the conversation, so they all come back after a
 reload; files and custom tool views come back when you switch between
 conversations in the same tab, and remain in the file library after a reload.
 
+Paging back to a tool's image (item 2 of 4):
+
+![Canvas header showing 2 / 4 with a generated image](images/canvas-history-image.png)
+
+Reading an older item while the assistant writes a new one: the view stays on
+item 1 and the total grows to 5:
+
+![Canvas header showing 1 / 5 while a newer document arrived](images/canvas-history-pinned.png)
+
+After a page reload, every canvas document of the conversation is back (the
+image from the earlier view is in the file library):
+
+![Canvas header showing 4 / 4 after reopening the conversation](images/canvas-history-after-reload.png)
+
+On a phone the same control sits in the canvas header:
+
+![Canvas history control at phone width](images/canvas-history-phone.png)
+
 ## Narrow windows and phones
 
 Below 768px wide the layout is always stacked -- canvas above, chat below --
