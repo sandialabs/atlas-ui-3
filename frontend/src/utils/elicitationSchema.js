@@ -116,19 +116,26 @@ function matchesFormat(format, text) {
   return true
 }
 
+// Property names come from the server's schema. Plain assignment of a name
+// like `__proto__` would set the object's prototype instead of a field, and
+// the answer would silently lose it; define it as an own property instead.
+function setField(data, name, value) {
+  Object.defineProperty(data, name, { value, enumerable: true, writable: true, configurable: true })
+}
+
 /** The starting value of every field. */
 export function initialFormData(fields) {
   const data = {}
   fields.forEach(field => {
     if (field.type === 'none') return
     if (field.default !== undefined) {
-      data[field.name] = field.format === 'date-time' ? localDateTimeText(field.default) : field.default
+      setField(data, field.name, field.format === 'date-time' ? localDateTimeText(field.default) : field.default)
     } else if (field.type === 'boolean') {
-      data[field.name] = false
+      setField(data, field.name, false)
     } else if (field.type === 'multiselect') {
-      data[field.name] = []
+      setField(data, field.name, [])
     } else {
-      data[field.name] = ''
+      setField(data, field.name, '')
     }
   })
   return data
@@ -225,7 +232,7 @@ export function buildResponseData(fields, formData) {
   inputs.forEach(field => {
     const value = formData[field.name]
     if (isUnanswered(field, value)) return
-    data[field.name] = wireValue(field, value)
+    setField(data, field.name, wireValue(field, value))
   })
   return data
 }

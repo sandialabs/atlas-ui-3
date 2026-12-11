@@ -195,6 +195,34 @@ class TestModernSession:
         assert from_alices_task.tool_call is alice
 
 
+class TestMalformedRequests:
+    """Whatever a server sends, a question it cannot route is cancelled, never raised."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_id", [["call_1"], {"id": "call_1"}, 1])
+    async def test_a_non_string_tool_call_id_is_refused(self, manager, bad_id):
+        call = ToolCall(id="call_1", name="tool", arguments={})
+        callback = AsyncMock()
+        handler = manager._create_elicitation_handler("srv")
+
+        async with manager._use_elicitation_context("srv", call, callback, "alice@example.com"):
+            assert _resolve(manager, _context(LEGACY, {"tool_call_id": bad_id})) is None
+            result = await handler("Name?", str, MagicMock(), _context(LEGACY, {"tool_call_id": bad_id}))
+
+        assert result.action == "cancel"
+        callback.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_routing_failure_cancels_the_question(self, manager, monkeypatch):
+        def broken(*args, **kwargs):
+            raise RuntimeError("renamed SDK symbol")
+
+        monkeypatch.setattr(manager, "_resolve_routing", broken)
+        result = await manager._create_elicitation_handler("srv")("Name?", str, MagicMock(), _context(LEGACY))
+
+        assert result.action == "cancel"
+
+
 class TestProtocolEraProbe:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("version", [None, "", "2099-01-01", "draft"])

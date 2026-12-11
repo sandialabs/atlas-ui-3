@@ -438,9 +438,18 @@ class RoutingMixin:
             from fastmcp.client.elicitation import ElicitResult
             from mcp_types import ElicitRequestFormParams, ElicitRequestURLParams
 
-            routing = self._resolve_routing(
-                self._elicitation_routing, server_name, _context, owner_email=owner_email,
-            )
+            try:
+                routing = self._resolve_routing(
+                    self._elicitation_routing, server_name, _context, owner_email=owner_email,
+                )
+            except Exception:
+                # Routing reads server-supplied metadata and SDK symbols; a
+                # failure there must cancel the question, not fail the call.
+                logger.warning(
+                    "Elicitation for server '%s' refused: routing failed",
+                    sanitize_for_logging(server_name), exc_info=True,
+                )
+                return ElicitResult(action="cancel", content=None)
             if (
                 owner_email
                 and routing is not None
@@ -746,6 +755,15 @@ class RoutingMixin:
             tcid = meta.get("tool_call_id")
         elif meta is not None:
             tcid = (getattr(meta, "model_extra", None) or {}).get("tool_call_id")
+        # The id is whatever the server sent. Atlas only ever sends strings,
+        # so anything else names no call of ours (and may not even be
+        # hashable): refuse rather than guess.
+        if tcid is not None and not isinstance(tcid, str):
+            logger.warning(
+                "Elicitation for server '%s' refused: tool_call_id is not a string",
+                sanitize_for_logging(server_name),
+            )
+            return None
 
         # The live calls this connection may address, by tool call id.
         visible: Dict[Any, Any] = {}

@@ -337,6 +337,18 @@ describe('string formats', () => {
     }
   })
 
+  it('keeps a field named __proto__ as an ordinary answer', () => {
+    const schema = JSON.parse('{"type":"object","properties":{"__proto__":{"type":"string"},"note":{"type":"string"}},"required":["__proto__"]}')
+    const fields = parseResponseSchema(schema)
+    const start = initialFormData(fields)
+    expect(Object.prototype.hasOwnProperty.call(start, '__proto__')).toBe(true)
+    const answered = { ...start, ['__proto__']: 'kept', note: 'n' }
+    expect(isFormValid(fields, answered)).toBe(true)
+    const wire = buildResponseData(fields, answered)
+    expect(Object.getPrototypeOf(wire)).toBe(Object.prototype)
+    expect(JSON.parse(JSON.stringify(wire))).toEqual(JSON.parse('{"__proto__":"kept","note":"n"}'))
+  })
+
   it('starts blank when a date-time default cannot be read', () => {
     const fields = parseResponseSchema(schemaOf({ when: { type: 'string', format: 'date-time', default: 'soon' } }))
     expect(initialFormData(fields).when).toBe('')
