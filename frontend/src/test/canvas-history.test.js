@@ -193,6 +193,19 @@ describe('canvas history: files and previews', () => {
     expect(h.entries[0].customUI.content).toBe('<p>2</p>')
   })
 
+  it('never evicts a live canvas document, and a merge marks it as stored', () => {
+    let h = run([doc('call_0', 'live write', 'run:0:call_0'), settle('call_0', 'run:0:call_0')])
+    h = reduce(h, { type: 'mergeDocuments', docs: canvasDocumentEntries([{ type: 'canvas_artifact', artifact_id: 'run:0:call_0', invocation_id: 'run:0:call_0', canvas_content: 'older stored' }]) })
+    expect(h.entries[0]).toMatchObject({ text: 'live write', restored: true })
+    // A live write that no merge has seen yet is kept too.
+    h = reduce(h, doc('call_1', 'second live write', 'run:1:call_1'))
+    for (let i = 0; i < MAX_CANVAS_ENTRIES + 5; i += 1) {
+      h = reduce(h, { type: 'text', text: `t${i}`, id: `p${i}` })
+    }
+    expect(h.entries).toHaveLength(MAX_CANVAS_ENTRIES)
+    expect(h.entries.slice(0, 2).map(e => e.text)).toEqual(['live write', 'second live write'])
+  })
+
   it('drops the oldest live-only entries past the cap, never stored documents', () => {
     let h = run([{ type: 'mergeDocuments', docs: canvasDocumentEntries([{ type: 'canvas_artifact', artifact_id: 's1', canvas_content: 'stored' }]) }])
     for (let i = 0; i < MAX_CANVAS_ENTRIES + 5; i += 1) {

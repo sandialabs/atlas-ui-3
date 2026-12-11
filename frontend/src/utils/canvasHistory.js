@@ -19,8 +19,9 @@ import { canvasArtifactBody, isCanvasArtifactMessage } from './canvasArtifacts'
 
 export const EMPTY_CANVAS_HISTORY = Object.freeze({ entries: [], selectedId: null })
 
-// A long agent run can emit many progress previews. Documents restored from
-// the conversation are never dropped; only the oldest live-only entries are.
+// A long agent run can emit many progress previews. Canvas documents (live or
+// restored atlas_canvas writes) are never dropped; only the oldest previews,
+// files and custom-UI entries are.
 export const MAX_CANVAS_ENTRIES = 200
 
 function str(value) {
@@ -51,7 +52,7 @@ function capEntries(entries, selectedId) {
   let i = 0
   while (out.length > MAX_CANVAS_ENTRIES && i < out.length) {
     const e = out[i]
-    if (!e.restored && e.id !== selectedId) {
+    if (!isCanvasDocument(e) && e.id !== selectedId) {
       out.splice(i, 1)
     } else {
       i += 1
@@ -175,6 +176,11 @@ function hasDocumentIdentity(entry) {
   return Boolean(entry.invocationId || entry.toolCallId || entry.artifactId)
 }
 
+// An atlas_canvas write, as opposed to a panel-only preview, files or custom UI.
+function isCanvasDocument(entry) {
+  return entry.kind === 'text' && (entry.restored || (!entry.panelId && hasDocumentIdentity(entry)))
+}
+
 // Add stored documents this history does not hold yet. A document this tab
 // already holds keeps its place and its text: the stored copy of an in-flight
 // run can be older than what the panel streamed. Unseen documents (written
@@ -190,7 +196,17 @@ export function mergeCanvasDocuments(history, docs) {
   let entries = history.entries
   let changed = false
   for (const doc of docs) {
-    if (entries.some(e => e.id === doc.id)) continue
+    const known = entries.findIndex(e => e.id === doc.id)
+    if (known !== -1) {
+      // Keep its place and its (possibly newer, streamed) text; only record
+      // that a stored copy backs it.
+      if (!entries[known].restored) {
+        entries = entries.slice()
+        entries[known] = { ...entries[known], restored: true }
+        changed = true
+      }
+      continue
+    }
     const sameText = (e) => e.kind === 'text' && e.text === doc.text
     if (!hasDocumentIdentity(doc) && entries.some(sameText)) continue
     const anonymous = entries.findIndex(e => sameText(e) && !hasDocumentIdentity(e))
