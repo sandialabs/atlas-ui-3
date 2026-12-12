@@ -282,12 +282,29 @@ def test_database_error_is_503_not_200(api, monkeypatch, method, body):
 
 def test_config_payload_advertises_user_settings_sync(monkeypatch):
     """The shell reads ``features.user_settings_sync`` to decide whether to sync."""
-    from atlas.infrastructure.app_factory import app_factory
+    import importlib
 
-    settings = app_factory.config_manager.app_settings
-    assert hasattr(settings, "user_settings_sync_effective")
-    import inspect
+    from main import app
+    from starlette.testclient import TestClient
 
-    from atlas.routes import config_routes
+    from atlas.modules.config.config_manager import config_manager
 
-    assert inspect.getsource(config_routes).count('"user_settings_sync"') == 2
+    factory_module = importlib.import_module("atlas.infrastructure.app_factory")
+    settings = factory_module.app_factory.get_config_manager().app_settings
+    client = TestClient(app)
+    headers = {"X-User-Email": config_manager.app_settings.test_user}
+    for workspaces, expected in ((True, True), (False, False)):
+        monkeypatch.setattr(settings, "feature_workspaces_enabled", workspaces)
+        monkeypatch.setattr(settings, "feature_chat_history_enabled", False)
+        monkeypatch.setattr(settings, "feature_user_settings_sync_enabled", True)
+        features = client.get("/api/config/shell", headers=headers).json()["features"]
+        assert features["user_settings_sync"] is expected
+        assert features["workspaces"] is workspaces
+
+
+def test_no_op_change_keeps_the_version(api):
+    first = api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 0})
+    assert first.json()["version"] == 1
+    same = api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 1})
+    assert same.status_code == 200
+    assert same.json()["version"] == 1

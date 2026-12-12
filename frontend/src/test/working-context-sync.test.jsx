@@ -55,10 +55,20 @@ describe('working context helpers', () => {
     }
   })
 
-  it('leaves a list alone while its config has not loaded', () => {
-    const { settings, dropped } = revalidateWorkingContext({ selected_tools: ['x_y'] }, { tools: [] })
+  it('leaves a list alone when the config does not carry it', () => {
+    const { settings, dropped } = revalidateWorkingContext({ selected_tools: ['x_y'] }, {})
     expect(settings.selected_tools).toEqual(['x_y'])
     expect(describeDropped(dropped)).toBeNull()
+  })
+
+  it('treats a loaded but empty catalog as an empty allowlist (canvas stays)', () => {
+    const { settings, dropped } = revalidateWorkingContext(
+      { selected_tools: ['x_y', 'atlas_canvas'], selected_data_sources: ['rag:a'] },
+      { tools: [], ragServers: [] },
+    )
+    expect(settings.selected_tools).toEqual(['atlas_canvas'])
+    expect(settings.selected_data_sources).toEqual([])
+    expect(describeDropped(dropped)).toMatch(/1 tool, 1 data source/)
   })
 })
 
@@ -311,6 +321,90 @@ describe('useWorkingContextSync', () => {
     expect(result.current.ctx.rag_enabled).toBe(true)
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body.changes).toEqual({ rag_enabled: true })
+  })
+
+  it('keeps an edit made before hydration even started', async () => {
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return json(200, { settings: {}, version: 5 })
+      return json(200, { settings: { selected_tools: ['saved'], rag_enabled: false }, version: 4 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    // Not ready yet (full config still loading): the user toggles RAG.
+    const { result, rerender } = renderHook(({ ready }) => useHarness({ toast, ready }), { initialProps: { ready: false } })
+    act(() => {
+      result.current.sync.noteLocalChange()
+      result.current.setCtx(prev => ({ ...prev, rag_enabled: true }))
+    })
+    rerender({ ready: true })
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['saved']))
+    expect(result.current.ctx.rag_enabled).toBe(true)
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
+    expect(body).toEqual({ changes: { rag_enabled: true }, expected_version: 4 })
+  })
+
+  it('a failed seed still yields to another browser on retry', async () => {
+    let patches = 0
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') {
+        patches += 1
+        if (patches === 1) return json(503, { detail: 'down' })
+        if (patches === 2) {
+          return json(409, { detail: { current: { settings: { selected_tools: ['winner'] }, version: 1 } } })
+        }
+        return json(200, { settings: {}, version: 2 })
+      }
+      return json(200, { settings: {}, version: 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['winner']), { timeout: 5000 })
+    await new Promise(r => setTimeout(r, 900))
+    // Later writes may fill keys the winner never stored, but never re-send
+    // the stale cached tools over the winner's.
+    const later = fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH').slice(2)
+      .map(c => JSON.parse(c[1].body))
+    for (const body of later) {
+      expect(body.expected_version).toBeGreaterThan(0)
+      expect(body.changes).not.toHaveProperty('selected_tools')
+    }
+  }, 10000)
+
+  it('a seed that loses keeps edits made after hydration', async () => {
+    let patches = 0
+    let releaseFirst
+    const fetchMock = vi.fn((url, init) => {
+      if (init?.method === 'PATCH') {
+        patches += 1
+        if (patches === 1) {
+          return new Promise(r => { releaseFirst = () => r(json(409, { detail: { current: {
+            settings: { selected_tools: ['winner'], rag_enabled: false }, version: 1,
+          } } })) })
+        }
+        return Promise.resolve(json(200, { settings: {}, version: 2 }))
+      }
+      return Promise.resolve(json(200, { settings: {}, version: 0 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 2000 })
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    await act(async () => releaseFirst())
+    await waitFor(() => expect(patches).toBe(2), { timeout: 2000 })
+    expect(result.current.ctx.selected_tools).toEqual(['winner'])
+    const second = JSON.parse(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')[1][1].body)
+    expect(second).toEqual({ changes: { rag_enabled: true }, expected_version: 1 })
+  })
+
+  it('drops another account\'s cache even when loading fails', async () => {
+    localStorage.setItem(WORKING_CONTEXT_OWNER_KEY, 'alice@example.com')
+    vi.stubGlobal('fetch', vi.fn(async () => json(503, { detail: 'down' })))
+    const { result } = renderHook(() => useHarness({
+      toast, user: 'bob@example.com', initial: { selected_tools: ['alice_tool'], rag_enabled: true },
+    }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalled())
+    expect(result.current.ctx.selected_tools).toEqual([])
+    expect(result.current.ctx.rag_enabled).toBe(false)
   })
 
   it('does nothing when the deployment has not enabled it', async () => {

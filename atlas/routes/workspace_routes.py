@@ -23,6 +23,9 @@ from atlas.core.log_sanitizer import get_current_user
 
 logger = logging.getLogger(__name__)
 
+# Handlers are plain ``def``: the repositories block on the database, and
+# FastAPI runs sync handlers in its threadpool, so a slow database cannot
+# stall the event loop for every other request on this replica.
 router = APIRouter(prefix="/api/workspaces", tags=["workspaces"])
 
 MAX_NAME_LEN = 200
@@ -114,7 +117,7 @@ def _config_payload(config: Optional[WorkspaceConfig]) -> Optional[Any]:
 
 
 @router.get("")
-async def list_workspaces(current_user: str = Depends(get_current_user)):
+def list_workspaces(current_user: str = Depends(get_current_user)):
     """List all workspaces for the authenticated user."""
     _require_enabled()
     repo = _require_repo()
@@ -123,7 +126,7 @@ async def list_workspaces(current_user: str = Depends(get_current_user)):
 
 
 @router.post("")
-async def create_workspace(
+def create_workspace(
     body: CreateWorkspaceRequest,
     current_user: str = Depends(get_current_user),
 ):
@@ -143,7 +146,7 @@ async def create_workspace(
 
 
 @router.put("/{workspace_id}")
-async def update_workspace(
+def update_workspace(
     workspace_id: str,
     body: UpdateWorkspaceRequest,
     current_user: str = Depends(get_current_user),
@@ -167,7 +170,7 @@ async def update_workspace(
 
 
 @router.delete("/{workspace_id}")
-async def delete_workspace(
+def delete_workspace(
     workspace_id: str,
     current_user: str = Depends(get_current_user),
 ):

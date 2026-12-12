@@ -19,6 +19,9 @@ from atlas.modules.chat_history.user_settings_repository import SettingsVersionC
 
 logger = logging.getLogger(__name__)
 
+# Handlers are plain ``def``: the repositories block on the database, and
+# FastAPI runs sync handlers in its threadpool, so a slow database cannot
+# stall the event loop for every other request on this replica.
 router = APIRouter(prefix="/api/user-settings", tags=["user-settings"])
 
 STORAGE_UNAVAILABLE_DETAIL = (
@@ -63,7 +66,7 @@ def _require_repo():
 
 
 @router.get("")
-async def get_user_settings(current_user: str = Depends(get_current_user)):
+def get_user_settings(current_user: str = Depends(get_current_user)):
     """Return the user's saved settings; ``version`` 0 means nothing saved yet."""
     repo = _require_repo()
     try:
@@ -74,7 +77,7 @@ async def get_user_settings(current_user: str = Depends(get_current_user)):
 
 
 @router.patch("")
-async def update_user_settings(
+def update_user_settings(
     body: UpdateUserSettingsRequest,
     current_user: str = Depends(get_current_user),
 ):

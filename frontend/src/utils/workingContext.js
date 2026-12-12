@@ -10,6 +10,7 @@
  */
 import { parseGatewayModelKey } from './gatewayModels'
 import { isNonMcpPromptKey } from '../hooks/chat/useSelections'
+import { CANVAS_TOOL } from '../constants/atlasTools'
 
 // Every key the server stores. Adding a user setting that should roam means
 // adding it here, to the server's closed shape (user_settings_repository.py)
@@ -66,8 +67,8 @@ function modelNames(models) {
  * The server stores references only; whether a tool, source, prompt or model
  * is usable is decided by the config this user was just served (already
  * filtered by group and compliance level), so a restore can never widen
- * access. The backend re-checks every turn anyway. A list whose config is
- * not loaded is left alone, mirroring the existing stale-selection effects.
+ * access. The backend re-checks every turn anyway. A list missing from `cfg`
+ * is left alone; a present but empty one drops every selection of its kind.
  */
 export function revalidateWorkingContext(settings, cfg) {
   const out = { ...settings }
@@ -80,15 +81,17 @@ export function revalidateWorkingContext(settings, cfg) {
     out[key] = kept
   }
 
-  const tools = cfg?.tools || []
-  const validTools = tools.length
-    ? new Set(tools.flatMap(s => (s.tools || []).map(t => `${s.server}_${t}`)))
+  // A list the config carries -- even an empty one -- is the allowlist: an
+  // empty catalog means nothing is available, not "unknown". Callers
+  // revalidate only after the full config has loaded.
+  const validTools = Array.isArray(cfg?.tools)
+    // The canvas tool is always available, listed or not.
+    ? new Set([CANVAS_TOOL, ...cfg.tools.flatMap(s => (s.tools || []).map(t => `${s.server}_${t}`))])
     : null
   filterList('selected_tools', validTools, 'tools')
 
-  const prompts = cfg?.prompts || []
-  const validPrompts = prompts.length
-    ? new Set(prompts.flatMap(s => (s.prompts || []).map(p => `${s.server}_${p.name}`)))
+  const validPrompts = Array.isArray(cfg?.prompts)
+    ? new Set(cfg.prompts.flatMap(s => (s.prompts || []).map(p => `${s.server}_${p.name}`)))
     : null
   filterList('selected_prompts', validPrompts, 'prompts')
   // An MCP active prompt is a reference like any selection: restoring one the
@@ -102,9 +105,8 @@ export function revalidateWorkingContext(settings, cfg) {
     dropped.prompts += 1
   }
 
-  const ragServers = cfg?.ragServers || []
-  const validSources = ragServers.length
-    ? new Set(ragServers.flatMap(s => (s.sources || []).map(src => `${s.server}:${src.id}`)))
+  const validSources = Array.isArray(cfg?.ragServers)
+    ? new Set(cfg.ragServers.flatMap(s => (s.sources || []).map(src => `${s.server}:${src.id}`)))
     : null
   filterList('selected_data_sources', validSources, 'sources')
 

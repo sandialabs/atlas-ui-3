@@ -71,6 +71,9 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   // values are a migration, not choices the user just made: if another
   // browser seeded first, the cache must yield to the saved values.
   const seedRef = useRef(null)
+  // The context as it was before the first local edit of this sign-in, so
+  // hydration can tell which keys the user changed (null: no edit yet).
+  const pristineRef = useRef(null)
   const statusRef = useRef(status)
   statusRef.current = status
   const [writeTick, setWriteTick] = useState(0)
@@ -93,7 +96,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   const hydrate = useCallback(async (forUser) => {
     setStatus('loading')
     // What the tab showed before the request, to tell later edits apart.
-    const before = { ...latest.current.current }
+    const atStart = { ...latest.current.current }
     let res
     try {
       res = await fetch(ENDPOINT)
@@ -119,10 +122,14 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // other key still gets this account's saved value (or the defaults,
       // when the cache belongs to another account), so one early toggle
       // cannot promote a previous account's cache into this one.
+      const before = pristineRef.current || atStart
       const edited = diffWorkingContext(latest.current.current, before)
       const untouched = Object.fromEntries(Object.entries(target).filter(([k]) => !(k in edited)))
       if (Object.keys(untouched).length) latest.current.apply(untouched)
       baselineRef.current = { ...server, ...untouched }
+      // Nothing saved yet: the untouched rest of the cache is a migration,
+      // which yields if another browser saves first.
+      seedRef.current = versionRef.current > 0 ? null : { ...before, ...untouched }
     } else {
       latest.current.apply(target)
       // What was applied is what the server holds for those keys, so it is
@@ -132,7 +139,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // browser (a one-time, non-overwriting migration of the local cache:
       // it is sent with version 0 and loses to a concurrent first save).
       baselineRef.current = versionRef.current > 0 ? { ...server, ...target } : {}
-      seedRef.current = versionRef.current > 0 ? null : 'pending'
+      seedRef.current = versionRef.current > 0 ? null : { ...latest.current.current, ...target }
       const note = describeDropped(dropped)
       if (note) latest.current.toast?.info?.(note)
     }
@@ -146,8 +153,23 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   useEffect(() => {
     if (!active || !ready) return
     if (hydratedForRef.current === user) return
+    const switched = hydratedForRef.current !== null
     hydratedForRef.current = user
     baselineRef.current = null
+    versionRef.current = 0
+    seedRef.current = null
+    failuresRef.current = 0
+    if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null }
+    if (switched) {
+      // A different account in the same tab starts clean: nothing the
+      // previous one did counts as this account's edit.
+      localChangeRef.current = false
+      pristineRef.current = null
+    }
+    // The cache belongs to another account: drop its selections now, before
+    // the request, so they are not shown or used even if loading fails.
+    const owner = readOwner()
+    if (owner && owner !== user) latest.current.apply(latest.current.defaults)
     hydrate(user)
   }, [active, ready, user, hydrate])
 
@@ -156,7 +178,6 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     let changes = diffWorkingContext(latest.current.current, baselineRef.current)
     if (Object.keys(changes).length === 0) return
     inFlightRef.current = true
-    if (seedRef.current === 'pending') seedRef.current = { ...changes }
     let failed = false
     const send = (expected) => fetch(ENDPOINT, {
       method: 'PATCH',
@@ -178,7 +199,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
           // tab's choice too and must not be replaced by the server's value.
           // A refused seed only keeps what the user changed after it was
           // sent; the rest of the cache yields to the saved values.
-          const since = seedRef.current && typeof seedRef.current === 'object'
+          const since = seedRef.current
             ? { ...baselineRef.current, ...seedRef.current }
             : baselineRef.current
           const local = diffWorkingContext(latest.current.current, since)
@@ -190,8 +211,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
           res = Object.keys(changes).length ? await send(versionRef.current) : null
         }
       }
-      seedRef.current = null
       if (res === null) {
+        seedRef.current = null
         setStatus('ready')
         return
       }
@@ -200,6 +221,9 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
         reportError(await errorMessage(res))
         return
       }
+      // Only a confirmed save ends the migration; a failed one retries as a
+      // seed, so it still yields to another browser's first save.
+      seedRef.current = null
       const state = await res.json()
       versionRef.current = Number(state?.version) || versionRef.current
       baselineRef.current = { ...baselineRef.current, ...changes }
@@ -253,7 +277,11 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   // A load that failed is retried on the next local change rather than in a
   // loop; until it succeeds nothing is written (the server may be newer).
   const noteLocalChange = useCallback(() => {
-    if (baselineRef.current === null) localChangeRef.current = true
+    if (baselineRef.current === null) {
+      // Called before the change is applied, so this is the pre-edit state.
+      if (!localChangeRef.current) pristineRef.current = { ...latest.current.current }
+      localChangeRef.current = true
+    }
     if (status === 'error' && baselineRef.current === null && active && ready) hydrate(user)
   }, [status, active, ready, user, hydrate])
 

@@ -153,6 +153,10 @@ class UserSettingsRepository:
             if record is None or record.version != expected_version:
                 raise SettingsVersionConflict(_state(record))
             merged = {**_loads(record.settings_json), **normalized}
+            if merged == _loads(record.settings_json):
+                # Nothing changes: keep the version, so other devices are not
+                # pushed into a needless 409.
+                return _state(record)
             result = session.execute(
                 update(UserSettingsRecord)
                 .where(
