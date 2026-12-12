@@ -202,6 +202,46 @@ describe('useWorkingContextSync', () => {
     expect(second.changes).toEqual({ selected_tools: ['a', 'b'], rag_enabled: true })
   })
 
+  it('lets a losing first seed adopt the other browser\'s saved values', async () => {
+    let patches = 0
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') {
+        patches += 1
+        if (patches === 1) {
+          return json(409, { detail: { current: {
+            settings: { selected_tools: ['other_browser'], rag_enabled: true }, version: 1,
+          } } })
+        }
+        return json(200, { settings: {}, version: 2 })
+      }
+      return json(200, { settings: {}, version: 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['other_browser']), { timeout: 2000 })
+    expect(result.current.ctx.rag_enabled).toBe(true)
+    await new Promise(r => setTimeout(r, 900))
+    // The stale cache was not re-sent over the saved selections.
+    expect(patches).toBe(1)
+  })
+
+  it('backs off before retrying a failed save', async () => {
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return json(503, { detail: 'down' })
+      return json(200, { settings: { selected_tools: ['a'] }, version: 1 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    const patchCount = () => fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH').length
+    await waitFor(() => expect(patchCount()).toBe(1), { timeout: 2000 })
+    await new Promise(r => setTimeout(r, 1200))
+    expect(patchCount()).toBe(1)
+    await waitFor(() => expect(patchCount()).toBe(2), { timeout: 3000 })
+    expect(toast.error).toHaveBeenCalledTimes(1)
+  })
+
   it('reports a failed save instead of silently keeping it local', async () => {
     const fetchMock = vi.fn(async (url, init) => {
       if (init?.method === 'PATCH') return json(503, { detail: 'Settings storage is unavailable; your change was not saved.' })

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { diffWorkingContext, describeDropped } from '../utils/workingContext'
 import { isKnownUser } from '../utils/userStorage'
+import { calculateBackoffDelay } from './usePollingWithBackoff'
 
 // Which account the browser's cached working context belongs to. Selection
 // keys in localStorage are shared by everyone on a browser profile, so a new
@@ -8,6 +9,10 @@ import { isKnownUser } from '../utils/userStorage'
 export const WORKING_CONTEXT_OWNER_KEY = 'chatui-working-context-owner'
 
 const WRITE_DEBOUNCE_MS = 700
+// A failed save is retried on its own schedule, with exponential backoff and
+// jitter, so an idle tab does not hammer storage that is down.
+const RETRY_BASE_MS = 2000
+const RETRY_MAX_MS = 120000
 const ENDPOINT = '/api/user-settings'
 
 function readOwner() {
@@ -60,6 +65,14 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   const inFlightRef = useRef(false)
   const errorShownRef = useRef(false)
   const timerRef = useRef(null)
+  const retryTimerRef = useRef(null)
+  const failuresRef = useRef(0)
+  // The first write to an empty account copies this browser's cache. Those
+  // values are a migration, not choices the user just made: if another
+  // browser seeded first, the cache must yield to the saved values.
+  const seedRef = useRef(null)
+  const statusRef = useRef(status)
+  statusRef.current = status
   const [writeTick, setWriteTick] = useState(0)
 
   const latest = useRef({ current, apply, revalidate, defaults, toast })
@@ -111,6 +124,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // browser (a one-time, non-overwriting migration of the local cache:
       // it is sent with version 0 and loses to a concurrent first save).
       baselineRef.current = versionRef.current > 0 ? { ...server, ...target } : {}
+      seedRef.current = versionRef.current > 0 ? null : 'pending'
       const note = describeDropped(dropped)
       if (note) latest.current.toast?.info?.(note)
     }
@@ -134,6 +148,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     let changes = diffWorkingContext(latest.current.current, baselineRef.current)
     if (Object.keys(changes).length === 0) return
     inFlightRef.current = true
+    if (seedRef.current === 'pending') seedRef.current = { ...changes }
+    let failed = false
     const send = (expected) => fetch(ENDPOINT, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -152,7 +168,12 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
           // Local edits are recomputed now, not taken from the request that
           // was refused: anything changed while it was in flight is this
           // tab's choice too and must not be replaced by the server's value.
-          const local = diffWorkingContext(latest.current.current, baselineRef.current)
+          // A refused seed only keeps what the user changed after it was
+          // sent; the rest of the cache yields to the saved values.
+          const since = seedRef.current && typeof seedRef.current === 'object'
+            ? { ...baselineRef.current, ...seedRef.current }
+            : baselineRef.current
+          const local = diffWorkingContext(latest.current.current, since)
           const others = Object.fromEntries(Object.entries(server).filter(([k]) => !(k in local)))
           const { settings: usable } = latest.current.revalidate(others)
           if (Object.keys(usable).length) latest.current.apply(usable)
@@ -161,11 +182,13 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
           res = Object.keys(changes).length ? await send(versionRef.current) : null
         }
       }
+      seedRef.current = null
       if (res === null) {
         setStatus('ready')
         return
       }
       if (!res.ok) {
+        failed = true
         reportError(await errorMessage(res))
         return
       }
@@ -175,19 +198,36 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       errorShownRef.current = false
       setStatus('ready')
     } catch (e) {
+      failed = true
       reportError(e?.message || 'network error')
     } finally {
       inFlightRef.current = false
-      // Anything changed while the request was out is picked up next.
-      setWriteTick(t => t + 1)
+      if (failed) {
+        failuresRef.current += 1
+        const delay = calculateBackoffDelay(failuresRef.current, RETRY_BASE_MS, RETRY_MAX_MS)
+        if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = null
+          writeRef.current()
+        }, delay)
+      } else {
+        failuresRef.current = 0
+        // Anything changed while the request was out is picked up next.
+        setWriteTick(t => t + 1)
+      }
     }
   }, [reportError])
+  const writeRef = useRef(write)
+  writeRef.current = write
 
   // Debounced write of whatever differs from what the server holds.
   const serialized = JSON.stringify(current)
+  // A failure does not re-arm this (only an edit or a completed save does);
+  // retries after a failure go through the backoff timer above.
   useEffect(() => {
     if (!active || baselineRef.current === null) return
-    if (status !== 'ready' && status !== 'error') return
+    if (statusRef.current !== 'ready' && statusRef.current !== 'error') return
+    if (failuresRef.current > 0 && retryTimerRef.current) return
     if (timerRef.current) clearTimeout(timerRef.current)
     timerRef.current = setTimeout(() => {
       timerRef.current = null
@@ -196,7 +236,11 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     return () => {
       if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
     }
-  }, [active, status, serialized, writeTick, write])
+  }, [active, serialized, writeTick, write])
+
+  useEffect(() => () => {
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+  }, [])
 
   // A load that failed is retried on the next local change rather than in a
   // loop; until it succeeds nothing is written (the server may be newer).
