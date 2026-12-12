@@ -458,6 +458,9 @@ export function useChatConfig() {
   // rather than picked by the user; only such a selection may be upgraded
   // when the server's default-model lookup answers.
   const autoSelectedRef = useRef(false)
+  // The same fact as state, so the account's roaming settings (issue #1306)
+  // store only a model the user picked and never pin a deployment default.
+  const [currentModelAuto, setCurrentModelAuto] = useState(false)
   useEffect(() => {
     // Runs once per user once the config names at least one model source:
     // static models, or in a gateway-only deployment the gateways, whose
@@ -485,6 +488,7 @@ export function useChatConfig() {
       restoredForUserRef.current = user
       modelOwnerRef.current = user
       autoSelectedRef.current = auto
+      setCurrentModelAuto(!!auto)
       setCurrentModel(model)
       currentModelRef.current = model
       writeSavedModel(user, model, { auto })
@@ -565,6 +569,7 @@ export function useChatConfig() {
       currentModelRef.current = fallback
       modelOwnerRef.current = user
       autoSelectedRef.current = true
+      setCurrentModelAuto(true)
       writeSavedModel(user, fallback, { auto: true })
     })()
   }, [user, currentModel, models, llmGateways, defaultModel])
@@ -594,6 +599,7 @@ export function useChatConfig() {
     isCanvasOpen,
     setIsCanvasOpen,
     currentModel,
+    currentModelAuto,
     setCurrentModel: (model) => {
       setCurrentModel(model)
       currentModelRef.current = model
@@ -602,6 +608,7 @@ export function useChatConfig() {
       // user's own pick, so no default lookup may replace it.
       modelOwnerRef.current = userRef.current
       autoSelectedRef.current = false
+      setCurrentModelAuto(false)
       writeSavedModel(userRef.current, model)
     },
     agentModeAvailable,

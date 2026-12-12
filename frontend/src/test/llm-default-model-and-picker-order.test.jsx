@@ -138,6 +138,11 @@ describe('useChatConfig starting model from llmconfig.yml', () => {
     await waitFor(() => expect(result.current.currentModel).toBe('static-b'))
     expect(result.current.defaultModel).toBe('static-b')
     expect(calledDefaultEndpoint()).toBe(false)
+    // An automatic default is flagged so the roaming settings never pin it
+    // as the user's choice (issue #1306); a pick clears the flag.
+    expect(result.current.currentModelAuto).toBe(true)
+    act(() => result.current.setCurrentModel('static-a'))
+    expect(result.current.currentModelAuto).toBe(false)
   })
 
   it('starts a fresh session on the default LiteLLM team model the server confirms', async () => {

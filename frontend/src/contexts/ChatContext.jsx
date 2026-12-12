@@ -824,10 +824,12 @@ export const ChatProvider = ({ children }) => {
 		// Only what this deployment lets the user choose here is synced from
 		// it: a hidden control must not overwrite another device's choice.
 		if (workspacesEnabled) ctx.active_workspace_id = activeWorkspaceId || null
-		if (config.currentModel) ctx.selected_model = config.currentModel
+		// Only a model the user picked roams; one Atlas chose (a configured
+		// default or fallback) keeps following the deployment's default.
+		if (config.currentModel && !config.currentModelAuto) ctx.selected_model = config.currentModel
 		if (agent.agentModeAvailable) ctx.agent_mode_enabled = !!agent.agentModeEnabled
 		return ctx
-	}, [selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, workspacesEnabled, activeWorkspaceId, config.currentModel, agent.agentModeAvailable, agent.agentModeEnabled])
+	}, [selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
 	const { applyWorkingContext } = selections
 	const { setCurrentModel: setConfigModel, currentModel: configModel } = config
 	const { setAgentModeEnabled, agentModeAvailable } = agent
