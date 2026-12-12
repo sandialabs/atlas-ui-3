@@ -239,6 +239,7 @@ export function cleanupStreamState() {
  * @param {Function} [deps.setCanvasFiles] - Set canvas file list.
  * @param {Function} [deps.setCurrentCanvasFileIndex] - Set active canvas file index.
  * @param {Function} [deps.setCustomUIContent] - Set custom UI injection content.
+ * @param {Function} [deps.settleCanvasDocument] - Close (or drop, on failure) the canvas history entry of a finished canvas write (issue #1297).
  * @param {Function} [deps.setIsCanvasOpen] - Toggle canvas panel visibility.
  * @param {Function} [deps.setSessionFiles] - Set session file metadata.
  * @param {Function} [deps.getFileType] - Get file type from filename extension.
@@ -304,6 +305,7 @@ export function createWebSocketHandler(deps) {
     setCanvasFiles,
     setCurrentCanvasFileIndex,
     setCustomUIContent,
+    settleCanvasDocument,
     setIsCanvasOpen,
     setSessionFiles,
     getFileType,
@@ -486,6 +488,13 @@ export function createWebSocketHandler(deps) {
     }
   }
 
+  // Close the history entry of a finished canvas write (issue #1297).
+  const settleCanvas = (data, failed) => {
+    if (typeof settleCanvasDocument !== 'function') return
+    if (!data.tool_call_id && !data.invocation_id) return
+    settleCanvasDocument({ invocationId: data.invocation_id || null, toolCallId: data.tool_call_id || null, failed })
+  }
+
   const handleIntermediateUpdate = (data) => {
     try {
       const updateType = data.update_type
@@ -577,7 +586,12 @@ export function createWebSocketHandler(deps) {
               }))
 
             if (canvasFiles.length > 0) {
-              setCanvasFiles(canvasFiles)
+              // Inline files have no storage key; the producing call keeps
+              // one call's previews apart from another's of the same name.
+              setCanvasFiles(canvasFiles, {
+                origin: 'progress_artifacts',
+                producerId: data.invocation_id || updateData.invocation_id || updateData.tool_call_id || data.tool_call_id || null,
+              })
               if (display.primary_file) {
                 const idx = canvasFiles.findIndex(f => f.filename === display.primary_file)
                 setCurrentCanvasFileIndex(idx >= 0 ? idx : 0)
@@ -596,7 +610,13 @@ export function createWebSocketHandler(deps) {
           break
         case 'canvas_content':
           if (updateData && updateData.content) {
-            setCanvasContent(typeof updateData.content === 'string' ? updateData.content : String(updateData.content || ''))
+            // A tool's progress preview. Repeated frames from one call update
+            // one history entry instead of adding one per frame.
+            const panelId = updateData.invocation_id || updateData.tool_call_id || null
+            setCanvasContent(
+              typeof updateData.content === 'string' ? updateData.content : String(updateData.content || ''),
+              { panelId, toolName: updateData.tool_name || '' },
+            )
           }
           break
         case 'canvas_files':
@@ -616,7 +636,7 @@ export function createWebSocketHandler(deps) {
               canvasFiles = [iframeFile, ...canvasFiles]
             }
 
-            setCanvasFiles(canvasFiles)
+            setCanvasFiles(canvasFiles, { origin: 'canvas_files' })
             // If backend provided display hints, respect them (e.g., primary_file)
             if (updateData.display && updateData.display.primary_file) {
               const idx = canvasFiles.findIndex(f => f.filename === updateData.display.primary_file)
@@ -636,7 +656,7 @@ export function createWebSocketHandler(deps) {
           break
         case 'custom_ui':
           if (updateData && updateData.type === 'html_injection' && updateData.content) {
-            setCustomUIContent({ type: 'html_injection', content: updateData.content, toolName: updateData.tool_name, serverName: updateData.server_name, timestamp: Date.now() })
+            setCustomUIContent({ type: 'html_injection', content: updateData.content, toolName: updateData.tool_name, serverName: updateData.server_name, toolCallId: updateData.invocation_id || updateData.tool_call_id || null, timestamp: Date.now() })
           }
           break
         case 'files_update':
@@ -650,8 +670,12 @@ export function createWebSocketHandler(deps) {
                   !updateData.files.every(f => f.source === 'user')
 
                 if (shouldAutoOpenCanvas) {
-                  const cFiles = viewableFiles.map(f => ({ ...f, type: getFileType(f.filename) }))
-                  setCanvasFiles(cFiles)
+                  // A user's own attachment is not canvas output: keep it out
+                  // of the canvas history (issue #1297).
+                  const cFiles = viewableFiles
+                    .filter(f => f.source !== 'user')
+                    .map(f => ({ ...f, type: getFileType(f.filename) }))
+                  setCanvasFiles(cFiles, { origin: 'files_update' })
                   setCurrentCanvasFileIndex(0)
                   setCanvasContent('')
                   setCustomUIContent(null)
@@ -806,6 +830,7 @@ export function createWebSocketHandler(deps) {
         case 'tool_complete': {
           if (isCanvasTool(data.tool_name)) {
             noteCanvasArtifact(mapMessages, data, '', data.success ? 'completed' : 'failed')
+            settleCanvas(data, !data.success)
             break
           }
           mapMessages(prev => mapToolRows(prev, data, {
@@ -840,6 +865,7 @@ export function createWebSocketHandler(deps) {
           }
           if (isCanvasTool(data.tool_name)) {
             noteCanvasArtifact(mapMessages, data, '', 'failed')
+            settleCanvas(data, true)
             addMessage({
               role: 'system',
               content: `Canvas render failed: ${data.error || 'Unknown error'}`,
@@ -873,7 +899,14 @@ export function createWebSocketHandler(deps) {
         }
         case 'canvas_content': {
           if (data.content) {
-            setCanvasContent(typeof data.content === 'string' ? data.content : String(data.content))
+            // Structured content is JSON, the same text the stored row keeps.
+            const shown = canvasFrameText(data)
+            // An atlas_canvas write is a document in the canvas history;
+            // any other tool's frame is a panel-only preview (issue #1297).
+            const isDocument = (data.tool_call_id || data.invocation_id) && isCanvasTool(data.tool_name)
+            setCanvasContent(shown, isDocument
+              ? { document: { invocationId: data.invocation_id || null, toolCallId: data.tool_call_id || null, toolName: data.tool_name } }
+              : { panelId: data.invocation_id || data.tool_call_id || null, toolName: data.tool_name || '' })
           }
           // Progress frames from other tools stay panel-only. A tracked tool
           // stamps its own id and name on them, so the canvas tool name is

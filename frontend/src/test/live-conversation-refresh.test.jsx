@@ -36,6 +36,8 @@ const h = vi.hoisted(() => ({
   setCanvasContent: vi.fn(),
   setCustomUIContent: vi.fn(),
   setSessionFiles: vi.fn(),
+  switchCanvasConversation: vi.fn(),
+  mergeCanvasDocuments: vi.fn(),
   saveLocalConv: vi.fn(() => Promise.resolve()),
   saveMode: 'server',
   fetchMock: vi.fn(),
@@ -127,6 +129,8 @@ vi.mock('../hooks/chat/useFiles', () => ({
     setCurrentCanvasFileIndex: vi.fn(),
     setCustomUIContent: h.setCustomUIContent,
     setSessionFiles: h.setSessionFiles,
+    switchCanvasConversation: h.switchCanvasConversation,
+    mergeCanvasDocuments: h.mergeCanvasDocuments,
     getFileType: vi.fn(),
     canvasContent: h.canvasContent,
     sessionFiles: { files: [], total_files: 0, categories: {} },
@@ -1200,6 +1204,75 @@ describe('canvas rehydration (issue #1157)', () => {
     expect(h.setCanvasContent).not.toHaveBeenCalled()
     const restores = h.sendMessage.mock.calls.map(c => c[0]).filter(c => c?.type === 'restore_conversation')
     expect(restores).toHaveLength(0)
+    unmount()
+  })
+
+  // Issue #1297: the canvas history gets every stored document, not only the
+  // newest, keyed by the conversation being left and the one opened.
+  const storedCanvasWithId = (id, content) => {
+    const row = storedCanvas(content)
+    return { ...row, metadata: { ...row.metadata, artifact_id: id, tool_call_id: id } }
+  }
+
+  it('opening a conversation hands every stored canvas document to the history', async () => {
+    const { result, unmount } = renderChat()
+    h.switchCanvasConversation.mockClear()
+    await act(async () => {
+      await result.current.loadSavedConversation({
+        id: 'conv-1',
+        messages: [
+          storedChat('user', 'two docs'),
+          storedCanvasWithId('c1', 'first document'),
+          storedCanvasWithId('c2', 'second document'),
+          storedChat('assistant', 'done'),
+        ],
+      })
+    })
+    expect(h.switchCanvasConversation).toHaveBeenCalledTimes(1)
+    const [fromId, toId, docs] = h.switchCanvasConversation.mock.calls[0]
+    expect(fromId).toBeNull()
+    expect(toId).toBe('conv-1')
+    expect(docs.map(d => [d.id, d.text])).toEqual([['doc:c1', 'first document'], ['doc:c2', 'second document']])
+
+    // Opening another conversation names the one being left.
+    h.switchCanvasConversation.mockClear()
+    await act(async () => {
+      await result.current.loadSavedConversation({ id: 'conv-2', messages: [storedChat('user', 'other')] })
+    })
+    expect(h.switchCanvasConversation.mock.calls[0].slice(0, 2)).toEqual(['conv-1', 'conv-2'])
+    unmount()
+  })
+
+  it('a reconnect merges stored documents instead of resetting the history', async () => {
+    const { result, rerender, unmount } = renderChat()
+    await act(async () => {
+      await result.current.loadSavedConversation({
+        id: 'conv-1',
+        messages: [storedChat('user', 'Original'), storedChat('assistant', 'Done')],
+      })
+    })
+    await setConnected(rerender, false)
+    h.fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        id: 'conv-1',
+        in_flight: false,
+        metadata: {},
+        messages: [
+          storedChat('user', 'Original'),
+          storedCanvasWithId('c1', 'saved while offline'),
+          storedChat('assistant', 'Done'),
+        ],
+      }),
+    })
+    h.switchCanvasConversation.mockClear()
+    h.mergeCanvasDocuments.mockClear()
+    await setConnected(rerender, true)
+    await act(async () => {})
+    expect(h.switchCanvasConversation).not.toHaveBeenCalled()
+    expect(h.mergeCanvasDocuments).toHaveBeenCalled()
+    const docs = h.mergeCanvasDocuments.mock.calls.at(-1)[0]
+    expect(docs.map(d => d.text)).toEqual(['saved while offline'])
     unmount()
   })
 })

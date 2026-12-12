@@ -458,8 +458,10 @@ The canvas tool writes into the canvas panel rather than the transcript, and
 the chat view does not show a tool-call bubble for it. The text itself is
 saved with the conversation as a display-only `canvas_artifact` row. That
 row stores the exact document: the large tool input/output cap above does
-not apply. Reloading or reopening the conversation restores the newest
-canvas into the panel.
+not apply. Reloading or reopening the conversation restores every stored
+canvas document into the canvas history (issue #1297) and shows the newest
+one; the user pages back to earlier ones with the canvas header's
+previous/next control.
 
 The row is not replayed to the model as its own turn. The exact text is
 folded into the later request, on the assistant reply that followed the
@@ -483,8 +485,16 @@ Only text that reached the panel is stored. A canvas call that is denied,
 blocked by a hook, or fails leaves no row, so it cannot replace the
 document the user saw. Canvas updates that other tools send while they run
 are shown in the panel but are not saved as canvas documents. A reconnect
-or a joined tab puts a stored document back only when this tab has not
-already shown it, so a file view the user switched to stays on screen.
+or a joined tab adds a stored document to the canvas history only when this
+tab does not hold it yet, so reconnecting never duplicates an entry and a
+file view the user switched to stays on screen.
+
+Tool files (images, PDFs, HTML, plots), inline progress previews and injected
+custom UI also appear in the canvas history while the conversation is open,
+and switching to another conversation and back in the same tab keeps them.
+They are not separate stored rows: after a full page reload only the canvas
+documents come back into the history. Generated files stay available in the
+file library and on their tool-call rows.
 
 A browser-local save does not write the conversation on the server. The live
 canvas frames also append a hidden `canvas_artifact` message, and that
