@@ -497,7 +497,7 @@ describe('ElicitationDialog - Choice Fields', () => {
     expect(accept).toBeDisabled()
     expect(group).toHaveAttribute('aria-invalid', 'true')
     expect(group).toHaveAttribute('aria-describedby', hint.id)
-    expect(hint).toHaveClass('text-red-400')
+    expect(hint).toHaveClass('atlas-fg-danger')
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'olives' }))
     expect(screen.queryByText('Choose at least 2.')).toBeNull()

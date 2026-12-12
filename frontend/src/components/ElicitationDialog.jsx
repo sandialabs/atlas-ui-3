@@ -271,7 +271,7 @@ const FormField = ({ field, value, onChange }) => {
                   type="checkbox"
                   checked={chosen.includes(option.value)}
                   onChange={(e) => toggle(option.value, e.target.checked)}
-                  className="w-5 h-5 rounded bg-gray-700 border-gray-600 text-blue-600 focus:ring-2 focus:ring-blue-500"
+                  className="w-5 h-5 rounded bg-gray-700 border-gray-600 atlas-fg-info focus:ring-2 focus:ring-blue-500"
                 />
                 <span className="text-gray-300">{option.label}</span>
               </label>
@@ -342,7 +342,7 @@ const FormField = ({ field, value, onChange }) => {
       )}
       {renderInput()}
       {hint && (
-        <p id={problemId} className={`text-xs mt-1 ${shownProblem ? 'text-red-400' : 'text-gray-400'}`}>{hint}</p>
+        <p id={problemId} className={`text-xs mt-1 ${shownProblem ? 'atlas-fg-danger' : 'text-gray-400'}`}>{hint}</p>
       )}
     </div>
   )
