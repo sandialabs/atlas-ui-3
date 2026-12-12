@@ -83,3 +83,19 @@ fonts or extensions from a CDN.
 - `frontend/src/test/latex-rendering.test.js` - delimiters and every defect class from #1300
 - `frontend/src/test/canvas-latex-rendering.test.jsx` - Canvas rendering and sanitization
 - `frontend/src/test/message-latex-rendering.test.jsx` - chat message rendering and streaming
+
+## Screenshots
+
+Chat message streamed from a fixture model (display blocks, matrices,
+`aligned`, tables with `|` inside math, mhchem, code left raw):
+
+![Math in a chat message](images/math-rendering-chat.png)
+
+Edge cases: currency and shell variables stay text, `\$` is a literal dollar,
+invalid TeX is shown as an inline KaTeX error rather than breaking the message:
+
+![Math edge cases](images/math-rendering-edge-cases.png)
+
+The Canvas panel uses the same renderer:
+
+![Math in the Canvas panel](images/math-rendering-canvas.png)
