@@ -34,7 +34,7 @@ const ContextMenu = ({ x, y, onDelete, onClose }) => {
     <div
       ref={menuRef}
       className="fixed bg-gray-800 border border-gray-600 rounded shadow-lg py-1 z-[100]"
-      style={{ left: x, top: y }}
+      style={{ left: x, top: `calc(${y}px - var(--atlas-fixed-origin-top, 0px))` }}
     >
       <button
         onClick={onDelete}
