@@ -37,6 +37,13 @@ import { SEARCH_TOOL, ATLAS_SERVER, migrateToolName } from '../constants/atlasTo
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
+import {
+	enqueueElicitation as enqueueElicitationRequest,
+	settleElicitation as settleElicitationRequest,
+	reconcileElicitations,
+	scopeElicitations,
+	unplacedElicitations,
+} from '../utils/elicitationQueue'
 import { authRecovery, PROBE_OK } from '../utils/authRecovery'
 import { discardReauthSnapshot, hasReauthSnapshot, peekReauthSnapshot, saveReauthSnapshot, serverRecordCoversSnapshot } from '../utils/reauthConversationSnapshot'
 
@@ -293,7 +300,20 @@ export const ChatProvider = ({ children }) => {
 	const [sessionId, setSessionId] = useState(null)
 	const [attachments, setAttachments] = useState(new Set())
 	const [, setPendingFileEvents] = useState(new Map())
-	const [pendingElicitation, setPendingElicitation] = useState(null)
+	// Elicitation requests waiting for an answer, oldest first. One dialog is
+	// shown at a time (the head); see utils/elicitationQueue.js.
+	const [elicitationQueue, setElicitationQueue] = useState([])
+	const elicitationQueueRef = useRef(elicitationQueue)
+	elicitationQueueRef.current = elicitationQueue
+	const pendingElicitation = elicitationQueue[0] || null
+	const enqueueElicitation = useCallback(
+		request => setElicitationQueue(queue => enqueueElicitationRequest(queue, request)),
+		[]
+	)
+	const settleElicitation = useCallback(
+		elicitationId => setElicitationQueue(queue => settleElicitationRequest(queue, elicitationId)),
+		[]
+	)
 	const [followUpSuggestions, setFollowUpSuggestions] = useState([])
 
 	// Chat history: 3-state save mode persists across refreshes via localStorage
@@ -826,7 +846,8 @@ export const ChatProvider = ({ children }) => {
 			triggerFileDownload,
 			addAttachment,
 			resolvePendingFileEvent,
-			setPendingElicitation,
+			enqueueElicitation,
+			settleElicitation,
 			setActiveConversationId: adoptConversationId,
 			streamToken,
 			streamEnd,
@@ -968,6 +989,22 @@ export const ChatProvider = ({ children }) => {
 	settingsRef.current = settings
 	const sendMessageRef = useRef(sendMessage)
 	sendMessageRef.current = sendMessage
+	// Leaving a conversation takes its questions off screen (the server asks
+	// them again when it is reopened). A question tied to no conversation
+	// cannot come back that way, so it is cancelled now: its tool resumes
+	// instead of waiting out the elicitation timeout behind a hidden prompt.
+	const scopeElicitationsTo = useCallback((conversationId) => {
+		for (const request of unplacedElicitations(elicitationQueueRef.current)) {
+			try {
+				sendMessageRef.current?.({
+					type: 'elicitation_response',
+					elicitation_id: request.elicitation_id,
+					action: 'cancel',
+				})
+			} catch { /* best effort: the server times the question out */ }
+		}
+		setElicitationQueue(queue => scopeElicitations(queue, conversationId))
+	}, [])
 	// A toggle that could not be sent (socket down) is retried on reconnect.
 	// The UI already shows the new value; dropping the frame would leave a
 	// run on this replica approving tools the user just turned off. The
@@ -1712,6 +1749,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// Through the adopt helper so frames from the abandoned conversation
 		// that land before the next render are not routed to the fresh chat.
 		adoptConversationId(null)
+		// A question of the conversation left behind is asked again when it
+		// is reopened; it must not sit over the new chat.
+		scopeElicitationsTo(null)
 		setFollowUpSuggestions([])
 		// A deferred workspace restore queued by a previous load must not
 		// fire into the fresh chat once the workspace list finishes loading.
@@ -1762,7 +1802,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			undoOfferRef.current = { token, toastId }
 		}
 		return true
-	}, [resetMessages, files, sendMessage, isThinking, isSynthesizing, isStreaming, messages.length, agent, streamEnd, runs, activeConversationId, toast, invalidateUndoOffer, adoptConversationId, setConversationTeamPin])
+	}, [resetMessages, files, sendMessage, isThinking, isSynthesizing, isStreaming, messages.length, agent, streamEnd, runs, activeConversationId, toast, invalidateUndoOffer, adoptConversationId, setConversationTeamPin, scopeElicitationsTo])
 
 	// Load a saved conversation from history into the chat view
 	const loadSavedConversation = useCallback(async (conversationData, { origin = 'open' } = {}) => {
@@ -1896,6 +1936,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// otherwise the replay is filed as background activity and dropped.
 		activeConversationIdRef.current = conversationData.id
 		setActiveConversationId(conversationData.id)
+		// Questions of another conversation leave the screen; the restore
+		// below has the server send this conversation's own again.
+		scopeElicitationsTo(conversationData.id)
 		setIsWelcomeVisible(false)
 
 		// Load messages into the chat view
@@ -1913,6 +1956,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			)
 			if (reconciled) {
 				loadedMessages = reconciled
+				setElicitationQueue(queue => reconcileElicitations(queue, loadedExecution))
 				executionRevisionRef.current[conversationData.id] = {
 					revision: loadedExecution.revision,
 					run_id: loadedExecution.run_id || null,
@@ -2033,7 +2077,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// callback down -- and re-subscribe everything that depends on it -- on
 		// every streaming frame.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [resetMessages, files, sendMessage, bulkAdd, restoreWorkspace, invalidateUndoOffer, streamEnd, streamToken, agent.setCurrentAgentStep, agent.setAgentPendingQuestion, runs.getRun, finishJoinedRun, activeComplianceFilter])
+	}, [resetMessages, files, sendMessage, bulkAdd, restoreWorkspace, invalidateUndoOffer, streamEnd, streamToken, agent.setCurrentAgentStep, agent.setAgentPendingQuestion, runs.getRun, finishJoinedRun, activeComplianceFilter, scopeElicitationsTo])
 
 	// A new socket cannot receive the old run's stream. Reuse the reopen path
 	// to replace missed rows and arm the joined view's polling/final refresh --
@@ -2431,6 +2475,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 				mapMessages(() => reconciled)
 				viewMessages = reconciled
 			}
+			// A question answered in another tab never settles here by frame.
+			setElicitationQueue(queue => reconcileElicitations(queue, execution))
 			executionRevisionRef.current[conversationData.id] = {
 				revision: execution.revision,
 				run_id: execution.run_id || null,
@@ -3402,7 +3448,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		sendMessage,
 		sendApprovalResponse: sendMessage,
 		pendingElicitation,
-		setPendingElicitation,
+		settleElicitation,
 		refreshConfig: config.refreshConfig,
 		configReady: config.configReady,
 		saveMode,

@@ -454,17 +454,37 @@ describe('Tool Approval WebSocket Tests', () => {
       expect(messages[1].invocation_id).toBe('run-2:0:call_0')
     })
 
+    it('takes an answered question out of the queue without touching the tool row', () => {
+      let messages = [
+        { type: 'tool_call', tool_call_id: 'call_0', invocation_id: 'run-1:0:call_0', status: 'in_progress' },
+      ]
+      deps.mapMessages = vi.fn(mapper => {
+        messages = mapper(messages)
+      })
+      deps.settleElicitation = vi.fn()
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      handler = createWebSocketHandler(deps)
+      handler({
+        type: 'elicitation_settled',
+        elicitation_id: 'e1',
+        tool_call_id: 'call_0',
+        invocation_id: 'run-1:0:call_0',
+        tool_name: 'ask',
+      })
+      expect(messages[0].status).toBe('in_progress')
+      expect(deps.settleElicitation).toHaveBeenCalledWith('e1')
+      expect(warn).not.toHaveBeenCalled()
+      warn.mockRestore()
+    })
+
     it('settles only the dialog on an elicitation timeout, not the running tool row', () => {
       let messages = [
         { type: 'tool_call', tool_call_id: 'call_0', invocation_id: 'run-1:0:call_0', status: 'in_progress' },
       ]
-      let pending = { elicitation_id: 'e1', tool_call_id: 'call_0' }
       deps.mapMessages = vi.fn(mapper => {
         messages = mapper(messages)
       })
-      deps.setPendingElicitation = vi.fn(next => {
-        pending = typeof next === 'function' ? next(pending) : next
-      })
+      deps.settleElicitation = vi.fn()
       handler = createWebSocketHandler(deps)
       handler({
         type: 'tool_error',
@@ -476,7 +496,88 @@ describe('Tool Approval WebSocket Tests', () => {
         error: 'Elicitation timed out',
       })
       expect(messages[0].status).toBe('in_progress')
-      expect(pending).toBeNull()
+      expect(deps.settleElicitation).toHaveBeenCalledWith('e1')
+    })
+
+    it('queues an elicitation request with its mode and url', () => {
+      deps.enqueueElicitation = vi.fn()
+      handler = createWebSocketHandler(deps)
+      handler({
+        type: 'elicitation_request',
+        elicitation_id: 'e1',
+        tool_call_id: 'call_0',
+        tool_name: 'connect',
+        message: 'Sign in',
+        response_schema: {},
+        mode: 'url',
+        url: 'https://auth.example.com/start',
+      })
+      handler({
+        type: 'elicitation_request',
+        elicitation_id: 'e2',
+        tool_call_id: 'call_1',
+        tool_name: 'ask',
+        message: 'Name?',
+        response_schema: { type: 'object', properties: { value: { type: 'string' } } },
+        run_id: 'run-1',
+        execution_revision: 7,
+        conversation_id: 'conv-1',
+      })
+      expect(deps.enqueueElicitation).toHaveBeenCalledTimes(2)
+      expect(deps.enqueueElicitation.mock.calls[0][0]).toMatchObject({
+        elicitation_id: 'e1', mode: 'url', url: 'https://auth.example.com/start',
+      })
+      // An event from a server that predates the mode field is a form.
+      expect(deps.enqueueElicitation.mock.calls[1][0]).toMatchObject({
+        elicitation_id: 'e2', mode: 'form', run_id: 'run-1', execution_revision: 7, conversation_id: 'conv-1',
+      })
+    })
+
+    it('scopes an elicitation frame that names no conversation', () => {
+      deps.enqueueElicitation = vi.fn()
+      deps.getVisibleConversationId = () => 'conv-on-screen'
+      handler = createWebSocketHandler(deps)
+      // The run this connection started: its conversation is known.
+      handler({ type: 'run_status', run: { run_id: 'run-7', conversation_id: 'conv-on-screen', status: 'running' } })
+      handler({
+        type: 'elicitation_request', elicitation_id: 'e1', tool_call_id: 'c1', tool_name: 'ask',
+        message: 'Name?', response_schema: {}, run_id: 'run-7',
+      })
+      handler({
+        type: 'elicitation_request', elicitation_id: 'e2', tool_call_id: 'c2', tool_name: 'ask',
+        message: 'Name?', response_schema: {},
+      })
+      expect(deps.enqueueElicitation.mock.calls[0][0].conversation_id).toBe('conv-on-screen')
+      expect(deps.enqueueElicitation.mock.calls[1][0].conversation_id).toBe('conv-on-screen')
+    })
+
+    it('files a question of a run whose conversation is off screen instead of showing it', () => {
+      deps.enqueueElicitation = vi.fn()
+      deps.onRunStatus = vi.fn()
+      deps.getVisibleConversationId = () => 'conv-on-screen'
+      handler = createWebSocketHandler(deps)
+      handler({ type: 'run_status', run: { run_id: 'run-8', conversation_id: 'conv-elsewhere', status: 'running' } })
+      deps.onRunStatus.mockClear()
+      handler({
+        type: 'elicitation_request', elicitation_id: 'e3', tool_call_id: 'c3', tool_name: 'ask',
+        message: 'Name?', response_schema: {}, run_id: 'run-8',
+      })
+      expect(deps.enqueueElicitation).not.toHaveBeenCalled()
+      expect(deps.onRunStatus).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'background_activity', conversation_id: 'conv-elsewhere', run_id: 'run-8',
+      }))
+    })
+
+    it('drops a queued elicitation the server no longer knows', () => {
+      deps.settleElicitation = vi.fn()
+      handler = createWebSocketHandler(deps)
+      handler({
+        type: 'error',
+        error_type: 'unknown_elicitation',
+        elicitation_id: 'e1',
+        message: 'No matching pending elicitation',
+      })
+      expect(deps.settleElicitation).toHaveBeenCalledWith('e1')
     })
 
     it('renders a new bare call_0 approval after an earlier bare call_0 was approved', () => {
