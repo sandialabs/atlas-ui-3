@@ -448,6 +448,26 @@ describe('D9: memoization and streaming', () => {
     expect(trimUnterminatedDisplayMath('$$\na\n$$\n\nText\n\n\\[\nb')).toBe('$$\na\n$$\n\nText\n\n')
   })
 
+  it('treats a CRLF closer line as finished', () => {
+    const crlf = 'Intro\r\n\r\n$$\r\nx=1\r\n$$\r\nMore text follows'
+    expect(trimUnterminatedDisplayMath(crlf)).toContain('More text follows')
+    const host = render(crlf, { streaming: true })
+    expect(texOf(host)).toEqual(['x=1'])
+    expect(host.textContent).toContain('More text follows')
+    // A CRLF opener with no closer yet is still held back.
+    expect(trimUnterminatedDisplayMath('A\r\n\r\n$$\r\nx')).toBe('A\n\n')
+  })
+
+  it('does not hold back a block whose closer is followed by prose', () => {
+    // Mid-stream: no blank line has arrived after the closer yet.
+    const src = 'Intro\n\n$$\nx=1\n$$ and the rest of a long reply'
+    expect(trimUnterminatedDisplayMath(src)).toBe(src)
+    const bracket = 'Intro\n\n\\[\ny=2\n\\] then prose'
+    expect(trimUnterminatedDisplayMath(bracket)).toBe(bracket)
+    const host = render(src, { streaming: true })
+    expect(host.textContent).toContain('the rest of a long reply')
+  })
+
   it('does not trim when the message is complete', () => {
     const host = render('Here:\n\n$$\n\\frac{a}{', { streaming: false })
     expect(host.textContent).toContain('$$')

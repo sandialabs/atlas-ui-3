@@ -310,6 +310,9 @@ export function createMathExtension(renderMath) {
 // only a trailing, unterminated display-math block is held back.
 export function trimUnterminatedDisplayMath(content) {
   if (typeof content !== 'string' || !content) return content
+  // marked normalizes line endings before lexing; do the same so a CRLF
+  // closer line is recognized here too.
+  content = content.replace(/\r\n?/g, '\n')
   let inFence = null
   let offset = 0
   // Walk line by line so a complete block is skipped as a whole: its closing
@@ -330,19 +333,28 @@ export function trimUnterminatedDisplayMath(content) {
         offset += block.raw.length
         continue
       }
-      if (isPendingDisplayBlock(rest, line)) return content.slice(0, offset)
+      const closed = displayCloserEnd(rest, line)
+      if (closed >= 0) {
+        // The closer is followed by prose, which the inline rule renders.
+        // Resume after the closer's line so it is not read as a new opener.
+        const nlAfter = content.indexOf('\n', offset + closed)
+        offset = nlAfter < 0 ? content.length : nlAfter + 1
+        continue
+      }
+      // No closer yet: hold the block back unless a blank line follows the
+      // opener (a stray delimiter, shown as the literal text it will stay).
+      if (!BLANK_LINE.test(rest)) return content.slice(0, offset)
     }
     offset = next
   }
   return content
 }
 
-// An opener with no closer yet is pending unless its closer is on the same
-// line followed by prose ("$$x$$ is the answer" is inline math) or a blank
-// line follows it (a stray delimiter, shown as the literal text it will stay).
-function isPendingDisplayBlock(rest, firstLine) {
+// Offset in `rest` just past the closer of the display opener on its first
+// line, or -1 while the closer has not arrived.
+function displayCloserEnd(rest, firstLine) {
   const opener = BLOCK_OPEN.exec(firstLine)[1]
   const closer = opener === '$$' ? '$$' : '\\]'
-  if (findCloser(firstLine, firstLine.indexOf(opener) + opener.length, closer) >= 0) return false
-  return !BLANK_LINE.test(rest)
+  const end = findCloser(rest, rest.indexOf(opener) + opener.length, closer)
+  return end < 0 ? -1 : end + closer.length
 }
