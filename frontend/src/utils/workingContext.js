@@ -9,6 +9,7 @@
  * rules are unit-testable.
  */
 import { parseGatewayModelKey } from './gatewayModels'
+import { isNonMcpPromptKey } from '../hooks/chat/useSelections'
 
 // Every key the server stores. Adding a user setting that should roam means
 // adding it here, to the server's closed shape (user_settings_repository.py)
@@ -90,6 +91,16 @@ export function revalidateWorkingContext(settings, cfg) {
     ? new Set(prompts.flatMap(s => (s.prompts || []).map(p => `${s.server}_${p.name}`)))
     : null
   filterList('selected_prompts', validPrompts, 'prompts')
+  // An MCP active prompt is a reference like any selection: restoring one the
+  // user cannot reach here would re-add it to selected_prompts and run the
+  // turn without the instructions they expect. Custom, persona and library
+  // keys live outside config.prompts and are checked by their own effects.
+  const activeKey = out.active_prompt_key
+  if (validPrompts && typeof activeKey === 'string' && activeKey
+      && !isNonMcpPromptKey(activeKey) && !validPrompts.has(activeKey)) {
+    out.active_prompt_key = null
+    dropped.prompts += 1
+  }
 
   const ragServers = cfg?.ragServers || []
   const validSources = ragServers.length

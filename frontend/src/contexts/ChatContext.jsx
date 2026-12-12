@@ -866,6 +866,17 @@ export const ChatProvider = ({ children }) => {
 		toast,
 	})
 	noteLocalContextChangeRef.current = workingContextSync.noteLocalChange
+	// The user-facing model and agent-mode setters count as local choices, so
+	// a slow load of the saved context cannot undo them; applying the server
+	// copy above uses the raw setters.
+	const userSetCurrentModel = useCallback(model => {
+		noteLocalContextChangeRef.current()
+		setConfigModel(model)
+	}, [setConfigModel])
+	const userSetAgentModeEnabled = useCallback(value => {
+		noteLocalContextChangeRef.current()
+		setAgentModeEnabled(value)
+	}, [setAgentModeEnabled])
 
 	const triggerFileDownload = useCallback((filename, base64Content) => {
 		try {
@@ -3331,7 +3342,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// Dictation and read-aloud availability and limits (issue #1251).
 		audio: config.audio,
 		currentModel: config.currentModel,
-		setCurrentModel: config.setCurrentModel,
+		setCurrentModel: userSetCurrentModel,
 		selectedTools: selections.selectedTools,
 		toggleTool: guarded.toggleTool,
 		selectAllServerTools,
@@ -3407,7 +3418,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// header locks the classification selector only once it has (#1044).
 		conversationAccepted,
 		agentModeEnabled: agent.agentModeEnabled,
-		setAgentModeEnabled: agent.setAgentModeEnabled,
+		setAgentModeEnabled: userSetAgentModeEnabled,
 		agentMaxSteps: agent.agentMaxSteps,
 		setAgentMaxSteps: agent.setAgentMaxSteps,
 		agentModeAvailable: agent.agentModeAvailable,

@@ -44,6 +44,17 @@ describe('working context helpers', () => {
     expect(describeDropped(dropped)).toMatch(/1 tool, 1 prompt, 1 data source, the selected model/)
   })
 
+  it('does not restore an MCP active prompt this user cannot reach', () => {
+    const cfg = { prompts: [{ server: 'p', prompts: [{ name: 'x' }] }] }
+    const gone = revalidateWorkingContext({ active_prompt_key: 'p_removed', selected_prompts: [] }, cfg)
+    expect(gone.settings.active_prompt_key).toBeNull()
+    expect(describeDropped(gone.dropped)).toMatch(/1 prompt/)
+    // Custom, persona and library keys are checked elsewhere and kept here.
+    for (const key of ['userprompt:abc', 'persona:p1', 'libprompt:id@latest', 'p_x']) {
+      expect(revalidateWorkingContext({ active_prompt_key: key }, cfg).settings.active_prompt_key).toBe(key)
+    }
+  })
+
   it('leaves a list alone while its config has not loaded', () => {
     const { settings, dropped } = revalidateWorkingContext({ selected_tools: ['x_y'] }, { tools: [] })
     expect(settings.selected_tools).toEqual(['x_y'])
@@ -159,6 +170,36 @@ describe('useWorkingContextSync', () => {
     expect(second).toEqual({ changes: { selected_tools: ['a', 'mine'] }, expected_version: 7 })
     // The other device's RAG change was adopted, not overwritten.
     expect(result.current.ctx.rag_enabled).toBe(true)
+  })
+
+  it('keeps an edit made while a refused save was in flight', async () => {
+    let patches = 0
+    let releaseFirst
+    const fetchMock = vi.fn((url, init) => {
+      if (init?.method === 'PATCH') {
+        patches += 1
+        if (patches === 1) {
+          return new Promise(r => { releaseFirst = () => r(json(409, { detail: { current: {
+            settings: { selected_tools: ['a'], rag_enabled: false }, version: 9,
+          } } })) })
+        }
+        return Promise.resolve(json(200, { settings: {}, version: 10 }))
+      }
+      return Promise.resolve(json(200, { settings: { selected_tools: ['a'], rag_enabled: false }, version: 4 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
+    act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['a', 'b'] })))
+    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 2000 })
+    // The user toggles RAG while the first save is still out.
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    await act(async () => releaseFirst())
+    await waitFor(() => expect(patches).toBe(2), { timeout: 2000 })
+    expect(result.current.ctx.rag_enabled).toBe(true)
+    const second = JSON.parse(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')[1][1].body)
+    expect(second.expected_version).toBe(9)
+    expect(second.changes).toEqual({ selected_tools: ['a', 'b'], rag_enabled: true })
   })
 
   it('reports a failed save instead of silently keeping it local', async () => {

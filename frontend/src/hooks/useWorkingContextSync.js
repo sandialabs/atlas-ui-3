@@ -131,7 +131,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
 
   const write = useCallback(async () => {
     if (inFlightRef.current || baselineRef.current === null) return
-    const changes = diffWorkingContext(latest.current.current, baselineRef.current)
+    let changes = diffWorkingContext(latest.current.current, baselineRef.current)
     if (Object.keys(changes).length === 0) return
     inFlightRef.current = true
     const send = (expected) => fetch(ENDPOINT, {
@@ -149,12 +149,21 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
         if (current && typeof current === 'object') {
           versionRef.current = Number(current.version) || 0
           const server = current.settings || {}
-          const others = Object.fromEntries(Object.entries(server).filter(([k]) => !(k in changes)))
+          // Local edits are recomputed now, not taken from the request that
+          // was refused: anything changed while it was in flight is this
+          // tab's choice too and must not be replaced by the server's value.
+          const local = diffWorkingContext(latest.current.current, baselineRef.current)
+          const others = Object.fromEntries(Object.entries(server).filter(([k]) => !(k in local)))
           const { settings: usable } = latest.current.revalidate(others)
           if (Object.keys(usable).length) latest.current.apply(usable)
           baselineRef.current = { ...server, ...usable }
-          res = await send(versionRef.current)
+          changes = local
+          res = Object.keys(changes).length ? await send(versionRef.current) : null
         }
+      }
+      if (res === null) {
+        setStatus('ready')
+        return
       }
       if (!res.ok) {
         reportError(await errorMessage(res))
