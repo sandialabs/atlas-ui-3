@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
-from atlas.core.agent_runs_paths import is_agent_runs_path
+from atlas.core.agent_runs_paths import is_a2a_path, is_agent_runs_path
 from atlas.core.auth import resolve_user_from_auth_header_async
 from atlas.core.capabilities import verify_file_token
 from atlas.core.log_sanitizer import sanitize_for_logging
@@ -231,7 +231,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # called by a trusted service, not a browser, so neither the identity
         # header nor the proxy secret nor an OIDC session applies -- and none
         # of them may stand in for the key.
-        if is_agent_runs_path(request.url.path):
+        if is_agent_runs_path(request.url.path) or is_a2a_path(request.url.path):
             return await call_next(request)
 
         # MCP file download path: authenticate exclusively via HMAC capability tokens.

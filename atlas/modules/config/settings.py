@@ -1075,6 +1075,97 @@ class AppSettings(BaseSettings):
         ),
         validation_alias=AliasChoices("AGENT_RUNS_API_KEY"),
     )
+    # Inbound A2A 1.0 (atlas/routes/a2a_routes.py). Off by default; also needs
+    # the agent-runs API ground above. Peers come from a JSON file holding only
+    # SHA-256 token hashes and each peer's fixed user, workspace and model.
+    feature_a2a_enabled: bool = Field(
+        False,
+        description="Serve the A2A Agent Card and the /a2a JSON-RPC endpoint.",
+        validation_alias=AliasChoices("FEATURE_A2A_ENABLED"),
+    )
+    a2a_public_url: Optional[str] = Field(
+        default=None,
+        description="The /a2a URL advertised in the Agent Card (HTTPS unless A2A_ALLOW_HTTP_URL).",
+        validation_alias=AliasChoices("A2A_PUBLIC_URL"),
+    )
+    a2a_allow_http_url: bool = Field(
+        False,
+        description="Allow a plain-HTTP A2A_PUBLIC_URL, for an internal network only.",
+        validation_alias=AliasChoices("A2A_ALLOW_HTTP_URL"),
+    )
+    a2a_peers_file: Optional[str] = Field(
+        default=None,
+        description="JSON file of A2A peers (see docs/admin/a2a.md).",
+        validation_alias=AliasChoices("A2A_PEERS_FILE"),
+    )
+    a2a_state_file: Optional[str] = Field(
+        default=None,
+        description="Where A2A task grants and context aliases persist (process memory if unset).",
+        validation_alias=AliasChoices("A2A_STATE_FILE"),
+    )
+    a2a_blocking_timeout_seconds: int = Field(
+        60,
+        ge=0,
+        le=600,
+        description="How long a blocking SendMessage waits for the run to settle.",
+        validation_alias=AliasChoices("A2A_BLOCKING_TIMEOUT_SECONDS"),
+    )
+    a2a_stream_max_seconds: int = Field(
+        600,
+        ge=1,
+        le=3600,
+        description="How long one A2A SSE stream stays open; the run is not cancelled when it ends.",
+        validation_alias=AliasChoices("A2A_STREAM_MAX_SECONDS"),
+    )
+    a2a_max_part_bytes: int = Field(
+        65536,
+        ge=1024,
+        le=1048576,
+        description="Largest decoded A2A file part or serialized data part accepted per part.",
+        validation_alias=AliasChoices("A2A_MAX_PART_BYTES"),
+    )
+    a2a_stream_tokens: bool = Field(
+        True,
+        description=(
+            "Stream a run's reply to A2A streaming clients as it is generated "
+            "(artifact chunks). Off: the reply arrives once, when the run completes."
+        ),
+        validation_alias=AliasChoices("A2A_STREAM_TOKENS"),
+    )
+    a2a_push_allowed_hosts: Optional[str] = Field(
+        default=None,
+        description=(
+            "Comma-separated hostnames that A2A push-notification callbacks may target "
+            "(exact match). Push is off when unset."
+        ),
+        validation_alias=AliasChoices("A2A_PUSH_ALLOWED_HOSTS"),
+    )
+    a2a_rate_limit_per_minute: int = Field(
+        120,
+        ge=0,
+        description="A2A requests per peer per minute (0 = unlimited); peers can override it.",
+        validation_alias=AliasChoices("A2A_RATE_LIMIT_PER_MINUTE"),
+    )
+    a2a_launch_limit_per_minute: int = Field(
+        20,
+        ge=0,
+        description="A2A SendMessage / SendStreamingMessage calls per peer per minute (0 = unlimited).",
+        validation_alias=AliasChoices("A2A_LAUNCH_LIMIT_PER_MINUTE"),
+    )
+    a2a_max_streams_per_peer: int = Field(
+        4,
+        ge=0,
+        description="Open A2A SSE streams per peer (0 = unlimited); peers can override it.",
+        validation_alias=AliasChoices("A2A_MAX_STREAMS_PER_PEER"),
+    )
+    a2a_card_signing_key_file: Optional[str] = Field(
+        default=None,
+        description=(
+            "Ed25519 PEM private key used to sign the A2A Agent Card (JWS, RFC 8785 "
+            "canonical form). The card is unsigned when unset. See docs/admin/a2a.md."
+        ),
+        validation_alias=AliasChoices("A2A_CARD_SIGNING_KEY_FILE"),
+    )
     tool_approval_timeout_seconds: int = Field(
         300,
         ge=0,

@@ -139,6 +139,11 @@ mcp-demos = [
     "scipy>=1.17.1,<2.0.0",
     "seaborn>=0.13.2,<1.0.0",
 ]
+# Dev/test only: the official A2A client for atlas/tests/test_a2a_interop.py.
+# Not a runtime dependency; install with `uv sync --group a2a-interop`.
+a2a-interop = [
+    "a2a-sdk==1.4.1",
+]
 dev = [
     {include-group = "mcp-demos"},
     "alembic>=1.18.5,<2.0.0",
