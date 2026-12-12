@@ -1,7 +1,7 @@
 import { X, ChevronLeft, ChevronRight, Download, FileText, Image, File, Code, Maximize2, Minimize2, PanelRight, PanelTop, Copy, Check } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
-import { marked } from '../utils/markdownRenderer'
 import DOMPurify from 'dompurify'
+import { buildMathSanitizeConfig, renderSanitizedMarkdownWithMath } from '../utils/mathMarkdownRenderer'
 import { useState, useEffect, useRef } from 'react'
 import { canvasEntryLabel, selectedCanvasIndex } from '../utils/canvasHistory'
 import { copyTextToClipboard } from '../utils/clipboard'
@@ -12,6 +12,11 @@ const IFRAME_SANITIZE_CONFIG = {
   ADD_TAGS: ['iframe'],
   ADD_ATTR: ['allow', 'allowfullscreen', 'frameborder', 'scrolling', 'sandbox', 'src']
 };
+
+// Markdown rendered in the canvas goes through the same markdown + math
+// pipeline as chat messages (issue #1300), so its sanitizer must keep both the
+// iframe allowances above and KaTeX's HTML/MathML output.
+const MARKDOWN_SANITIZE_CONFIG = buildMathSanitizeConfig(IFRAME_SANITIZE_CONFIG);
 
 // Default sandbox permissions for iframes (restrictive by default)
 const DEFAULT_IFRAME_SANDBOX = 'allow-scripts allow-same-origin';
@@ -512,12 +517,13 @@ const CanvasPanel = ({
         default: // text, code, etc.
           try {
             // Try to parse as markdown first
-            const markdownHtml = marked.parse(currentFileContent.content);
-            const sanitizedHtml = DOMPurify.sanitize(markdownHtml, IFRAME_SANITIZE_CONFIG);
+            const sanitizedHtml = renderSanitizedMarkdownWithMath(currentFileContent.content, {
+              sanitizeConfig: MARKDOWN_SANITIZE_CONFIG,
+            });
             
             return (
               <div 
-                className="prose prose-invert max-w-none p-4"
+                className="prose prose-invert max-w-none p-4 canvas-markdown"
                 dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
               />
             );
@@ -567,12 +573,13 @@ const CanvasPanel = ({
       const content = processCanvasContent(canvasContent)
 
       try {
-        const markdownHtml = marked.parse(content)
-        const sanitizedHtml = DOMPurify.sanitize(markdownHtml, IFRAME_SANITIZE_CONFIG)
+        const sanitizedHtml = renderSanitizedMarkdownWithMath(content, {
+          sanitizeConfig: MARKDOWN_SANITIZE_CONFIG,
+        })
 
         return (
           <div 
-            className="prose prose-invert max-w-none p-4"
+            className="prose prose-invert max-w-none p-4 canvas-markdown"
             dangerouslySetInnerHTML={{ __html: sanitizedHtml }}
           />
         )

@@ -145,11 +145,13 @@ export const extractSourceLabels = (html) => {
 
 export const processCitationBadges = (html, scope = '') => {
   // Track whether we are inside a <code> or <pre> block so we don't convert
-  // array indices like `arr[1]` into citation badges. `scope` keeps anchor
-  // IDs unique per message when multiple RAG responses share the chat.
+  // array indices like `arr[1]` into citation badges. KaTeX's MathML (<math>)
+  // is skipped too: its TeX <annotation> holds source such as `\sqrt[3]{x}`
+  // that copy-paste relies on (#1300). `scope` keeps anchor IDs unique per
+  // message when multiple RAG responses share the chat.
   let insideCode = 0
   return html.replace(
-    /(<\/?(?:code|pre)[^>]*>)|(<[^>]*>)|(?<!\]\()(\[(\d{1,2})\])(?!\()/gi,
+    /(<\/?(?:code|pre|math\b)[^>]*>)|(<[^>]*>)|(?<!\]\()(\[(\d{1,2})\])(?!\()/gi,
     (match, codeTag, otherTag, bracket, num) => {
       if (codeTag) {
         if (codeTag[1] === '/') {

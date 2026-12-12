@@ -1,10 +1,9 @@
 import DOMPurify from 'dompurify'
-import 'katex/dist/katex.min.css'
-import { preProcessLatex, restoreLatexPlaceholders } from '../utils/latexPreprocessor'
+import { renderMarkdownWithMath } from '../utils/mathMarkdownRenderer'
 import { useChat } from '../contexts/ChatContext'
 import { memo, useEffect, useId, useRef, useState } from 'react'
 import { Copy, Pencil, RotateCcw } from 'lucide-react'
-import { marked, DOMPURIFY_CONFIG } from '../utils/markdownRenderer'
+import { DOMPURIFY_CONFIG } from '../utils/markdownRenderer'
 import {
   extractSourceLabels,
   processCitationBadges,
@@ -714,9 +713,10 @@ const Message = ({ message, userIndex = null, onRewind = null, onCorrect = null 
     const content = processMessageContent(message.content)
 
     try {
-      const { result: latexProcessed, placeholders } = preProcessLatex(content)
-      const markdownHtml = marked.parse(latexProcessed)
-      const latexRestoredHtml = restoreLatexPlaceholders(markdownHtml, placeholders)
+      // Markdown and math in one pass (shared with CanvasPanel). While the
+      // reply streams, a display block still waiting for its closing
+      // delimiter is held back instead of flashing as raw TeX.
+      const latexRestoredHtml = renderMarkdownWithMath(content, { streaming: Boolean(message._streaming) })
       // Two citation sources, because there are two retrieval flows.
       //
       // Tools and agent mode call `atlas_search`, and the sources come back as
