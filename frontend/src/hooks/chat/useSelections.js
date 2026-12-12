@@ -246,6 +246,28 @@ export function useSelections(user) {
     }
   }, [setToolsRaw, setPromptsRaw, setDataSourcesRaw, setRagEnabled, setActivePromptKey])
 
+  // Apply the account-level working context restored from the server (issue
+  // #1306). Unlike applyWorkspace this only touches the keys present: a key
+  // the user never saved keeps its current value. Restoring is not a user
+  // action, so it is deliberately absent from the guarded action list.
+  const applyWorkingContext = useCallback(ctx => {
+    if (!ctx || typeof ctx !== 'object') return
+    const list = v => (Array.isArray(v) ? v.filter(k => typeof k === 'string') : [])
+    if ('selected_tools' in ctx) setToolsRaw(list(ctx.selected_tools))
+    if ('selected_prompts' in ctx) setPromptsRaw(list(ctx.selected_prompts))
+    if ('selected_data_sources' in ctx) setDataSourcesRaw(list(ctx.selected_data_sources))
+    if ('rag_enabled' in ctx) setRagEnabled(!!ctx.rag_enabled)
+    if ('active_prompt_key' in ctx) {
+      const promptKey = typeof ctx.active_prompt_key === 'string' && ctx.active_prompt_key
+        ? ctx.active_prompt_key
+        : null
+      setActivePromptKey(promptKey)
+      if (promptKey && !isNonMcpPromptKey(promptKey)) {
+        setPromptsRaw(prev => (prev.includes(promptKey) ? prev : [...prev, promptKey]))
+      }
+    }
+  }, [setToolsRaw, setPromptsRaw, setDataSourcesRaw, setRagEnabled, setActivePromptKey])
+
   const clearToolsAndPrompts = useCallback(() => {
     setToolsRaw([])
     setPromptsRaw([])
@@ -274,6 +296,7 @@ export function useSelections(user) {
     clearDataSources,
     snapshotSelections,
     applyWorkspace,
+    applyWorkingContext,
     clearToolsAndPrompts,
     complianceLevelFilter,
     setComplianceLevelFilter,

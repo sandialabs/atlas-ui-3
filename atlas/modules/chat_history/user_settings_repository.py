@@ -1,0 +1,191 @@
+"""Repository for per-user working-context settings (issue #1306).
+
+One row per user holds a small, closed JSON document (active workspace,
+selected tools/prompts/data sources, RAG toggle, active prompt, selected
+model, agent mode) so a user's working context follows them across browsers
+and devices.
+
+Writes use optimistic concurrency, enforced by the database rather than by
+in-process locks so they are safe across replicas: the first write is a
+primary-key INSERT (a concurrent insert loses with ``IntegrityError``), every
+later write is ``UPDATE ... WHERE user_email = ? AND version = ?`` and a
+rowcount of 0 means someone else wrote first. Both surface as
+``SettingsVersionConflict`` carrying the current state.
+"""
+
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+from sqlalchemy import update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
+
+from atlas.core.user_identity import normalize_user_email
+
+from .models import UserSettingsRecord
+from .workspace_repository import MAX_SELECTION_KEY_LEN, _normalize_key_list
+
+logger = logging.getLogger(__name__)
+
+MAX_WORKSPACE_ID_LEN = 64
+
+_LIST_KEYS = ("selected_tools", "selected_prompts", "selected_data_sources")
+_BOOL_KEYS = ("rag_enabled", "agent_mode_enabled")
+# key -> max length for optional string values
+_STRING_KEYS = {
+    "active_workspace_id": MAX_WORKSPACE_ID_LEN,
+    "active_prompt_key": MAX_SELECTION_KEY_LEN,
+    "selected_model": MAX_SELECTION_KEY_LEN,
+}
+
+ALLOWED_KEYS = frozenset(_LIST_KEYS) | frozenset(_BOOL_KEYS) | frozenset(_STRING_KEYS)
+
+
+class SettingsVersionConflict(Exception):
+    """The settings changed since the caller read them."""
+
+    def __init__(self, current_state: Dict[str, Any]):
+        super().__init__("User settings were changed concurrently")
+        self.current_state = current_state
+
+
+def _normalize_optional_string(value: Any, max_len: int) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or len(value) > max_len:
+        return None
+    return value
+
+
+def normalize_settings(changes: Any) -> Dict[str, Any]:
+    """Return only the recognized keys present in ``changes``, normalized.
+
+    Unknown keys are dropped. A key that is absent stays absent so the client
+    keeps its own default for settings the user never saved.
+    """
+    if not isinstance(changes, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for key, value in changes.items():
+        if key in _LIST_KEYS:
+            out[key] = _normalize_key_list(value)
+        elif key in _BOOL_KEYS:
+            out[key] = bool(value)
+        elif key in _STRING_KEYS:
+            out[key] = _normalize_optional_string(value, _STRING_KEYS[key])
+    return out
+
+
+def _loads(raw: Optional[str]) -> Dict[str, Any]:
+    try:
+        return normalize_settings(json.loads(raw)) if raw else {}
+    except (TypeError, ValueError):
+        logger.warning("user_settings row has unreadable settings_json")
+        return {}
+
+
+def _state(record: Optional[UserSettingsRecord]) -> Dict[str, Any]:
+    if record is None:
+        return {"settings": {}, "version": 0, "updated_at": None}
+    return {
+        "settings": _loads(record.settings_json),
+        "version": record.version,
+        "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+    }
+
+
+class UserSettingsRepository:
+    """Reads and writes the per-user settings document."""
+
+    def __init__(self, session_factory: sessionmaker):
+        self._session_factory = session_factory
+
+    def _get_session(self) -> Session:
+        return self._session_factory()
+
+    def get_settings(self, user_email: str) -> Dict[str, Any]:
+        """Return ``{"settings", "version", "updated_at"}``; version 0 means unsaved."""
+        user_email = normalize_user_email(user_email)
+        with self._get_session() as session:
+            return _state(session.get(UserSettingsRecord, user_email))
+
+    def update_settings(
+        self, user_email: str, changes: Any, expected_version: int
+    ) -> Dict[str, Any]:
+        """Merge ``changes`` into the stored document if the version still matches.
+
+        Raises ``SettingsVersionConflict`` (with the current state) when the
+        stored version is not ``expected_version``.
+        """
+        user_email = normalize_user_email(user_email)
+        normalized = normalize_settings(changes)
+        now = datetime.now(timezone.utc)
+
+        with self._get_session() as session:
+            if expected_version == 0:
+                record = UserSettingsRecord(
+                    user_email=user_email,
+                    settings_json=json.dumps(normalized),
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(record)
+                try:
+                    session.commit()
+                except SQLAlchemyError:
+                    # PostgreSQL reports the lost race as IntegrityError;
+                    # DuckDB reports it at commit as a TransactionException
+                    # (OperationalError). Either way the row existing now is
+                    # what makes it a conflict; any other failure propagates.
+                    session.rollback()
+                    current = self.get_settings(user_email)
+                    if current["version"] == 0:
+                        raise
+                    raise SettingsVersionConflict(current) from None
+                session.refresh(record)
+                return _state(record)
+
+            record = session.get(UserSettingsRecord, user_email)
+            if record is None or record.version != expected_version:
+                raise SettingsVersionConflict(_state(record))
+            merged = {**_loads(record.settings_json), **normalized}
+            if merged == _loads(record.settings_json):
+                # Nothing changes: keep the version, so other devices are not
+                # pushed into a needless 409.
+                return _state(record)
+            result = session.execute(
+                update(UserSettingsRecord)
+                .where(
+                    UserSettingsRecord.user_email == user_email,
+                    UserSettingsRecord.version == expected_version,
+                )
+                .values(
+                    settings_json=json.dumps(merged),
+                    version=expected_version + 1,
+                    updated_at=now,
+                )
+            )
+            if result.rowcount == 0:
+                session.rollback()
+                raise SettingsVersionConflict(self.get_settings(user_email))
+            session.commit()
+            return {
+                "settings": merged,
+                "version": expected_version + 1,
+                "updated_at": now.isoformat(),
+            }
+
+    def delete_settings(self, user_email: str) -> bool:
+        """Delete the user's settings row. Returns True if one was removed."""
+        user_email = normalize_user_email(user_email)
+        with self._get_session() as session:
+            record = session.get(UserSettingsRecord, user_email)
+            if record is None:
+                return False
+            session.delete(record)
+            session.commit()
+            return True

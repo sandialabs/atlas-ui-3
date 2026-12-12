@@ -12,6 +12,8 @@ import { usePromptLibrary } from '../hooks/usePromptLibrary'
 import { resolveLibrarySelection } from '../utils/libraryPromptSelection'
 import { usePersonas } from '../hooks/usePersonas'
 import { useWorkspaces, isStaleWorkspacePointer } from '../hooks/useWorkspaces'
+import { useWorkingContextSync } from '../hooks/useWorkingContextSync'
+import { revalidateWorkingContext } from '../utils/workingContext'
 import { useAgentMode } from '../hooks/chat/useAgentMode'
 import { useMessages } from '../hooks/chat/useMessages'
 import { useFiles } from '../hooks/chat/useFiles'
@@ -33,7 +35,7 @@ import { findServerConfigForMcpKey } from '../utils/mcpKeys'
 import { userMessageSliceIndex } from '../utils/userMessageOrdinal'
 import { classificationOf, classificationRefusal } from '../utils/conversationClassification'
 import { resolveTurnDataSources } from '../utils/ragSources'
-import { SEARCH_TOOL, ATLAS_SERVER, migrateToolName } from '../constants/atlasTools'
+import { SEARCH_TOOL, ATLAS_SERVER, CANVAS_TOOL, migrateToolName } from '../constants/atlasTools'
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
@@ -586,6 +588,10 @@ export const ChatProvider = ({ children }) => {
 	// (switching, clearing or deleting a workspace, starting a new chat) cancels
 	// it, so a late restore can never overwrite a deliberate choice.
 	const pendingWorkspaceRestoreRef = useRef(null)
+	// Set below once the working-context sync exists: tells it the user (or a
+	// conversation restore) chose something, so a late server copy is not
+	// applied over that choice (issue #1306).
+	const noteLocalContextChangeRef = useRef(() => {})
 	// The team-library prompt key pinned by the conversation being opened
 	// (issue #1169), or null. A workspace restore triggered by that load --
 	// immediate or deferred until the workspace list arrives -- re-asserts it
@@ -656,6 +662,7 @@ export const ChatProvider = ({ children }) => {
 		if (!ws) return false
 		// An explicit switch supersedes any queued restore.
 		pendingWorkspaceRestoreRef.current = null
+		noteLocalContextChangeRef.current()
 		applyWorkspace(ws.config)
 		setActiveWorkspaceId(ws.id)
 		return true
@@ -693,6 +700,7 @@ export const ChatProvider = ({ children }) => {
 		// Explicitly dropping the workspace also cancels a restore that has not
 		// fired yet, which would otherwise re-apply it moments later.
 		pendingWorkspaceRestoreRef.current = null
+		noteLocalContextChangeRef.current()
 		setActiveWorkspaceId(null)
 	}, [setActiveWorkspaceId])
 
@@ -734,6 +742,8 @@ export const ChatProvider = ({ children }) => {
 			pendingWorkspaceRestoreRef.current = null
 			return
 		}
+		// A conversation's own workspace outranks the account's saved context.
+		noteLocalContextChangeRef.current()
 		// `workspacesEnabled` reads a config that is fetched asynchronously and is
 		// false for everyone until it lands, so "config not ready" means "not known
 		// yet" -- defer, or an early open would throw the id away permanently.
@@ -772,6 +782,7 @@ export const ChatProvider = ({ children }) => {
 	// silently overwrite those picks seconds later.
 	const cancelPendingWorkspaceRestore = useCallback(() => {
 		pendingWorkspaceRestoreRef.current = null
+		noteLocalContextChangeRef.current()
 	}, [])
 
 	const withRestoreCancelled = useCallback(fn => (...args) => {
@@ -793,6 +804,83 @@ export const ChatProvider = ({ children }) => {
 		),
 		[selections, withRestoreCancelled]
 	)
+
+	// Account-level working context (issue #1306): the active workspace and
+	// the current selections are saved per user on the server so they follow
+	// the user to another browser or device. See useWorkingContextSync for
+	// the precedence between defaults, the saved context and local choices.
+	const workingContextSyncEnabled = !!config.features?.user_settings_sync
+	const workingContext = useMemo(() => {
+		const ctx = {
+			selected_tools: [...selections.selectedTools],
+			selected_prompts: [...selections.selectedPrompts],
+			selected_data_sources: [...selections.selectedDataSources],
+			rag_enabled: !!selections.ragEnabled,
+			// A library draft under test is transient and never roams.
+			active_prompt_key: selections.activePromptKey && !isLibraryDraftKey(selections.activePromptKey)
+				? selections.activePromptKey
+				: null,
+		}
+		// Only what this deployment lets the user choose here is synced from
+		// it: a hidden control must not overwrite another device's choice.
+		if (workspacesEnabled) ctx.active_workspace_id = activeWorkspaceId || null
+		// Only a model the user picked roams; one Atlas chose (a configured
+		// default or fallback) keeps following the deployment's default.
+		if (config.currentModel && !config.currentModelAuto) ctx.selected_model = config.currentModel
+		if (agent.agentModeAvailable) ctx.agent_mode_enabled = !!agent.agentModeEnabled
+		return ctx
+	}, [selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
+	const { applyWorkingContext } = selections
+	const { setCurrentModel: setConfigModel } = config
+	const { setAgentModeEnabled, agentModeAvailable } = agent
+	const applyServerWorkingContext = useCallback(ctx => {
+		applyWorkingContext(ctx)
+		if (workspacesEnabled && 'active_workspace_id' in ctx) setActiveWorkspaceId(ctx.active_workspace_id || null)
+		// Applied even when it equals the shown model: a saved model is an
+		// explicit choice, and an automatic default must not replace it later.
+		if (typeof ctx.selected_model === 'string' && ctx.selected_model) {
+			setConfigModel(ctx.selected_model)
+		}
+		if (agentModeAvailable && typeof ctx.agent_mode_enabled === 'boolean') setAgentModeEnabled(ctx.agent_mode_enabled)
+	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, agentModeAvailable, setAgentModeEnabled])
+	const revalidateServerWorkingContext = useCallback(ctx => revalidateWorkingContext(ctx, {
+		tools: config.tools,
+		prompts: config.prompts,
+		ragServers: config.ragServers,
+		models: config.models,
+		llmGateways: config.llmGateways,
+	}), [config.tools, config.prompts, config.ragServers, config.models, config.llmGateways])
+	const workingContextDefaults = useMemo(() => ({
+		active_workspace_id: null,
+		selected_tools: [CANVAS_TOOL],
+		selected_prompts: [],
+		selected_data_sources: [],
+		rag_enabled: false,
+		active_prompt_key: null,
+		agent_mode_enabled: true,
+	}), [])
+	const workingContextSync = useWorkingContextSync({
+		enabled: workingContextSyncEnabled,
+		user: config.user,
+		ready: config.fullConfigLoaded,
+		current: workingContext,
+		apply: applyServerWorkingContext,
+		revalidate: revalidateServerWorkingContext,
+		defaults: workingContextDefaults,
+		toast,
+	})
+	noteLocalContextChangeRef.current = workingContextSync.noteLocalChange
+	// The user-facing model and agent-mode setters count as local choices, so
+	// a slow load of the saved context cannot undo them; applying the server
+	// copy above uses the raw setters.
+	const userSetCurrentModel = useCallback(model => {
+		noteLocalContextChangeRef.current()
+		setConfigModel(model)
+	}, [setConfigModel])
+	const userSetAgentModeEnabled = useCallback(value => {
+		noteLocalContextChangeRef.current()
+		setAgentModeEnabled(value)
+	}, [setAgentModeEnabled])
 
 	const triggerFileDownload = useCallback((filename, base64Content) => {
 		try {
@@ -3258,7 +3346,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// Dictation and read-aloud availability and limits (issue #1251).
 		audio: config.audio,
 		currentModel: config.currentModel,
-		setCurrentModel: config.setCurrentModel,
+		setCurrentModel: userSetCurrentModel,
 		selectedTools: selections.selectedTools,
 		toggleTool: guarded.toggleTool,
 		selectAllServerTools,
@@ -3297,6 +3385,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		workspaces: workspaceList,
 		workspacesLoading: workspaces.loading,
 		workspacesError: workspaces.error,
+		workspacesLoaded: workspaces.loaded,
+		getWorkspacesError: workspaces.getLastError,
+		refreshWorkspaces: workspaces.fetchWorkspaces,
 		activeWorkspaceId,
 		switchWorkspace,
 		saveCurrentAsWorkspace,
@@ -3331,7 +3422,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// header locks the classification selector only once it has (#1044).
 		conversationAccepted,
 		agentModeEnabled: agent.agentModeEnabled,
-		setAgentModeEnabled: agent.setAgentModeEnabled,
+		setAgentModeEnabled: userSetAgentModeEnabled,
 		agentMaxSteps: agent.agentMaxSteps,
 		setAgentMaxSteps: agent.setAgentMaxSteps,
 		agentModeAvailable: agent.agentModeAvailable,

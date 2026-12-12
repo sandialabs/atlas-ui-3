@@ -262,14 +262,14 @@ def test_routes_create_passes_full_config(monkeypatch):
 
 
 def test_routes_503_without_repository(monkeypatch):
-    """Writes fail loudly when chat history (the persistence layer) is absent."""
+    """Every route fails loudly when the persistence layer is absent (issue #1306)."""
     client = _client(monkeypatch, repo=None)
     created = client.post("/api/workspaces", json={"name": "W"})
     assert created.status_code == 503
-    # Listing degrades gracefully instead so the UI can render an empty state.
+    # A misleading 200 with an empty list would hide the outage from the UI.
     resp = client.get("/api/workspaces")
-    assert resp.status_code == 200
-    assert resp.json()["workspaces"] == []
+    assert resp.status_code == 503
+    assert "workspaces" not in resp.json()
 
 
 def test_routes_delete_missing_returns_404(monkeypatch):
@@ -286,15 +286,16 @@ def test_routes_delete_missing_returns_404(monkeypatch):
 @pytest.mark.parametrize(
     "workspaces,chat_history,expected",
     [
-        ("true", "false", False),  # nowhere to persist workspaces
+        ("true", "false", True),  # workspaces persist independently of chat history
         ("false", "true", False),
+        ("false", "false", False),
         ("true", "true", True),
     ],
 )
-def test_workspaces_effective_requires_chat_history(
+def test_workspaces_effective_follows_workspaces_flag(
     monkeypatch, workspaces, chat_history, expected
 ):
-    """Workspaces live in the chat-history DB, so the flag alone is not enough."""
+    """Workspaces no longer depend on chat history (issue #1306)."""
     from atlas.modules.config.settings import AppSettings
 
     monkeypatch.setenv("FEATURE_WORKSPACES_ENABLED", workspaces)

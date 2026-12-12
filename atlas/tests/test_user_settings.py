@@ -1,0 +1,310 @@
+# ruff: noqa: F811  (pytest fixtures imported by name are used as test arguments)
+"""Per-user settings sync: repository, optimistic concurrency and routes (issue #1306)."""
+
+import threading
+
+import pytest
+from sqlalchemy.exc import OperationalError
+from user_data_api_fixtures import api, as_user, build_client  # noqa: F401
+
+from atlas.modules.chat_history import (
+    SettingsVersionConflict,
+    UserSettingsRepository,
+    get_session_factory,
+    init_database,
+)
+from atlas.modules.chat_history.database import reset_engine
+from atlas.modules.chat_history.user_settings_repository import normalize_settings
+
+# --- normalization --------------------------------------------------------
+
+
+def test_normalize_drops_unknown_keys_and_coerces_types():
+    result = normalize_settings(
+        {
+            "selected_tools": ["a", "a", " b ", 7, "", None],
+            "selected_prompts": "not-a-list",
+            "rag_enabled": 1,
+            "agent_mode_enabled": 0,
+            "selected_model": "x" * 301,
+            "active_prompt_key": 42,
+            "active_workspace_id": " ws-1 ",
+            "sneaky": {"nested": True},
+        }
+    )
+    assert result == {
+        "selected_tools": ["a", "b"],
+        "selected_prompts": [],
+        "rag_enabled": True,
+        "agent_mode_enabled": False,
+        "selected_model": None,
+        "active_prompt_key": None,
+        "active_workspace_id": "ws-1",
+    }
+
+
+def test_normalize_caps_workspace_id_and_ignores_absent_keys():
+    assert normalize_settings({"active_workspace_id": "w" * 65}) == {"active_workspace_id": None}
+    assert normalize_settings({}) == {}
+    assert normalize_settings("junk") == {}
+
+
+# --- repository -----------------------------------------------------------
+
+
+@pytest.fixture
+def repo(tmp_path):
+    reset_engine()
+    init_database(f"duckdb:///{tmp_path / 'settings.db'}")
+    yield UserSettingsRepository(get_session_factory())
+    reset_engine()
+
+
+def test_no_row_is_version_zero(repo):
+    assert repo.get_settings("a@x.com") == {"settings": {}, "version": 0, "updated_at": None}
+
+
+def test_first_write_inserts_then_merges_only_sent_keys(repo):
+    first = repo.update_settings("a@x.com", {"rag_enabled": True, "selected_model": "m1"}, 0)
+    assert first["version"] == 1
+    second = repo.update_settings("a@x.com", {"selected_model": "m2"}, 1)
+    assert second["version"] == 2
+    assert second["settings"] == {"rag_enabled": True, "selected_model": "m2"}
+    assert repo.get_settings("a@x.com")["settings"] == second["settings"]
+
+
+def test_a_key_never_saved_stays_absent(repo):
+    repo.update_settings("a@x.com", {"selected_tools": ["t"]}, 0)
+    assert "agent_mode_enabled" not in repo.get_settings("a@x.com")["settings"]
+
+
+def test_stale_version_conflicts_with_current_state(repo):
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+    repo.update_settings("a@x.com", {"rag_enabled": False}, 1)
+    with pytest.raises(SettingsVersionConflict) as exc:
+        repo.update_settings("a@x.com", {"selected_model": "late"}, 1)
+    assert exc.value.current_state["version"] == 2
+    assert exc.value.current_state["settings"] == {"rag_enabled": False}
+    assert repo.get_settings("a@x.com")["version"] == 2
+
+
+def test_nonzero_version_without_row_conflicts(repo):
+    with pytest.raises(SettingsVersionConflict) as exc:
+        repo.update_settings("a@x.com", {"rag_enabled": True}, 3)
+    assert exc.value.current_state["version"] == 0
+
+
+def test_second_first_insert_conflicts(repo):
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+    with pytest.raises(SettingsVersionConflict) as exc:
+        repo.update_settings("a@x.com", {"rag_enabled": False}, 0)
+    assert exc.value.current_state["settings"] == {"rag_enabled": True}
+
+
+def test_concurrent_first_inserts_one_wins_one_conflicts(repo):
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def writer(model):
+        barrier.wait()
+        try:
+            repo.update_settings("a@x.com", {"selected_model": model}, 0)
+            outcomes.append("won")
+        except SettingsVersionConflict:
+            outcomes.append("conflict")
+
+    threads = [threading.Thread(target=writer, args=(m,)) for m in ("m1", "m2")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(outcomes) == ["conflict", "won"]
+    assert repo.get_settings("a@x.com")["version"] == 1
+
+
+def test_settings_are_per_user_and_email_case_insensitive(repo):
+    repo.update_settings("Alice@X.com", {"rag_enabled": True}, 0)
+    assert repo.get_settings("alice@x.com")["version"] == 1
+    assert repo.get_settings("bob@x.com") == {"settings": {}, "version": 0, "updated_at": None}
+
+
+def test_delete_settings(repo):
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+    assert repo.delete_settings("a@x.com") is True
+    assert repo.delete_settings("a@x.com") is False
+    assert repo.get_settings("a@x.com")["version"] == 0
+
+
+def test_settings_survive_engine_restart(tmp_path):
+    db = f"duckdb:///{tmp_path / 'restart.db'}"
+    reset_engine()
+    init_database(db)
+    UserSettingsRepository(get_session_factory()).update_settings(
+        "a@x.com", {"selected_tools": ["t1"], "active_workspace_id": "w1"}, 0
+    )
+    reset_engine()
+    init_database(db)
+    state = UserSettingsRepository(get_session_factory()).get_settings("a@x.com")
+    reset_engine()
+    assert state["version"] == 1
+    assert state["settings"] == {"selected_tools": ["t1"], "active_workspace_id": "w1"}
+
+
+# --- routes ---------------------------------------------------------------
+
+
+def test_get_before_any_save(api):
+    resp = api.get("/api/user-settings")
+    assert resp.status_code == 200
+    assert resp.json() == {"settings": {}, "version": 0, "updated_at": None}
+
+
+def test_patch_roundtrip_and_partial_merge(api):
+    first = api.patch(
+        "/api/user-settings",
+        json={"changes": {"selected_tools": ["a", "a"], "rag_enabled": True}, "expected_version": 0},
+    )
+    assert first.status_code == 200
+    assert first.json()["version"] == 1
+    assert first.json()["settings"] == {"selected_tools": ["a"], "rag_enabled": True}
+
+    second = api.patch(
+        "/api/user-settings",
+        json={"changes": {"selected_model": "m"}, "expected_version": 1},
+    )
+    assert second.json()["settings"] == {
+        "selected_tools": ["a"],
+        "rag_enabled": True,
+        "selected_model": "m",
+    }
+    assert api.get("/api/user-settings").json()["version"] == 2
+
+
+def test_explicit_null_clears_a_value(api):
+    api.patch("/api/user-settings", json={"changes": {"selected_model": "m"}, "expected_version": 0})
+    cleared = api.patch(
+        "/api/user-settings", json={"changes": {"selected_model": None}, "expected_version": 1}
+    )
+    assert cleared.json()["settings"] == {"selected_model": None}
+
+
+def test_stale_version_is_409_with_current_state(api):
+    api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 0})
+    resp = api.patch(
+        "/api/user-settings", json={"changes": {"rag_enabled": False}, "expected_version": 0}
+    )
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    assert detail["message"] == "Settings were changed elsewhere; reload them before saving."
+    assert detail["current"]["version"] == 1
+    assert detail["current"]["settings"] == {"rag_enabled": True}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"changes": {"surprise": 1}, "expected_version": 0},
+        {"changes": {"rag_enabled": True}, "expected_version": -1},
+        {"changes": {"rag_enabled": True}},
+        {"expected_version": 0},
+        {"changes": {"selected_tools": "nope"}, "expected_version": 0},
+        {"changes": {"rag_enabled": True}, "expected_version": 0, "extra": 1},
+    ],
+)
+def test_invalid_bodies_are_422(api, body):
+    resp = api.patch("/api/user-settings", json=body)
+    assert resp.status_code == 422
+
+
+def test_settings_are_isolated_between_users(api):
+    api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 0})
+    bob = api.get("/api/user-settings", headers=as_user("bob@test.com")).json()
+    assert bob == {"settings": {}, "version": 0, "updated_at": None}
+    # Bob's first write is version 0 -> 1 independently of Alice's version.
+    resp = api.patch(
+        "/api/user-settings",
+        json={"changes": {"rag_enabled": False}, "expected_version": 0},
+        headers=as_user("bob@test.com"),
+    )
+    assert resp.status_code == 200
+    assert api.get("/api/user-settings").json()["settings"] == {"rag_enabled": True}
+
+
+def test_sync_disabled_is_404(monkeypatch, tmp_path):
+    client = build_client(
+        monkeypatch, tmp_path / "off.db", feature_user_settings_sync_enabled=False
+    )
+    try:
+        assert client.get("/api/user-settings").status_code == 404
+        resp = client.patch(
+            "/api/user-settings", json={"changes": {}, "expected_version": 0}
+        )
+        assert resp.status_code == 404
+    finally:
+        reset_engine()
+
+
+def test_no_persistent_feature_means_404(monkeypatch, tmp_path):
+    client = build_client(
+        monkeypatch,
+        tmp_path / "none.db",
+        feature_workspaces_enabled=False,
+        feature_chat_history_enabled=False,
+    )
+    try:
+        assert client.get("/api/user-settings").status_code == 404
+    finally:
+        reset_engine()
+
+
+def test_missing_repository_is_503_with_reason(api, monkeypatch):
+    from atlas.infrastructure.app_factory import app_factory
+
+    monkeypatch.setattr(app_factory, "user_settings_repository", None)
+    monkeypatch.setattr(app_factory, "startup_outcomes", {"user_data": "failed"})
+    resp = api.get("/api/user-settings")
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Workspace and settings storage failed to initialize"
+
+
+@pytest.mark.parametrize("method,body", [("get", None), ("patch", {"changes": {}, "expected_version": 0})])
+def test_database_error_is_503_not_200(api, monkeypatch, method, body):
+    def boom(*_args, **_kwargs):
+        raise OperationalError("SELECT 1", {}, Exception("password=hunter2"))
+
+    monkeypatch.setattr(api.user_settings, "get_settings", boom)
+    monkeypatch.setattr(api.user_settings, "update_settings", boom)
+    resp = api.request(method.upper(), "/api/user-settings", json=body)
+    assert resp.status_code == 503
+    assert "not saved" in resp.json()["detail"]
+    assert "hunter2" not in resp.text
+
+
+def test_config_payload_advertises_user_settings_sync(monkeypatch):
+    """The shell reads ``features.user_settings_sync`` to decide whether to sync."""
+    import importlib
+
+    from main import app
+    from starlette.testclient import TestClient
+
+    from atlas.modules.config.config_manager import config_manager
+
+    factory_module = importlib.import_module("atlas.infrastructure.app_factory")
+    settings = factory_module.app_factory.get_config_manager().app_settings
+    client = TestClient(app)
+    headers = {"X-User-Email": config_manager.app_settings.test_user}
+    for workspaces, expected in ((True, True), (False, False)):
+        monkeypatch.setattr(settings, "feature_workspaces_enabled", workspaces)
+        monkeypatch.setattr(settings, "feature_chat_history_enabled", False)
+        monkeypatch.setattr(settings, "feature_user_settings_sync_enabled", True)
+        features = client.get("/api/config/shell", headers=headers).json()["features"]
+        assert features["user_settings_sync"] is expected
+        assert features["workspaces"] is workspaces
+
+
+def test_no_op_change_keeps_the_version(api):
+    first = api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 0})
+    assert first.json()["version"] == 1
+    same = api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 1})
+    assert same.status_code == 200
+    assert same.json()["version"] == 1

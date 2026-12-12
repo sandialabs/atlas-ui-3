@@ -100,14 +100,20 @@ def _select_one(engine: Any) -> None:
 async def probe_chat_history_db(
     app_factory: Any, *, timeout: float = DB_PROBE_TIMEOUT_SECONDS, use_cache: bool = True
 ) -> Dict[str, Any]:
-    """Reachability of the chat-history database. Never raises.
+    """Reachability of the persistent database. Never raises.
 
-    Returns ``{"dependency", "status": ok|unavailable|disabled, ...}``.
-    ``disabled`` covers both a disabled feature and a failed startup (the
-    startup outcome is reported separately as ``checks.chat_history``).
+    The database serves chat history and, independently, workspaces and user
+    settings (issue #1306), so it counts as enabled when either repository set
+    exists. Returns ``{"dependency", "status": ok|unavailable|disabled, ...}``.
+    ``disabled`` covers both nothing enabled and a failed startup (the startup
+    outcomes are reported separately as ``checks.chat_history`` and
+    ``checks.user_data``).
     """
     state = _db_state
-    if getattr(app_factory, "conversation_repository", None) is None:
+    if (
+        getattr(app_factory, "conversation_repository", None) is None
+        and getattr(app_factory, "workspace_repository", None) is None
+    ):
         return {"dependency": "chat_history", "status": "disabled"}
     from atlas.modules.chat_history import get_engine
 

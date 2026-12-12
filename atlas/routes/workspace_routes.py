@@ -12,15 +12,20 @@ behaviour so a disabled feature exposes no surface at all.
 """
 
 import logging
+from contextlib import contextmanager
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 
 from atlas.core.log_sanitizer import get_current_user
 
 logger = logging.getLogger(__name__)
 
+# Handlers are plain ``def``: the repositories block on the database, and
+# FastAPI runs sync handlers in its threadpool, so a slow database cannot
+# stall the event loop for every other request on this replica.
 router = APIRouter(prefix="/api/workspaces", tags=["workspaces"])
 
 MAX_NAME_LEN = 200
@@ -77,18 +82,34 @@ def _require_enabled() -> None:
 def _require_repo():
     repo = _get_repo()
     if repo is None:
-        raise HTTPException(status_code=503, detail=_chat_history_error())
+        raise HTTPException(status_code=503, detail=_storage_error())
     return repo
 
 
-def _chat_history_error() -> str:
-    """User-facing error when the repository is unset (issue #992).
+def _storage_error() -> str:
+    """User-facing error when the repository is unset (issues #992, #1306).
 
     Distinguishes a disabled feature from one that is enabled but failed to
     initialize; the underlying error stays server-side.
     """
     from atlas.infrastructure.app_factory import app_factory
-    return app_factory.chat_history_unavailable_reason()
+    return app_factory.user_data_unavailable_reason()
+
+
+STORAGE_UNAVAILABLE_DETAIL = (
+    "Workspace storage is unavailable; your change was not saved. "
+    "Try again, or contact your administrator if this persists."
+)
+
+
+@contextmanager
+def _storage_guard():
+    """Turn a database failure into an actionable 503 (never a 200 or a raw error)."""
+    try:
+        yield
+    except SQLAlchemyError:
+        logger.exception("Workspace storage operation failed")
+        raise HTTPException(status_code=503, detail=STORAGE_UNAVAILABLE_DETAIL) from None
 
 
 def _config_payload(config: Optional[WorkspaceConfig]) -> Optional[Any]:
@@ -96,17 +117,16 @@ def _config_payload(config: Optional[WorkspaceConfig]) -> Optional[Any]:
 
 
 @router.get("")
-async def list_workspaces(current_user: str = Depends(get_current_user)):
+def list_workspaces(current_user: str = Depends(get_current_user)):
     """List all workspaces for the authenticated user."""
     _require_enabled()
-    repo = _get_repo()
-    if repo is None:
-        return {"workspaces": [], "error": _chat_history_error()}
-    return {"workspaces": repo.list_workspaces(user_email=current_user)}
+    repo = _require_repo()
+    with _storage_guard():
+        return {"workspaces": repo.list_workspaces(user_email=current_user)}
 
 
 @router.post("")
-async def create_workspace(
+def create_workspace(
     body: CreateWorkspaceRequest,
     current_user: str = Depends(get_current_user),
 ):
@@ -115,17 +135,18 @@ async def create_workspace(
     repo = _require_repo()
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="Name cannot be empty")
-    workspace = repo.create_workspace(
-        user_email=current_user,
-        name=body.name,
-        config=_config_payload(body.config),
-        description=body.description,
-    )
+    with _storage_guard():
+        workspace = repo.create_workspace(
+            user_email=current_user,
+            name=body.name,
+            config=_config_payload(body.config),
+            description=body.description,
+        )
     return {"workspace": workspace}
 
 
 @router.put("/{workspace_id}")
-async def update_workspace(
+def update_workspace(
     workspace_id: str,
     body: UpdateWorkspaceRequest,
     current_user: str = Depends(get_current_user),
@@ -135,27 +156,29 @@ async def update_workspace(
     repo = _require_repo()
     if body.name is not None and not body.name.strip():
         raise HTTPException(status_code=400, detail="Name cannot be empty")
-    workspace = repo.update_workspace(
-        workspace_id=workspace_id,
-        user_email=current_user,
-        name=body.name,
-        config=_config_payload(body.config),
-        description=body.description,
-    )
+    with _storage_guard():
+        workspace = repo.update_workspace(
+            workspace_id=workspace_id,
+            user_email=current_user,
+            name=body.name,
+            config=_config_payload(body.config),
+            description=body.description,
+        )
     if workspace is None:
         raise HTTPException(status_code=404, detail="Workspace not found")
     return {"workspace": workspace}
 
 
 @router.delete("/{workspace_id}")
-async def delete_workspace(
+def delete_workspace(
     workspace_id: str,
     current_user: str = Depends(get_current_user),
 ):
     """Delete a workspace owned by the user."""
     _require_enabled()
     repo = _require_repo()
-    deleted = repo.delete_workspace(workspace_id=workspace_id, user_email=current_user)
+    with _storage_guard():
+        deleted = repo.delete_workspace(workspace_id=workspace_id, user_email=current_user)
     if not deleted:
         raise HTTPException(status_code=404, detail="Workspace not found")
     return {"success": True}

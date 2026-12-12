@@ -1,0 +1,116 @@
+# Workspaces and Roaming User Settings
+
+Last updated: 2026-12-11
+
+Saved workspaces and each user's current working context (active workspace,
+selected tools, prompts and data sources, the RAG toggle, the active prompt,
+the selected model and agent mode) are stored per user in ATLAS's persistent
+database, so they follow the user across browsers, devices, logins and server
+restarts. Browser storage is only a cache of them. Issue #1306.
+
+This storage is **independent of conversation history**: you can enable
+workspaces with `FEATURE_CHAT_HISTORY_ENABLED=false`, and no conversation is
+persisted because of it.
+
+## Settings
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `FEATURE_WORKSPACES_ENABLED` | `false` | Named workspaces (`/api/workspaces`, header switcher). No longer requires chat history. |
+| `FEATURE_USER_SETTINGS_SYNC_ENABLED` | `true` | Stores the working context per user (`/api/user-settings`). Effective only when chat history or workspaces is enabled, i.e. only on a deployment that already uses a persistent database; set `false` to keep selections browser-only. |
+| `CHAT_HISTORY_DB_URL` (or `DB_*`) | `duckdb:///data/chat_history.db` | The one persistent database. Workspaces, user settings and conversations share it; no separate database is created. |
+
+The persistent database is initialized when **any** of chat history,
+workspaces or settings sync is effective. Which repositories exist depends on
+the flags:
+
+| Chat history | Workspaces | Database initialized | Conversations stored | `/api/conversations` | `/api/workspaces` | `/api/user-settings` |
+| --- | --- | --- | --- | --- | --- | --- |
+| off | off | no | no | disabled | 404 | 404 |
+| off | on | yes | **no** | disabled | yes | yes (sync on) |
+| on | off | yes | yes | yes | 404 | yes (sync on) |
+| on | on | yes | yes | yes | yes | yes (sync on) |
+
+Custom prompts and the team prompt library still require chat history.
+
+## Database and migrations
+
+- Workspaces use the existing `user_workspaces` table (migration 003);
+  existing rows are untouched by the upgrade.
+- Roaming settings use one row per user in `user_settings` (migration 006),
+  holding a closed JSON shape and a `version` counter.
+- Run migrations as before: the Helm chart's `migrate` init container now runs
+  whenever chat history **or** workspaces is enabled on PostgreSQL, and
+  `python -m atlas.modules.chat_history.schema_migration` is unchanged.
+
+## Multiple replicas
+
+All state lives in PostgreSQL; nothing is held per process. Every replica sees
+the same workspaces and settings, and a request may land on any replica.
+
+Concurrent writes are guarded by the database, not by in-process locks: a
+settings write carries the `version` it was based on and is applied with a
+conditional `UPDATE ... WHERE version = ?` (the first save is a primary-key
+insert). A client that is behind gets HTTP 409 with the current state, adopts
+the newer values for keys it did not change, and re-sends only its own change,
+so a stale browser tab can never overwrite a newer setting saved elsewhere.
+
+DuckDB admits one process per file. It is fine for a single replica; the Helm
+chart refuses more than one replica with workspaces or chat history unless
+PostgreSQL is configured, and uses the `Recreate` strategy for a DuckDB data
+volume.
+
+## Health and failures
+
+`/api/health` reports `checks.user_data` (`ok`, `failed`, `disabled`) beside
+`checks.chat_history`; a failed initialization degrades the report, and the
+`chat_history_db` probe now runs when either store started.
+
+Failures are never reported as success:
+
+- If the database failed to initialize, `/api/workspaces` and
+  `/api/user-settings` answer **503** with the reason (no more empty list
+  with HTTP 200).
+- A database error during a request answers **503** ("Workspace storage is
+  unavailable; your change was not saved ..."), and the UI shows it.
+- In the browser, a failed settings save shows an error toast and keeps the
+  change cached locally until the next save succeeds; a failed load uses the
+  browser's selections and writes nothing until loading succeeds.
+
+## Security
+
+- Every query is scoped to the authenticated user (normalized e-mail). Another
+  user's workspace id answers 404, so ids cannot be probed.
+- Workspaces and settings store references (tool, source, prompt and model
+  keys), never credentials or permission grants. When a context is restored,
+  the browser keeps only what the current config offers this user (already
+  filtered by group and compliance level) and tells the user what it could
+  not restore; the server re-checks authorization on every chat turn anyway.
+- Two accounts on one browser profile do not inherit each other's
+  selections: the cache records which account it belongs to and resets to
+  defaults for a different account before applying that account's own
+  context.
+
+## Precedence
+
+From lowest to highest:
+
+1. Built-in defaults.
+2. The account's saved working context, applied once per sign-in after the
+   full config has loaded.
+3. Anything the user does in the tab, including opening a conversation whose
+   saved workspace is restored. If that happens before the saved context has
+   loaded, the saved copy is not applied over it; the local choice is saved
+   instead.
+
+Explicit workspace definitions are never changed by temporary selection
+changes: only **Update "<name>" with current context** rewrites one.
+
+There is no live push between devices; another device picks up changes the
+next time it loads ATLAS.
+
+## Related
+
+- [Workspaces (user guide)](../user-guide/workspaces/README.md)
+- [Chat History Persistence](chat-history.md)
+- [Deploying with Helm](helm-chart.md)

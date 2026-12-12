@@ -305,6 +305,10 @@ export function useChatConfig() {
   // Shell responses must not overwrite state once full config has been applied,
   // since shell data is less complete (no tools, no per-user model fields, etc.).
   const fullConfigAppliedRef = useRef(false)
+  // The same fact as state, for consumers that must wait for the live tool,
+  // prompt and source lists (not the cached or shell ones) -- e.g. restoring
+  // the account's working context, which is revalidated against them.
+  const [fullConfigLoaded, setFullConfigLoaded] = useState(false)
 
   // Apply a config response object to state.
   // When isShell=true, tools/prompts/RAG fields are not present and are left unchanged.
@@ -385,6 +389,7 @@ export function useChatConfig() {
       const cfg = await res.json()
       fullConfigAppliedRef.current = true
       applyConfig(cfg, false)
+      setFullConfigLoaded(true)
       // Cache the full response for next page load
       writeCachedConfig(cfg)
       return cfg
@@ -453,6 +458,9 @@ export function useChatConfig() {
   // rather than picked by the user; only such a selection may be upgraded
   // when the server's default-model lookup answers.
   const autoSelectedRef = useRef(false)
+  // The same fact as state, so the account's roaming settings (issue #1306)
+  // store only a model the user picked and never pin a deployment default.
+  const [currentModelAuto, setCurrentModelAuto] = useState(false)
   useEffect(() => {
     // Runs once per user once the config names at least one model source:
     // static models, or in a gateway-only deployment the gateways, whose
@@ -480,6 +488,7 @@ export function useChatConfig() {
       restoredForUserRef.current = user
       modelOwnerRef.current = user
       autoSelectedRef.current = auto
+      setCurrentModelAuto(!!auto)
       setCurrentModel(model)
       currentModelRef.current = model
       writeSavedModel(user, model, { auto })
@@ -560,6 +569,7 @@ export function useChatConfig() {
       currentModelRef.current = fallback
       modelOwnerRef.current = user
       autoSelectedRef.current = true
+      setCurrentModelAuto(true)
       writeSavedModel(user, fallback, { auto: true })
     })()
   }, [user, currentModel, models, llmGateways, defaultModel])
@@ -589,6 +599,7 @@ export function useChatConfig() {
     isCanvasOpen,
     setIsCanvasOpen,
     currentModel,
+    currentModelAuto,
     setCurrentModel: (model) => {
       setCurrentModel(model)
       currentModelRef.current = model
@@ -597,6 +608,7 @@ export function useChatConfig() {
       // user's own pick, so no default lookup may replace it.
       modelOwnerRef.current = userRef.current
       autoSelectedRef.current = false
+      setCurrentModelAuto(false)
       writeSavedModel(userRef.current, model)
     },
     agentModeAvailable,
@@ -607,6 +619,7 @@ export function useChatConfig() {
     fileExtraction,
     fileUpload,
     configReady,
+    fullConfigLoaded,
     refreshConfig: fetchConfig, // Allow manual refresh of config (e.g., after MCP reload)
   }
 }
