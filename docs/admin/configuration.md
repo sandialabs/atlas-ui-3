@@ -1,6 +1,6 @@
 # Configuration Architecture
 
-Last updated: 2026-12-06
+Last updated: 2026-12-11
 
 The application uses a layered configuration system that loads settings from two primary sources in the following order of precedence:
 
@@ -335,6 +335,31 @@ LLM_RETRY_MAX_WAIT_SECONDS=300
   the defaults and a 1s base delay, five retries wait about 31s in total, well under the cap.
 - **Reverse proxies**: same consideration as `atlas_sleep` above -- a turn waiting out a backoff
   sends nothing over its WebSocket; keep proxy idle timeouts longer than the cap you configure.
+
+### WebSocket Keepalive
+
+The server pings every open chat WebSocket to keep intermediaries from idling
+it out and to detect browsers that vanished without closing the socket. Two
+independent settings control it (issue #1265); both are passed to Uvicorn by
+`atlas-server` and `python atlas/main.py`, and both must be positive integers:
+
+```bash
+# Seconds between server pings (Uvicorn ws_ping_interval, default: 15).
+WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS=15
+
+# Seconds to wait for the client's pong before closing the socket as dead
+# (Uvicorn ws_ping_timeout, default: 120).
+WEBSOCKET_KEEPALIVE_TIMEOUT_SECONDS=120
+```
+
+- **Interval**: keep it below the idle timeout of every proxy and load balancer
+  in front of Atlas (often 60s), so a quiet socket -- for example during
+  `atlas_sleep` or an LLM retry backoff -- still carries traffic.
+- **Timeout**: how long a missing pong is tolerated. A longer timeout avoids
+  dropping a slow or briefly suspended browser tab; a shorter one frees the
+  resources of dead connections sooner. Before #1265 a single variable set
+  both values, so the timeout equalled the interval.
+- A socket closed by the timeout reconnects automatically in the browser.
 
 ### Dictation and Read-Aloud
 

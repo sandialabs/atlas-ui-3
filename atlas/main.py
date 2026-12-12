@@ -3729,5 +3729,5 @@ if __name__ == "__main__":
         host=host,
         port=port,
         ws_ping_interval=config.app_settings.websocket_keepalive_interval_seconds,
-        ws_ping_timeout=config.app_settings.websocket_keepalive_interval_seconds,
+        ws_ping_timeout=config.app_settings.websocket_keepalive_timeout_seconds,
     )

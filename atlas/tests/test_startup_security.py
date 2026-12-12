@@ -26,6 +26,7 @@ def _settings(**overrides):
         "allow_debug_production": False,
         "capability_token_secret": "a" * 32,
         "websocket_keepalive_interval_seconds": 20,
+        "websocket_keepalive_timeout_seconds": 90,
     }
     return SimpleNamespace(**(values | overrides))
 
