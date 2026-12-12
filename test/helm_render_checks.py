@@ -612,6 +612,27 @@ def _review_pr1298() -> None:
     assert 'status != "healthy"' in test_pod["spec"]["containers"][0]["command"][-1]
 
 
+@check("workspaces without chat history still get migrations, a strict user_data probe and DuckDB Recreate (issue #1306)")
+def _workspaces_without_chat_history() -> None:
+    only_ws = {"env.FEATURE_CHAT_HISTORY_ENABLED": "false", "env.FEATURE_WORKSPACES_ENABLED": "true"}
+    docs = render(only_ws)
+    spec = api_deployment(docs)["spec"]["template"]["spec"]
+    assert spec["initContainers"][0]["command"][-1] == "atlas.modules.chat_history.schema_migration"
+    probe = spec["containers"][0]["startupProbe"]["exec"]["command"][-1]
+    assert '.get("user_data") == "ok"' in probe and '.get("chat_history") == "ok"' not in probe, probe
+    assert env_configmap(docs)["FEATURE_WORKSPACES_ENABLED"] == "true"
+    # Neither feature: no migrations. Chat history alone: no user_data gate.
+    neither = render({"env.FEATURE_CHAT_HISTORY_ENABLED": "false"})
+    assert "initContainers" not in api_deployment(neither)["spec"]["template"]["spec"]
+    history_only = api_deployment(render())["spec"]["template"]["spec"]["containers"][0]["startupProbe"]["exec"]["command"][-1]
+    assert '.get("chat_history") == "ok"' in history_only and "user_data" not in history_only
+    # DuckDB workspaces on a volume cannot overlap pods; multi-replica needs PostgreSQL.
+    duck = {**only_ws, "postgresql.enabled": False, "persistence.data.enabled": True}
+    assert api_deployment(render(duck))["spec"]["strategy"] == {"type": "Recreate"}
+    render_fails({**only_ws, "replicaCount": 2, "postgresql.enabled": False, "env.USE_MOCK_S3": "false"},
+                 "chat history or workspaces needs PostgreSQL")
+
+
 def main() -> int:
     total = len(results)
     failed = [r for r in results if not r[1]]

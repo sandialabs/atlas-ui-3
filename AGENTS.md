@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Last updated: 2026-12-10
+Last updated: 2026-12-11
 
 This project is developed for the U.S. Department of Energy (DOE). Operational security (OPSEC) requirements apply to all project artifacts -- see the Security section for details. Note: `AGENTS.md` is an industry-standard configuration format recognized by all major AI coding agents. The filename itself is not an OPSEC violation.
 
@@ -195,6 +195,8 @@ frontend/src/
 
 **RAG Activation vs Selection**: Data sources are only sent to backend when RAG is explicitly activated (`ragEnabled` toggle or one or more selected sources). Selecting sources only marks availability.
 
+**User Settings Roam With the User (issue #1306)**: Anything a user chooses for themselves -- selections, model, toggles, preferences -- must follow them across browsers and devices. Store it per user on the server (the `user_settings` row via `/api/user-settings`, `atlas/modules/chat_history/user_settings_repository.py`), keyed by the authenticated identity; `localStorage` is only a cache, never the source of truth. To add a setting: add the key to the closed shape in `user_settings_repository.py` and `user_settings_routes.py`, to `WORKING_CONTEXT_KEYS` in `frontend/src/utils/workingContext.js`, and to the snapshot/apply wiring in `ChatContext.jsx`; revalidate restored references against what the user may use, never write before hydrating from the server, and surface save failures to the user. Purely per-device presentation (sidebar width, collapsed panels) may stay browser-local; say so in a comment.
+
 ## UI Design Principles
 
 These principles apply to all new or changed frontend work. You do not need to rewrite existing components just to follow them.
@@ -256,6 +258,8 @@ Distinguish between unnecessary interface clutter and information essential to u
 - `FEATURE_COMPLIANCE_LEVELS_ENABLED` - Compliance level enforcement
 - `FEATURE_COMPLIANCE_LEVEL_REQUIRED` - Require a concrete compliance level per turn (no "All Levels"); `COMPLIANCE_DEFAULT_LEVEL` picks the starting level
 - `FEATURE_AGENT_MODE_AVAILABLE` - Agent mode UI toggle
+- `FEATURE_WORKSPACES_ENABLED` - Named workspaces in the persistent database; independent of `FEATURE_CHAT_HISTORY_ENABLED` (which still alone decides whether conversations are stored)
+- `FEATURE_USER_SETTINGS_SYNC_ENABLED` - Per-user working context stored server-side (default on; effective only with chat history or workspaces enabled)
 - `FEATURE_AUDIO_STT_ENABLED` / `FEATURE_AUDIO_TTS_ENABLED` - Dictation and read-aloud over OpenAI-compatible audio endpoints (`AUDIO_STT_*` / `AUDIO_TTS_*`; independent of the chat models; see `docs/admin/audio-stt-tts.md`)
 - `VITE_FEATURE_ANIMATED_LOGO` - Animated logo (build-time Vite flag; must also be added to `Dockerfile` ARG and `test_docker_env_sync.py` exclusion list)
 - `VITE_FEATURE_RAG_CITATIONS` - Perplexity-style inline citations & collapsible Sources section for RAG responses (build-time Vite flag; defaults to `false`; must also be added to `Dockerfile` ARG and `test_docker_env_sync.py` exclusion list)

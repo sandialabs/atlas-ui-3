@@ -77,13 +77,14 @@ async def health_check() -> Dict[str, Any]:
         - version: Service version
         - timestamp: Current UTC timestamp in ISO-8601 format
         - checks: Startup outcomes of optional features (issue #992), e.g.
-          ``{"chat_history": "ok" | "failed" | "disabled"}``, plus
+          ``{"chat_history": "ok" | "failed" | "disabled", "user_data": ...}``
+          (``user_data`` is the workspace / user-settings store, issue #1306), plus
           ``chat_history_db`` ("ok" | "unavailable"): a live probe of the
-          database when chat history started (issue #1129)
+          database when either started (issue #1129)
         - session_store: Only with a shared session store (issue #1091):
           its backend, reachability and latency.
 
-    "degraded" means an enabled feature failed to start (chat history) or a
+    "degraded" means an enabled feature failed to start (chat history, workspaces/settings) or a
     shared dependency is unreachable (session store). It still returns
     HTTP 200, matching the session-store convention: the replica answers,
     and a readiness probe that pulled every replica during a database
@@ -104,8 +105,13 @@ async def health_check() -> Dict[str, Any]:
     # the endpoint; the error detail stays in the startup logs and in
     # ``app_factory.startup_errors`` (server-side).
     outcomes = getattr(app_factory, "startup_outcomes", {})
-    report["checks"] = {"chat_history": outcomes.get("chat_history", "disabled")}
-    if report["checks"]["chat_history"] == "failed":
+    # ``user_data`` covers the workspace / user-settings store (issue #1306),
+    # which can be up while chat history is off.
+    report["checks"] = {
+        "chat_history": outcomes.get("chat_history", "disabled"),
+        "user_data": outcomes.get("user_data", "disabled"),
+    }
+    if "failed" in report["checks"].values():
         report["status"] = "degraded"
 
     # The startup outcome alone hid a database outage that began after boot
@@ -119,7 +125,7 @@ async def health_check() -> Dict[str, Any]:
     has_redis = getattr(app_factory, "redis", None) is not None
     db, store = await asyncio.gather(
         probe_chat_history_db(app_factory, timeout=HEALTH_PROBE_BUDGET_SECONDS)
-        if report["checks"]["chat_history"] == "ok" else _skip(),
+        if "ok" in (report["checks"]["chat_history"], report["checks"]["user_data"]) else _skip(),
         app_factory.session_store_health(timeout=HEALTH_PROBE_BUDGET_SECONDS) if has_redis else _skip(),
     )
     if db is not None and db["status"] != "disabled":

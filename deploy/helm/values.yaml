@@ -655,8 +655,13 @@ env:
   FEATURE_MARKETPLACE_ENABLED: "true"
   FEATURE_FILES_PANEL_ENABLED: "true"
   FEATURE_CHAT_HISTORY_ENABLED: "true"
-  # Workspaces and prompt libraries are stored in the chat-history database.
+  # Workspaces are stored in the persistent database independently of chat
+  # history (enabling them never saves conversations). Prompt libraries still
+  # need chat history.
   FEATURE_WORKSPACES_ENABLED: "false"
+  # Per-user working-context settings (active workspace, selections, model)
+  # synced across devices; only effective with chat history or workspaces.
+  FEATURE_USER_SETTINGS_SYNC_ENABLED: "true"
   FEATURE_CUSTOM_PROMPTS_ENABLED: "false"
   FEATURE_PROMPT_LIBRARY_ENABLED: "false"
   # PROMPT_LIBRARY_MEMBERSHIP_CACHE_SECONDS: "30"

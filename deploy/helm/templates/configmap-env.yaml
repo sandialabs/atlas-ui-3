@@ -26,7 +26,7 @@
 {{- end -}}
 {{- /* The validated settings, written with the value the checks used (see
 atlas.guardedEnvKeys). */ -}}
-{{- range $key := list "FEATURE_PROXY_SECRET_ENABLED" "FEATURE_HEADER_AUTH_ENABLED" "FEATURE_OIDC_AUTH_ENABLED" "FEATURE_CHAT_HISTORY_ENABLED" "USE_MOCK_S3" -}}
+{{- range $key := list "FEATURE_PROXY_SECRET_ENABLED" "FEATURE_HEADER_AUTH_ENABLED" "FEATURE_OIDC_AUTH_ENABLED" "FEATURE_CHAT_HISTORY_ENABLED" "FEATURE_WORKSPACES_ENABLED" "USE_MOCK_S3" -}}
 {{- $_ := set $env $key (ternary "true" "false" (eq (include "atlas.envTrue" (dict "ctx" $ "key" $key)) "true")) -}}
 {{- end -}}
 {{- if include "atlas.headerAuthDefaultOff" . -}}

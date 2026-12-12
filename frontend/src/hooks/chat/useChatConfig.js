@@ -305,6 +305,10 @@ export function useChatConfig() {
   // Shell responses must not overwrite state once full config has been applied,
   // since shell data is less complete (no tools, no per-user model fields, etc.).
   const fullConfigAppliedRef = useRef(false)
+  // The same fact as state, for consumers that must wait for the live tool,
+  // prompt and source lists (not the cached or shell ones) -- e.g. restoring
+  // the account's working context, which is revalidated against them.
+  const [fullConfigLoaded, setFullConfigLoaded] = useState(false)
 
   // Apply a config response object to state.
   // When isShell=true, tools/prompts/RAG fields are not present and are left unchanged.
@@ -385,6 +389,7 @@ export function useChatConfig() {
       const cfg = await res.json()
       fullConfigAppliedRef.current = true
       applyConfig(cfg, false)
+      setFullConfigLoaded(true)
       // Cache the full response for next page load
       writeCachedConfig(cfg)
       return cfg
@@ -607,6 +612,7 @@ export function useChatConfig() {
     fileExtraction,
     fileUpload,
     configReady,
+    fullConfigLoaded,
     refreshConfig: fetchConfig, // Allow manual refresh of config (e.g., after MCP reload)
   }
 }

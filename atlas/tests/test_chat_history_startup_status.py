@@ -18,6 +18,7 @@ from atlas.modules.config.config_manager import config_manager
 
 FAILED_MESSAGE = "Chat history failed to initialize"
 NOT_ENABLED_MESSAGE = "Chat history is not enabled"
+USER_DATA_FAILED_MESSAGE = "Workspace and settings storage failed to initialize"
 TEST_USER = config_manager.app_settings.test_user
 
 
@@ -30,7 +31,7 @@ def _clean_engine():
 
 
 def _bare_factory(**setting_overrides):
-    """An AppFactory shell wired for ``_init_chat_history``, without full DI.
+    """An AppFactory shell wired for ``_init_persistent_storage``, without full DI.
 
     The real constructor pulls in MCP, RAG, LLM and storage wiring these
     tests do not exercise; a bare instance exercises only the chat-history
@@ -54,9 +55,11 @@ def _bare_factory(**setting_overrides):
 
 class TestStartupOutcomes:
     def test_disabled_feature_records_disabled(self):
-        factory = _bare_factory(feature_chat_history_enabled=False)
-        factory._init_chat_history()
-        assert factory.startup_outcomes == {"chat_history": "disabled"}
+        factory = _bare_factory(
+            feature_chat_history_enabled=False, feature_workspaces_enabled=False
+        )
+        factory._init_persistent_storage()
+        assert factory.startup_outcomes == {"chat_history": "disabled", "user_data": "disabled"}
         assert factory.conversation_repository is None
         assert factory.startup_errors == {}
 
@@ -65,8 +68,8 @@ class TestStartupOutcomes:
             feature_chat_history_enabled=True,
             chat_history_db_url=f"duckdb:///{tmp_path / 'chat_history_ok.db'}",
         )
-        factory._init_chat_history()
-        assert factory.startup_outcomes == {"chat_history": "ok"}
+        factory._init_persistent_storage()
+        assert factory.startup_outcomes == {"chat_history": "ok", "user_data": "ok"}
         assert factory.conversation_repository is not None
         assert factory.user_prompt_repository is not None
         assert factory.workspace_repository is not None
@@ -86,12 +89,15 @@ class TestStartupOutcomes:
             "atlas.modules.chat_history.init_database",
             side_effect=RuntimeError("connection refused"),
         ):
-            factory._init_chat_history()
-        assert factory.startup_outcomes == {"chat_history": "failed"}
+            factory._init_persistent_storage()
+        assert factory.startup_outcomes == {"chat_history": "failed", "user_data": "failed"}
         assert factory.conversation_repository is None
         assert factory.user_prompt_repository is None
         assert factory.workspace_repository is None
-        assert factory.startup_errors == {"chat_history": "connection refused"}
+        assert factory.startup_errors == {
+            "chat_history": "connection refused",
+            "user_data": "connection refused",
+        }
 
 
 class TestUnavailableReason:
@@ -205,10 +211,10 @@ class TestWorkspaceRouteMessages:
         app, client = self._client()
         with patch.object(workspace_routes, "_workspaces_enabled", lambda: True), \
                 patch.object(workspace_routes, "_get_repo", lambda: None), \
-                patch.object(app_factory, "startup_outcomes", {"chat_history": "failed"}):
+                patch.object(app_factory, "startup_outcomes", {"user_data": "failed"}):
             resp = client.get("/api/workspaces")
-        assert resp.status_code == 200
-        assert resp.json()["error"] == FAILED_MESSAGE
+        assert resp.status_code == 503
+        assert resp.json()["detail"] == USER_DATA_FAILED_MESSAGE
 
     def test_create_returns_503_with_failed_message(self):
         from atlas.routes import workspace_routes
@@ -216,10 +222,10 @@ class TestWorkspaceRouteMessages:
         app, client = self._client()
         with patch.object(workspace_routes, "_workspaces_enabled", lambda: True), \
                 patch.object(workspace_routes, "_get_repo", lambda: None), \
-                patch.object(app_factory, "startup_outcomes", {"chat_history": "failed"}):
+                patch.object(app_factory, "startup_outcomes", {"user_data": "failed"}):
             resp = client.post("/api/workspaces", json={"name": "w"})
         assert resp.status_code == 503
-        assert resp.json()["detail"] == FAILED_MESSAGE
+        assert resp.json()["detail"] == USER_DATA_FAILED_MESSAGE
 
 
 class TestUserPromptRouteMessages:

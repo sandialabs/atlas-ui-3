@@ -155,21 +155,37 @@ class AppFactory:
         self.conversation_repository = None
         self.user_prompt_repository = None
         self.workspace_repository = None
+        self.user_settings_repository = None
         self.prompt_library_service = None
-        self._init_chat_history()
+        self._init_persistent_storage()
 
         logger.info("AppFactory initialized")
 
-    def _init_chat_history(self) -> None:
-        """Initialize chat history persistence, recording the outcome (issue #992).
+    def _init_persistent_storage(self) -> None:
+        """Initialize the persistent database and its repositories (issues #992, #1306).
 
-        A failed initialization keeps the server up without history: the
+        The database comes up when any feature that stores data in it is on:
+        chat history, workspaces or user settings sync. Workspace and user
+        settings repositories are always created with it; the conversation,
+        user-prompt and prompt-library services only when chat history itself
+        is enabled, so conversations are never persisted merely because
+        workspaces are.
+
+        A failed initialization keeps the server up without persistence: the
         repositories stay None, so nothing is read or saved, but the process
-        is otherwise healthy. The outcome lands in ``startup_outcomes`` for
-        /api/health and the error detail in ``startup_errors``.
+        is otherwise healthy. Outcomes land in ``startup_outcomes``
+        (``chat_history`` and ``user_data``) for /api/health and the error
+        detail in ``startup_errors``.
         """
-        if not self.config_manager.app_settings.feature_chat_history_enabled:
+        app_settings = self.config_manager.app_settings
+        history_on = bool(app_settings.feature_chat_history_enabled)
+        user_data_on = bool(
+            app_settings.workspaces_effective or app_settings.user_settings_sync_effective
+        )
+        self.user_settings_repository = None
+        if not app_settings.persistent_user_data_enabled:
             self.startup_outcomes["chat_history"] = "disabled"
+            self.startup_outcomes["user_data"] = "disabled"
             return
         try:
             from atlas.modules.chat_history import (
@@ -177,55 +193,78 @@ class AppFactory:
                 PoolSettings,
                 PromptLibraryRepository,
                 UserPromptRepository,
+                UserSettingsRepository,
                 WorkspaceRepository,
                 get_session_factory,
                 init_database,
             )
-            app_settings = self.config_manager.app_settings
             init_database(
                 app_settings.chat_history_db_url,
                 PoolSettings.from_app_settings(app_settings),
             )
             session_factory = get_session_factory()
-            self.conversation_repository = ConversationRepository(session_factory)
-            self.user_prompt_repository = UserPromptRepository(session_factory)
             self.workspace_repository = WorkspaceRepository(session_factory)
-            # Team prompt library (issue #1169): shares the chat-history
-            # database; authorization lives in the service, not the repository.
-            from atlas.modules.prompts.prompt_library_membership import (
-                LocalMembershipCache,
-                RedisMembershipCache,
+            self.user_settings_repository = UserSettingsRepository(session_factory)
+            if history_on:
+                self.conversation_repository = ConversationRepository(session_factory)
+                self.user_prompt_repository = UserPromptRepository(session_factory)
+                self._init_prompt_library(PromptLibraryRepository(session_factory))
+            self.startup_outcomes["chat_history"] = "ok" if history_on else "disabled"
+            self.startup_outcomes["user_data"] = "ok" if user_data_on else "disabled"
+            logger.info(
+                "Persistent storage initialized (chat history: %s, workspaces/settings: %s)",
+                self.startup_outcomes["chat_history"],
+                self.startup_outcomes["user_data"],
             )
-            from atlas.modules.prompts.prompt_library_service import PromptLibraryService
-
-            settings_now = lambda: self.config_manager.app_settings  # noqa: E731
-            self.prompt_library_service = PromptLibraryService(
-                PromptLibraryRepository(session_factory),
-                # Membership answers are shared across replicas through Redis
-                # when it is configured; otherwise each replica keeps a bounded
-                # local table. Either way they expire after the configured TTL.
-                membership_cache=(
-                    RedisMembershipCache(self.redis)
-                    if getattr(self, "redis", None) is not None
-                    else LocalMembershipCache()
-                ),
-                membership_ttl=lambda: settings_now().prompt_library_membership_cache_seconds,
-                limits=lambda: {
-                    "prompts_per_owner": settings_now().prompt_library_max_prompts_per_owner,
-                    "versions_per_prompt": settings_now().prompt_library_max_versions_per_prompt,
-                },
-            )
-            self.startup_outcomes["chat_history"] = "ok"
-            logger.info("Chat history persistence initialized")
         except Exception as e:  # noqa: BLE001
-            self.startup_outcomes["chat_history"] = "failed"
-            self.startup_errors["chat_history"] = str(e)
-            logger.error("Failed to initialize chat history: %s", e, exc_info=True)
+            self.conversation_repository = None
+            self.user_prompt_repository = None
+            self.workspace_repository = None
+            self.user_settings_repository = None
+            self.prompt_library_service = None
+            self.startup_outcomes["chat_history"] = "failed" if history_on else "disabled"
+            self.startup_outcomes["user_data"] = "failed" if user_data_on else "disabled"
+            for key, on in (("chat_history", history_on), ("user_data", user_data_on)):
+                if on:
+                    self.startup_errors[key] = str(e)
+            logger.error("Failed to initialize persistent storage: %s", e, exc_info=True)
             logger.error(
-                'Chat history is ENABLED but UNAVAILABLE: conversations will not be '
-                'saved or served, and /api/health reports status "degraded" until '
-                "the database is fixed and the server restarted."
+                "Persistent storage is ENABLED but UNAVAILABLE (chat history: %s, "
+                "workspaces/settings: %s): nothing will be saved or served for the "
+                'failed features, and /api/health reports status "degraded" until '
+                "the database is fixed and the server restarted.",
+                self.startup_outcomes["chat_history"],
+                self.startup_outcomes["user_data"],
             )
+
+    def _init_prompt_library(self, library_repository) -> None:
+        """Team prompt library (issue #1169): shares the chat-history database.
+
+        Authorization lives in the service, not the repository.
+        """
+        from atlas.modules.prompts.prompt_library_membership import (
+            LocalMembershipCache,
+            RedisMembershipCache,
+        )
+        from atlas.modules.prompts.prompt_library_service import PromptLibraryService
+
+        settings_now = lambda: self.config_manager.app_settings  # noqa: E731
+        self.prompt_library_service = PromptLibraryService(
+            library_repository,
+            # Membership answers are shared across replicas through Redis
+            # when it is configured; otherwise each replica keeps a bounded
+            # local table. Either way they expire after the configured TTL.
+            membership_cache=(
+                RedisMembershipCache(self.redis)
+                if getattr(self, "redis", None) is not None
+                else LocalMembershipCache()
+            ),
+            membership_ttl=lambda: settings_now().prompt_library_membership_cache_seconds,
+            limits=lambda: {
+                "prompts_per_owner": settings_now().prompt_library_max_prompts_per_owner,
+                "versions_per_prompt": settings_now().prompt_library_max_versions_per_prompt,
+            },
+        )
 
     def chat_history_unavailable_reason(self) -> str:
         """Why the chat-history repositories are unset, for route error payloads.
@@ -239,6 +278,12 @@ class AppFactory:
         if self.startup_outcomes.get("chat_history") == "failed":
             return "Chat history failed to initialize"
         return "Chat history is not enabled"
+
+    def user_data_unavailable_reason(self) -> str:
+        """Why the workspace / user-settings repositories are unset (issue #1306)."""
+        if self.startup_outcomes.get("user_data") == "failed":
+            return "Workspace and settings storage failed to initialize"
+        return "Workspace and settings storage is not enabled"
 
     def _configure_oidc_session_store(self, app_settings) -> None:
         """Install the OIDC login session store (issue #1292).

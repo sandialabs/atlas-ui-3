@@ -23,6 +23,10 @@ const WorkspaceSelector = ({ placement = 'down', showName = true }) => {
   const {
     workspaces = [],
     workspacesLoading,
+    workspacesLoaded = true,
+    workspacesError = null,
+    getWorkspacesError = () => null,
+    refreshWorkspaces,
     activeWorkspaceId,
     switchWorkspace,
     saveCurrentAsWorkspace,
@@ -53,6 +57,16 @@ const WorkspaceSelector = ({ placement = 'down', showName = true }) => {
   }, [isOpen])
 
   const active = workspaces.find(w => w.id === activeWorkspaceId) || null
+
+  // A failed save must say so and why (issue #1306): the server's detail
+  // tells the user the change was not stored, rather than a bare "could not".
+  const failed = action => {
+    const reason = getWorkspacesError()
+    toast.error(reason || action)
+  }
+  // An empty list is only "no workspaces" when it actually loaded; a list
+  // that failed to load must not look like the user has none.
+  const loadFailed = !workspacesLoading && !workspacesLoaded && !!workspacesError
 
   // Name the workspace's prompt rather than just noting that it has one -- the
   // prompt is as much a part of the context as the tools, and "custom prompt"
@@ -104,7 +118,7 @@ const WorkspaceSelector = ({ placement = 'down', showName = true }) => {
       toast.success(`Workspace "${created.name}" saved`)
       setIsOpen(false)
     } else {
-      toast.error('Could not save workspace')
+      failed('Could not save workspace')
     }
   }
 
@@ -115,7 +129,7 @@ const WorkspaceSelector = ({ placement = 'down', showName = true }) => {
       toast.success(`"${updated.name}" updated with the current context`)
       setIsOpen(false)
     } else {
-      toast.error('Could not update workspace')
+      failed('Could not update workspace')
     }
   }
 
@@ -132,7 +146,7 @@ const WorkspaceSelector = ({ placement = 'down', showName = true }) => {
     const name = (answer.value || '').trim()
     if (!name || name === ws.name) return
     const updated = await renameWorkspace(ws.id, name)
-    if (!updated) toast.error('Could not rename workspace')
+    if (!updated) failed('Could not rename workspace')
   }
 
   const handleDelete = async (event, ws) => {
@@ -146,7 +160,7 @@ const WorkspaceSelector = ({ placement = 'down', showName = true }) => {
     if (!ok) return
     const deleted = await deleteWorkspace(ws.id)
     if (deleted) toast.success(`Workspace "${ws.name}" deleted`)
-    else toast.error('Could not delete workspace')
+    else failed('Could not delete workspace')
   }
 
   return (
@@ -209,7 +223,22 @@ const WorkspaceSelector = ({ placement = 'down', showName = true }) => {
             <div className="px-3 py-2 text-sm text-gray-400">Loading workspaces...</div>
           )}
 
-          {!workspacesLoading && workspaces.length === 0 && (
+          {loadFailed && (
+            <div className="px-3 py-3 text-sm atlas-fg-danger" role="alert">
+              <div>{workspacesError}</div>
+              {refreshWorkspaces && (
+                <button
+                  type="button"
+                  onClick={() => refreshWorkspaces()}
+                  className="mt-2 text-xs underline text-gray-200 hover:text-gray-50"
+                >
+                  Try again
+                </button>
+              )}
+            </div>
+          )}
+
+          {!workspacesLoading && !loadFailed && workspaces.length === 0 && (
             <div className="px-3 py-3 text-sm text-gray-400">
               No workspaces yet. Select the prompt, sources, and tools you want,
               then save them below.

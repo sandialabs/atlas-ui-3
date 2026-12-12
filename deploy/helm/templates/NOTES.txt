@@ -35,11 +35,11 @@ Authentication:
   WARNING: neither OIDC nor the proxy secret is enabled. Make sure only a
   trusted proxy can reach ATLAS, or anyone can claim any identity by header.
 {{- end }}
-{{- if and (not (include "atlas.database.enabled" .)) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) }}
+{{- if and (not (include "atlas.database.enabled" .)) (or (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_WORKSPACES_ENABLED"))) }}
 
-NOTE: chat history uses the image's DuckDB file under {{ .Values.persistence.data.mountPath }}
+NOTE: chat history and workspaces use the image's DuckDB file under {{ .Values.persistence.data.mountPath }}
 {{- if not .Values.persistence.data.enabled }} on an emptyDir: it is lost when the pod restarts{{ end }}.
-Configure postgresql or externalDatabase for durable history.
+Configure postgresql or externalDatabase for durable data.
 {{- end }}
 {{- if ne (index (.Values.env | default dict) "USE_MOCK_S3" | default "false" | toString | lower) "false" }}
 

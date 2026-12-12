@@ -1,7 +1,9 @@
 {{- include "atlas.validate" . -}}
 {{- $fullname := include "atlas.fullname" . -}}
 {{- $postgres := or .Values.postgresql.enabled .Values.externalDatabase.url .Values.externalDatabase.existingSecret -}}
-{{- $chatHistory := and $postgres (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) -}}
+{{- $chatHistoryOn := include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED") -}}
+{{- $workspacesOn := include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_WORKSPACES_ENABLED") -}}
+{{- $persistentDb := and $postgres (or $chatHistoryOn $workspacesOn) -}}
 {{- $redis := include "atlas.redis.enabled" . -}}
 apiVersion: apps/v1
 kind: Deployment
@@ -19,8 +21,8 @@ spec:
   {{- end }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
   progressDeadlineSeconds: {{ .Values.progressDeadlineSeconds }}
-  {{- if and (not $postgres) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) .Values.persistence.data.enabled }}
-  # DuckDB chat history on a volume: its file lock admits one process, so a
+  {{- if and (not $postgres) (or $chatHistoryOn $workspacesOn) .Values.persistence.data.enabled }}
+  # DuckDB chat history or workspaces on a volume: its file lock admits one process, so a
   # rolling update's overlapping pod could never start. Replace, don't overlap.
   strategy:
     type: Recreate
@@ -62,9 +64,9 @@ spec:
       {{- end }}
       securityContext:
         {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" .Values.podSecurityContext) | nindent 8 }}
-      {{- if or (and .Values.migrations.enabled $chatHistory) .Values.extraInitContainers }}
+      {{- if or (and .Values.migrations.enabled $persistentDb) .Values.extraInitContainers }}
       initContainers:
-        {{- if and .Values.migrations.enabled $chatHistory }}
+        {{- if and .Values.migrations.enabled $persistentDb }}
         # Brings the chat-history schema to this image's Alembic head before
         # the API starts. Every pod runs it; a PostgreSQL advisory lock lets
         # exactly one apply a pending migration while the others wait.
@@ -139,8 +141,11 @@ spec:
                   url = "http://127.0.0.1:%s/api/health" % os.environ.get("PORT", "8000")
                   report = json.load(urllib.request.urlopen(url, timeout=4))
                   ok = report.get("status") == "healthy"
-                  {{- if $chatHistory }}
+                  {{- if and $postgres $chatHistoryOn }}
                   ok = ok and report.get("checks", {}).get("chat_history") == "ok"
+                  {{- end }}
+                  {{- if and $postgres $workspacesOn }}
+                  ok = ok and report.get("checks", {}).get("user_data") == "ok"
                   {{- end }}
                   {{- if $redis }}
                   ok = ok and report.get("session_store", {}).get("status") == "ok"

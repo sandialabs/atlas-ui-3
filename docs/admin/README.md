@@ -43,6 +43,7 @@ For administrators responsible for deploying, configuring, and managing Atlas UI
 - [Admin Panel](admin-panel.md) - Using the administrative interface
 - [User Feedback](feedback.md) - Collecting and reviewing user feedback
 - [Chat History Persistence](chat-history.md) - Conversation storage and retention
+- [Workspaces and Roaming User Settings](user-workspaces-and-settings.md) - Per-user workspaces and working context in the persistent database, independent of chat history; flags, multi-replica behavior, failures
 - [Context Tracking and Compaction](context-compaction.md) - Context meter, manual/automatic compaction, model context windows and settings
 - [Parallel Conversation Runs](parallel-conversation-runs.md) - Concurrent agent runs, per-user caps, and background execution
 - [Agent Runs REST API](agent-runs-api.md) - Master-key service API to launch, poll, follow up and cancel agent runs on behalf of users
