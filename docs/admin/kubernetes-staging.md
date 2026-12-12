@@ -220,9 +220,11 @@ example oauth2-proxy or your site's SSO gateway) in front of the
 
 - strip any client-supplied `X-User-Email` and set its own, and add
   `X-Proxy-Secret`;
-- pass WebSocket upgrades on `/ws`. Atlas pings every 30s
+- pass WebSocket upgrades on `/ws`. Atlas pings every 15s
   (`WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS`), so the usual 60s idle timeouts
-  are enough;
+  are enough (keep the proxy idle timeout above the interval;
+  `WEBSOCKET_KEEPALIVE_TIMEOUT_SECONDS` only decides how long Atlas waits for
+  a pong before it closes a dead socket);
 - **not** pin users to a replica: no cookie affinity on the ingress (for
   ingress-nginx, don't set `nginx.ingress.kubernetes.io/affinity`) and on
   OpenShift Routes set

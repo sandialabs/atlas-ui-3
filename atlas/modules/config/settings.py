@@ -534,9 +534,22 @@ class AppSettings(BaseSettings):
         validation_alias="MCP_USER_CLIENT_CLOSE_TIMEOUT_SECONDS",
     )
     websocket_keepalive_interval_seconds: int = Field(
-        default=30,
-        description="Interval in seconds for WebSocket ping keepalives; maps to Uvicorn's ws_ping_interval and ws_ping_timeout settings",
+        default=15,
+        gt=0,
+        description=(
+            "Seconds between WebSocket ping keepalives sent by the server; maps "
+            "to Uvicorn's ws_ping_interval"
+        ),
         validation_alias="WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS",
+    )
+    websocket_keepalive_timeout_seconds: int = Field(
+        default=120,
+        gt=0,
+        description=(
+            "Seconds to wait for the client's pong before closing the WebSocket "
+            "as dead; maps to Uvicorn's ws_ping_timeout (issue #1265)"
+        ),
+        validation_alias="WEBSOCKET_KEEPALIVE_TIMEOUT_SECONDS",
     )
 
     # Session storage. The default ("memory") is process-local, so a
