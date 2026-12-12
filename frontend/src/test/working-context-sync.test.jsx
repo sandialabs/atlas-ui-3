@@ -288,6 +288,31 @@ describe('useWorkingContextSync', () => {
     expect(body.changes.selected_tools).toEqual(['conversation_tool'])
   })
 
+  it('an early edit by a new account does not save the previous account\'s cache', async () => {
+    localStorage.setItem(WORKING_CONTEXT_OWNER_KEY, 'alice@example.com')
+    let resolveGet
+    const fetchMock = vi.fn((url, init) => {
+      if (init?.method === 'PATCH') return Promise.resolve(json(200, { settings: {}, version: 3 }))
+      return new Promise(r => { resolveGet = r })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({
+      toast, user: 'bob@example.com',
+      initial: { selected_tools: ['alice_tool'], rag_enabled: false },
+    }))
+    await waitFor(() => expect(resolveGet).toBeTypeOf('function'))
+    act(() => {
+      result.current.sync.noteLocalChange()
+      result.current.setCtx(prev => ({ ...prev, rag_enabled: true }))
+    })
+    await act(async () => resolveGet(json(200, { settings: {}, version: 2 })))
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    expect(result.current.ctx.selected_tools).toEqual([])
+    expect(result.current.ctx.rag_enabled).toBe(true)
+    const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
+    expect(body.changes).toEqual({ rag_enabled: true })
+  })
+
   it('does nothing when the deployment has not enabled it', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)

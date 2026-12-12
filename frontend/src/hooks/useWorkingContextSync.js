@@ -92,6 +92,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
 
   const hydrate = useCallback(async (forUser) => {
     setStatus('loading')
+    // What the tab showed before the request, to tell later edits apart.
+    const before = { ...latest.current.current }
     let res
     try {
       res = await fetch(ENDPOINT)
@@ -110,12 +112,18 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     const foreignCache = !!owner && owner !== forUser
     const { settings: usable, dropped } = latest.current.revalidate(server)
 
+    const target = foreignCache ? { ...latest.current.defaults, ...usable } : usable
     if (localChangeRef.current) {
-      // The user (or a conversation restore) already chose; keep that and
-      // write it on top of the server copy.
-      baselineRef.current = server
+      // The user (or a conversation restore) already chose: keep exactly the
+      // keys they changed and write them on top of the server copy. Every
+      // other key still gets this account's saved value (or the defaults,
+      // when the cache belongs to another account), so one early toggle
+      // cannot promote a previous account's cache into this one.
+      const edited = diffWorkingContext(latest.current.current, before)
+      const untouched = Object.fromEntries(Object.entries(target).filter(([k]) => !(k in edited)))
+      if (Object.keys(untouched).length) latest.current.apply(untouched)
+      baselineRef.current = { ...server, ...untouched }
     } else {
-      const target = foreignCache ? { ...latest.current.defaults, ...usable } : usable
       latest.current.apply(target)
       // What was applied is what the server holds for those keys, so it is
       // not written back -- a selection this device could not restore stays

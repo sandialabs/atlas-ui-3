@@ -831,16 +831,18 @@ export const ChatProvider = ({ children }) => {
 		return ctx
 	}, [selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
 	const { applyWorkingContext } = selections
-	const { setCurrentModel: setConfigModel, currentModel: configModel } = config
+	const { setCurrentModel: setConfigModel } = config
 	const { setAgentModeEnabled, agentModeAvailable } = agent
 	const applyServerWorkingContext = useCallback(ctx => {
 		applyWorkingContext(ctx)
 		if (workspacesEnabled && 'active_workspace_id' in ctx) setActiveWorkspaceId(ctx.active_workspace_id || null)
-		if (typeof ctx.selected_model === 'string' && ctx.selected_model && ctx.selected_model !== configModel) {
+		// Applied even when it equals the shown model: a saved model is an
+		// explicit choice, and an automatic default must not replace it later.
+		if (typeof ctx.selected_model === 'string' && ctx.selected_model) {
 			setConfigModel(ctx.selected_model)
 		}
 		if (agentModeAvailable && typeof ctx.agent_mode_enabled === 'boolean') setAgentModeEnabled(ctx.agent_mode_enabled)
-	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, configModel, setConfigModel, agentModeAvailable, setAgentModeEnabled])
+	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, agentModeAvailable, setAgentModeEnabled])
 	const revalidateServerWorkingContext = useCallback(ctx => revalidateWorkingContext(ctx, {
 		tools: config.tools,
 		prompts: config.prompts,

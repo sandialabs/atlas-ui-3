@@ -73,11 +73,13 @@ def write_phase():
           "unknown settings key -> 422")
     check(call("GET", "/api/user-settings", headers=BOB).json()["version"] == 0, "settings are per user")
 
-    json.dump({"workspace_id": ws["id"]}, open(state_file, "w"))
+    with open(state_file, "w") as fh:
+        json.dump({"workspace_id": ws["id"]}, fh)
 
 
 def verify_phase():
-    state = json.load(open(state_file))
+    with open(state_file) as fh:
+        state = json.load(fh)
     listed = call("GET", "/api/workspaces", headers={"X-User-Email": "alice@example.com"}).json()["workspaces"]
     check([w["id"] for w in listed] == [state["workspace_id"]] and listed[0]["name"] == "Work renamed",
           "workspace survived the restart (and mixed-case email maps to the same user)", listed)

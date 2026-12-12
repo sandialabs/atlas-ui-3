@@ -34,7 +34,8 @@ def test_full_crud_with_chat_history_disabled(api):
     updated = api.put(f"/api/workspaces/{ws['id']}", json={"name": "Work 2"})
     assert updated.status_code == 200 and updated.json()["workspace"]["name"] == "Work 2"
 
-    assert api.delete(f"/api/workspaces/{ws['id']}").status_code == 200
+    deleted = api.delete(f"/api/workspaces/{ws['id']}")
+    assert deleted.status_code == 200
     assert api.get("/api/workspaces").json()["workspaces"] == []
 
 
@@ -52,8 +53,10 @@ def test_user_cannot_see_modify_or_delete_another_users_workspace(api):
 
     assert api.get("/api/workspaces", headers=bob).json()["workspaces"] == []
     # 404, never 403, so ids cannot be probed.
-    assert api.put(f"/api/workspaces/{ws['id']}", json={"name": "pwn"}, headers=bob).status_code == 404
-    assert api.delete(f"/api/workspaces/{ws['id']}", headers=bob).status_code == 404
+    bob_put = api.put(f"/api/workspaces/{ws['id']}", json={"name": "pwn"}, headers=bob)
+    assert bob_put.status_code == 404
+    bob_delete = api.delete(f"/api/workspaces/{ws['id']}", headers=bob)
+    assert bob_delete.status_code == 404
 
     mine = api.get("/api/workspaces").json()["workspaces"]
     assert len(mine) == 1 and mine[0]["name"] == "Private"

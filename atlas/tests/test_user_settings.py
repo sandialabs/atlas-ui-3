@@ -212,7 +212,8 @@ def test_stale_version_is_409_with_current_state(api):
     ],
 )
 def test_invalid_bodies_are_422(api, body):
-    assert api.patch("/api/user-settings", json=body).status_code == 422
+    resp = api.patch("/api/user-settings", json=body)
+    assert resp.status_code == 422
 
 
 def test_settings_are_isolated_between_users(api):
