@@ -569,7 +569,7 @@ const Header = ({ ragPanelOpen, onToggleSidebar, onToggleRag, onToggleFiles, onT
             className="fixed right-0 w-64 bg-gray-800 border-l border-gray-700 shadow-lg z-50 overflow-y-auto"
             style={{
               top: headerSize.height,
-              maxHeight: `calc(100vh - ${headerSize.height}px)`,
+              maxHeight: `calc(var(--atlas-fixed-viewport-height, 100vh) - ${headerSize.height}px)`,
             }}
           >
             <div className="p-4 space-y-2">

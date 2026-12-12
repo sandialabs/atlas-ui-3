@@ -161,7 +161,8 @@ while you type; a phone or tablet held in landscape (a short touch screen)
 places it the same way, so the message box keeps the full width there too. The
 layout follows the on-screen keyboard. On narrow touch screens, the chat
 also follows the visible viewport if the browser pans when the message box
-takes focus. The panels above the composer remain scrollable, and the message
+takes focus. Floating notifications and dialogs follow the same visible area. The
+panels above the composer remain scrollable, and the message
 box leaves room for the transcript.
 
 **General → Max Agent Iterations** bounds how many tool steps one agent turn

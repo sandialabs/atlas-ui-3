@@ -102,11 +102,11 @@ const AdminQuickPanel = ({ isOpen, onNavigate }) => {
         />
       )}
 
-      {/* Portalled to the body: this panel can be inside a `hidden` tabpanel
-          (display: none), which would swallow every save result. */}
+      {/* Portal outside the hidden tabpanel, but inside the app viewport
+          so notifications follow keyboard panning on narrow touch screens. */}
       {createPortal(
         <Notifications notifications={notifications} removeNotification={removeNotification} />,
-        document.body
+        document.getElementById('root') ?? document.body
       )}
     </div>
   )

@@ -1298,6 +1298,11 @@
     right: 0;
     height: var(--app-viewport-height, 100dvh);
     overflow: hidden;
+    /* Fixed descendants (toasts, drawers, feedback and dialogs) use the
+       same visible viewport as the chat rather than the layout viewport. */
+    contain: layout;
+    --atlas-fixed-origin-top: var(--app-viewport-top, 0px);
+    --atlas-fixed-viewport-height: var(--app-viewport-height, 100dvh);
   }
 
   /* Keep the focused text at 16px even if the root font is smaller. */
@@ -1306,7 +1311,9 @@
   }
 
   .composer-aux {
-    max-height: min(4.5rem, calc(var(--app-viewport-height, 100dvh) * 0.2));
+    max-height: max(3rem, calc(var(--app-viewport-height, 100dvh) * 0.2));
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   /* Give the transcript room when the keyboard leaves a short viewport. */
