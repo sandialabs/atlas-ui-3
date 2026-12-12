@@ -191,7 +191,12 @@ def _media_type(value: Any) -> Optional[str]:
         return None
     if not isinstance(value, str):
         raise ValueError("Invalid media type")
-    return value.split(";", 1)[0].strip().lower() or None
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("Invalid media type")
+    media = value.split(";", 1)[0].lower()
+    if not re.fullmatch(r"[a-z0-9!#$%&'*+.^_`|~-]+/[a-z0-9!#$%&'*+.^_`|~-]+", media):
+        raise ValueError("Invalid media type")
+    return media
 
 
 def _text_like(media: Optional[str]) -> bool:

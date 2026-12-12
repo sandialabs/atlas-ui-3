@@ -110,6 +110,14 @@ async def _admit(params: Any, peer: Peer, backend: Backend) -> _Admitted:
         key = _idempotency_key(peer, msg["message_id"])
         alias = msg["context_id"]
         existing = store.context(peer, alias) if alias else None
+        if existing is not None:
+            if existing.get("scope") != store.scope(peer):
+                raise RpcError(TASK_NOT_FOUND, "Context not found")
+            previous, previous_alias, include = await _authorized_run(
+                peer, backend, existing["latest_task"])
+            if (not include or previous_alias != alias
+                    or previous.get("conversation_id") != existing.get("conversation_id")):
+                raise RpcError(TASK_NOT_FOUND, "Context not found")
         prompt = _delegated_prompt(msg["text"])
         try:
             if existing is not None:

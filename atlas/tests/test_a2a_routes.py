@@ -481,3 +481,16 @@ async def test_dispatch_without_http(runs):
                       cancel=runs.cancel, store=A2AStore(), poll_interval=0)
     reply = await dispatch(send(), peer, backend)
     assert reply["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
+async def test_body_limit_declared_and_streamed(client_for, runs):
+    async def chunks():
+        for _ in range(3):
+            yield b" " * (a2a_routes.MAX_BODY_BYTES // 2)
+
+    async with client_for() as client:
+        declared = await client.post(
+            "/a2a", content=b" " * (a2a_routes.MAX_BODY_BYTES + 1), headers=auth())
+        streamed = await client.post("/a2a", content=chunks(), headers=auth())
+    assert declared.status_code == streamed.status_code == 413
+    assert not runs.launches

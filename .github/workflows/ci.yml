@@ -126,6 +126,35 @@ jobs:
         echo "Running e2e tests in production mode (DEBUG_MODE=false)"
         docker run --rm --workdir /app -e DEBUG_MODE=false test-image:latest bash /app/test/run_tests.sh e2e
 
+  a2a-interop:
+    # Keep the official SDK in a test-only, locked environment.
+    name: a2a-interop
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+    - name: Install locked SDK test environment
+      run: uv sync --locked --python 3.14 --group a2a-interop
+
+    - name: Qualify official A2A SDK interoperability
+      run: |
+        uv run --no-sync python -c 'from importlib.metadata import version; assert version("a2a-sdk") == "1.4.1"; import a2a'
+        uv run --no-sync python -m pytest atlas/tests/test_a2a_interop.py -q --junitxml=a2a-interop.xml
+        uv run --no-sync python -c 'import xml.etree.ElementTree as ET; cases = ET.parse("a2a-interop.xml").findall(".//testcase"); assert len(cases) >= 3 and all(c.find("skipped") is None for c in cases), "SDK interoperability tests did not all execute"'
+
+    - name: Preserve SDK interoperability results
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: a2a-interop-results
+        path: a2a-interop.xml
+        if-no-files-found: warn
+
   production-image:
     # PR validation only: build the production Dockerfile for amd64 without
     # publishing. Branch pushes publish from the `publish-image` job below,

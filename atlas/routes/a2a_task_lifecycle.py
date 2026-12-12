@@ -23,7 +23,8 @@ async def _authorized_run(peer: Peer, backend: Backend, task_id: Any):
         raise RpcError(TASK_NOT_FOUND, "Task not found")
     run = await _read_run(backend, task_id)
     if grant is not None:
-        if peer.user and run.get("user") and run["user"].lower() != peer.user.lower():
+        owner = run.get("user")
+        if not peer.user or not isinstance(owner, str) or owner.lower() != peer.user.lower():
             raise RpcError(TASK_NOT_FOUND, "Task not found")
         return run, grant["context"], True
     # Operator-granted observation: status only, no conversation text.

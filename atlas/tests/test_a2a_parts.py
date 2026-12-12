@@ -142,3 +142,9 @@ def test_parse_message_returns_prompt_and_history_summary():
 def test_parse_message_raises_content_type_for_binary():
     with pytest.raises(ContentTypeError):
         parse_message(message([{"raw": b64("x"), "mediaType": "image/png"}]))
+
+
+@pytest.mark.parametrize("media", ["", "text", "text / plain", "text/plain extra"])
+def test_invalid_media_type_is_rejected(media):
+    with pytest.raises(ValueError):
+        parse_message(message([{"raw": b64("fixture"), "mediaType": media}]))

@@ -76,7 +76,10 @@ Peers file:
   cancelled. A peer without `user`/`workspace`/`model` can only observe.
 - `contextId` values belong to each peer. A client-supplied `contextId` is
   kept as-is and maps to one ATLAS conversation for that peer. The ATLAS
-  conversation id is never exposed.
+  conversation id is never exposed. A context is bound to the peer's configured
+  user, workspace, model, compliance level and approval-pause setting at creation.
+  If that scope changes, start a new context. Persisted contexts without a
+  recorded scope (from an earlier implementation) also require a new context.
 - A retry with the same `messageId` returns the same task.
 
 Set `A2A_BLOCKING_TIMEOUT_SECONDS` a little below the peer's HTTP timeout, so a

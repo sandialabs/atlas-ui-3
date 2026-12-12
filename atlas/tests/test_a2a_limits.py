@@ -121,8 +121,18 @@ async def test_open_stream_cap(client_for, runs):
     async with client_for(_backend={"limiter": limiter, "max_streams": 1}) as client:
         limiter.stream_opened("hermes")  # one stream already open
         refused = await client.post("/a2a", json=body, headers=auth())
+        assert not runs.launches
         limiter.stream_closed("hermes")
         allowed = await client.post("/a2a", json=body, headers=auth())
     assert refused.status_code == 429 and refused.json()["error"]["code"] == -32051
     assert allowed.status_code == 200
     assert limiter.streams_open("hermes") == 0  # released when the stream ended
+
+
+async def test_stream_slot_released_after_invalid_request(client_for, runs):
+    limiter = RateLimiter(clock=Clock())
+    async with client_for(_backend={"limiter": limiter, "max_streams": 1}) as client:
+        invalid = await client.post(
+            "/a2a", json=rpc("SendStreamingMessage", {}), headers=auth())
+        assert "error" in invalid.json()
+        assert limiter.streams_open("hermes") == 0

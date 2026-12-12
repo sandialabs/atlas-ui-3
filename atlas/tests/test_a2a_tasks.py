@@ -1,6 +1,9 @@
 # ruff: noqa: F811  (fixtures are imported from test_a2a_routes)
 """A2A ListTasks and task history."""
 import hashlib
+from dataclasses import replace
+
+import pytest
 
 from atlas.routes.a2a_routes import A2AStore, parse_peers
 from atlas.tests.test_a2a_routes import (  # noqa: F401
@@ -149,3 +152,85 @@ def test_history_text_persists_and_old_state_still_loads(tmp_path):
     assert old.task(peer, "run-9") and old.meta("run-9") is None
     assert [t for t, _ in old.tasks_of(peer)] == ["run-9"]
     assert hashlib.sha256  # keep import used
+
+
+def test_scope_binding_survives_reload(tmp_path):
+    peer = parse_peers(PEERS_DOC)[0]
+    state = str(tmp_path / "state.json")
+    store = A2AStore(path=state)
+    store.record(peer, task_id="fixture-run", alias="fixture-context",
+                 conversation_id="fixture-conversation", message_id="fixture-message")
+    reopened = A2AStore(path=state)
+    grant = reopened.context(peer, "fixture-context")
+    assert grant["scope"] == reopened.scope(peer)
+    for changed in (
+        replace(peer, workspace="Another workspace"),
+        replace(peer, model="another-model"),
+        replace(peer, compliance_level="another-level"),
+        replace(peer, allow_approval_pause=not peer.allow_approval_pause),
+        replace(peer, user="another@example.com"),
+    ):
+        assert reopened.scope(changed) != grant["scope"]
+
+
+def test_state_reload_retries_after_read_failure(tmp_path):
+    peer = parse_peers(PEERS_DOC)[0]
+    path = tmp_path / "state.json"
+    store = A2AStore(path=str(path))
+    store.record(peer, task_id="fixture-run", alias="fixture-context",
+                 conversation_id="fixture-conversation", message_id="fixture-message")
+    original = path.read_bytes()
+    path.write_text("{")
+    reopened = A2AStore(path=str(path))
+    with pytest.raises(ValueError):
+        reopened.task(peer, "fixture-run")
+    assert not reopened.loaded
+    assert reopened.tasks == {}
+    path.write_bytes(original)
+    assert reopened.task(peer, "fixture-run") is not None
+    assert reopened.loaded
+
+
+async def test_filtered_listing_complete_across_pages(client_for, runs, tmp_path):
+    peer = parse_peers(PEERS_DOC)[0]
+    path = str(tmp_path / "large-state.json")
+    store = A2AStore()
+    for i in range(510):
+        task_id = runs._new(peer.user)["run_id"]
+        store.record(peer, task_id=task_id, alias=f"c{i}",
+                     conversation_id=f"conv-{i+1}", message_id=f"m{i}")
+    store.path = path
+    store._save()
+    async with client_for(a2a_state_file=path) as client:
+        first = (await ask(client, "ListTasks", {
+            "status": "TASK_STATE_COMPLETED", "pageSize": 100}))["result"]
+        assert first["totalSize"] == 510
+        page = first
+        seen = [task["id"] for task in page["tasks"]]
+        while page["nextPageToken"]:
+            page = (await ask(client, "ListTasks", {
+                "status": "TASK_STATE_COMPLETED", "pageSize": 100,
+                "pageToken": page["nextPageToken"]}))["result"]
+            assert page["totalSize"] == 510
+            seen.extend(task["id"] for task in page["tasks"])
+    assert len(seen) == len(set(seen)) == 510
+    assert seen[-1] == "run-1"
+
+
+async def test_list_tasks_requires_owner_metadata(client_for, runs):
+    async with client_for() as client:
+        ids = await three_tasks(client)
+        runs.runs[ids[1]].pop("user")
+        result = (await ask(client, "ListTasks", {}))["result"]
+    assert result["totalSize"] == 2
+    assert [task["id"] for task in result["tasks"]] == [ids[2], ids[0]]
+
+
+def test_state_load_validates_nested_records(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text('{"tasks":{"fixture":{}},"contexts":{},"messages":{}}')
+    store = A2AStore(path=str(path))
+    with pytest.raises(ValueError):
+        store.tasks_of(parse_peers(PEERS_DOC)[0])
+    assert not store.loaded
+    assert store.tasks == {}

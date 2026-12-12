@@ -65,6 +65,20 @@ from atlas.routes.a2a_task_admission import A2A_TASK_PREAMBLE as A2A_TASK_PREAMB
 
 logger = logging.getLogger(__name__)
 
+class _ReservedStreamResponse(StreamingResponse):
+    """Release the admission slot even if ASGI disconnects before iteration."""
+
+    def __init__(self, *args, release: Callable[[], None], **kwargs):
+        super().__init__(*args, **kwargs)
+        self._release = release
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release()
+
+
 MAX_BODY_BYTES = 256 * 1024
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -312,9 +326,21 @@ async def a2a_rpc(
         peer.name, "all", _limit(peer.rate_limit_per_minute, backend.rate_limit_per_minute))
     if wait:
         return _rate_limited(wait)
-    body = await request.body()
-    if len(body) > MAX_BODY_BYTES:
-        return _json(413, {"detail": "Request too large"})
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            length = int(declared)
+        except ValueError:
+            return _json(400, {"detail": "Invalid Content-Length"})
+        if length < 0:
+            return _json(400, {"detail": "Invalid Content-Length"})
+        if length > MAX_BODY_BYTES:
+            return _json(413, {"detail": "Request too large"})
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_BODY_BYTES:
+            return _json(413, {"detail": "Request too large"})
+        body.extend(chunk)
     try:
         payload = json.loads(body)
     except (ValueError, UnicodeDecodeError):
@@ -329,14 +355,24 @@ async def a2a_rpc(
         wait = backend.limiter.check(peer.name, "launch", backend.launch_limit_per_minute)
         if wait:
             return _rate_limited(wait, payload.get("id"))
-    reply = await dispatch(payload, peer, backend)
-    if isinstance(reply, StreamReply):
+    method = canonical_method(payload.get("method")) if isinstance(payload, dict) else None
+    reserved = method in ("SendStreamingMessage", "SubscribeToTask")
+    if reserved:
         cap = _limit(peer.max_streams, backend.max_streams)
         if cap and backend.limiter.streams_open(peer.name) >= cap:
             return _rate_limited(5, payload.get("id"), "Too many open streams")
-        return StreamingResponse(
-            sse_stream(reply, lambda: backend.limiter.stream_opened(peer.name),
-                       lambda: backend.limiter.stream_closed(peer.name)),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
-    return JSONResponse(reply, media_type="application/a2a+json")
+        backend.limiter.stream_opened(peer.name)
+    transferred = False
+    try:
+        reply = await dispatch(payload, peer, backend)
+        if isinstance(reply, StreamReply):
+            response = _ReservedStreamResponse(
+                sse_stream(reply), release=lambda: backend.limiter.stream_closed(peer.name),
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+            transferred = True
+            return response
+        return JSONResponse(reply, media_type="application/a2a+json")
+    finally:
+        if reserved and not transferred:
+            backend.limiter.stream_closed(peer.name)

@@ -42,17 +42,46 @@ class A2AStore:
     def _load(self) -> None:
         if self.loaded:
             return
+        if self.path:
+            try:
+                with open(self.path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except FileNotFoundError:
+                self.loaded = True
+                return
+            if not isinstance(data, dict):
+                raise ValueError("Invalid A2A state")
+            fields = {}
+            for key in ("tasks", "contexts", "messages", "texts", "push"):
+                value = data.get(key, {})
+                if not isinstance(value, dict):
+                    raise ValueError("Invalid A2A state field: " + key)
+                if any(not isinstance(entry, str if key == "messages" else dict)
+                       for entry in value.values()):
+                    raise ValueError("Invalid A2A state entry: " + key)
+                fields[key] = value
+            required = {
+                "tasks": ("peer", "context"),
+                "contexts": ("conversation_id", "latest_task"),
+                "texts": ("message_id", "text"),
+            }
+            for key, names in required.items():
+                if any(not all(isinstance(entry.get(name), str) for name in names)
+                       for entry in fields[key].values()):
+                    raise ValueError("Invalid A2A state record: " + key)
+            if any(not isinstance(config, dict)
+                   for configs in fields["push"].values() for config in configs.values()):
+                raise ValueError("Invalid A2A push configuration")
+            self.tasks = fields["tasks"]
+            self.contexts = fields["contexts"]
+            self.messages = fields["messages"]
+            self.texts = fields["texts"]
+            self.push = fields["push"]
         self.loaded = True
-        if self.path and os.path.exists(self.path):
-            with open(self.path, encoding="utf-8") as handle:
-                data = json.load(handle)
-            self.tasks = dict(data.get("tasks") or {})
-            self.contexts = dict(data.get("contexts") or {})
-            self.messages = dict(data.get("messages") or {})
-            self.texts = dict(data.get("texts") or {})
-            self.push = dict(data.get("push") or {})
 
     def _save(self) -> None:
+        if not self.loaded:
+            raise RuntimeError("A2A state has not been loaded")
         if not self.path:
             return
         directory = os.path.dirname(self.path) or "."
@@ -74,6 +103,12 @@ class A2AStore:
         self._load()
         grant = self.tasks.get(task_id)
         return grant if grant and grant.get("peer") == peer.name else None
+
+    @staticmethod
+    def scope(peer: Peer) -> str:
+        return json.dumps([peer.name, peer.user.lower(), peer.workspace, peer.model,
+                           peer.compliance_level, peer.allow_approval_pause],
+                          separators=(",", ":"))
 
     def context(self, peer: Peer, alias: str) -> Optional[dict[str, str]]:
         self._load()
@@ -119,7 +154,8 @@ class A2AStore:
             self.texts[task_id] = {"message_id": message_id, "text": text}
         self.tasks[task_id] = {"peer": peer.name, "context": alias}
         self.contexts[self._key(peer.name, alias)] = {
-            "conversation_id": conversation_id, "latest_task": task_id}
+            "conversation_id": conversation_id, "latest_task": task_id,
+            "scope": self.scope(peer)}
         self.messages[self._key(peer.name, message_id)] = task_id
         self._save()
 

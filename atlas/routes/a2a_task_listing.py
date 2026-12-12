@@ -5,15 +5,16 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
-from atlas.routes.a2a_backend import Backend, _project, _read_run
+from atlas.routes.a2a_backend import Backend, _project
 from atlas.routes.a2a_protocol import project_status
 from atlas.routes.a2a_rpc_errors import INVALID_PARAMS, TASK_NOT_FOUND, RpcError
+from atlas.routes.a2a_task_lifecycle import _authorized_run
 
 if TYPE_CHECKING:
     from atlas.routes.a2a_routes import Peer
 
 
-LIST_DEFAULT_PAGE, LIST_MAX_PAGE, LIST_MAX_SCAN = 50, 100, 500
+LIST_DEFAULT_PAGE, LIST_MAX_PAGE = 50, 100
 _TASK_STATES = frozenset({
     "TASK_STATE_UNSPECIFIED", "TASK_STATE_SUBMITTED", "TASK_STATE_WORKING",
     "TASK_STATE_INPUT_REQUIRED", "TASK_STATE_COMPLETED", "TASK_STATE_FAILED",
@@ -57,7 +58,7 @@ async def _list_tasks(params: Any, peer: Peer, backend: Backend) -> dict:
     if context is not None and not isinstance(context, str):
         raise RpcError(INVALID_PARAMS, "Invalid contextId")
     status = params.get("status") or None
-    if status is not None and status not in _TASK_STATES:
+    if status is not None and (not isinstance(status, str) or status not in _TASK_STATES):
         raise RpcError(INVALID_PARAMS, "Invalid status")
     if status == "TASK_STATE_UNSPECIFIED":
         status = None
@@ -81,7 +82,8 @@ async def _list_tasks(params: Any, peer: Peer, backend: Backend) -> dict:
 
     async def fetch(task_id: str) -> Optional[Mapping[str, Any]]:
         try:
-            return await _read_run(backend, task_id)
+            run, _, include = await _authorized_run(peer, backend, task_id)
+            return run if include else None
         except RpcError as exc:
             if exc.code == TASK_NOT_FOUND:
                 return None  # reaped from the runs layer
@@ -96,24 +98,17 @@ async def _list_tasks(params: Any, peer: Peer, backend: Backend) -> dict:
 
     selected: list[tuple[str, Mapping[str, Any]]] = []
     next_token = ""
-    if run_filter:
-        found = []
-        for task_id in candidates[:LIST_MAX_SCAN]:
-            run = await fetch(task_id)
-            if run is not None and matches(run):
-                found.append((task_id, run))
-        total = len(found)
-        selected = found[offset:offset + size]
-        if offset + size < total:
-            next_token = f"o{offset + size}"
-    else:
-        total = len(candidates)
-        for task_id in candidates[offset:offset + size]:
-            run = await fetch(task_id)
-            if run is not None:
-                selected.append((task_id, run))
-        if offset + size < total:
-            next_token = f"o{offset + size}"
+    # Count only current, authorized tasks; retain at most one page in memory.
+    total = 0
+    for task_id in candidates:
+        run = await fetch(task_id)
+        if run is None or (run_filter and not matches(run)):
+            continue
+        if offset <= total < offset + size:
+            selected.append((task_id, run))
+        total += 1
+    if offset + size < total:
+        next_token = f"o{offset + size}"
     tasks = []
     for task_id, run in selected:
         grant = backend.store.tasks[task_id]
