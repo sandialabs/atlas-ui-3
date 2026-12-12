@@ -108,6 +108,7 @@ def run_server(args: argparse.Namespace) -> int:
     validate_debug_configuration(config_manager.app_settings, host)
     print(f"Starting Atlas server on {host}:{port}")
     ws_keepalive_interval = config_manager.app_settings.websocket_keepalive_interval_seconds
+    ws_keepalive_timeout = config_manager.app_settings.websocket_keepalive_timeout_seconds
 
     if args.reload:
         print("Warning: --reload is enabled. This is not recommended for production.")
@@ -118,7 +119,7 @@ def run_server(args: argparse.Namespace) -> int:
             reload=True,
             workers=1,  # reload doesn't support multiple workers
             ws_ping_interval=ws_keepalive_interval,
-            ws_ping_timeout=ws_keepalive_interval,
+            ws_ping_timeout=ws_keepalive_timeout,
         )
     else:
         uvicorn.run(
@@ -127,7 +128,7 @@ def run_server(args: argparse.Namespace) -> int:
             port=port,
             workers=args.workers,
             ws_ping_interval=ws_keepalive_interval,
-            ws_ping_timeout=ws_keepalive_interval,
+            ws_ping_timeout=ws_keepalive_timeout,
         )
 
     return 0

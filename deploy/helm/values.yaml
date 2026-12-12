@@ -558,7 +558,10 @@ env:
   # Libraries that write to $HOME must not depend on the image's UID (OpenShift
   # runs the container under an arbitrary UID).
   HOME: "/tmp"
-  WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS: "30"
+  # Ping open WebSockets every 15s (keeps proxies from idling them out); close
+  # one whose pong is missing after 120s.
+  WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS: "15"
+  WEBSOCKET_KEEPALIVE_TIMEOUT_SECONDS: "120"
   BANNER_ENABLED: "true"
 
   # --- Authentication and authorization (docs/admin/authentication.md) --------
