@@ -89,8 +89,12 @@ for F in deploy/helm/values.yaml deploy/kubernetes/base/api.env .env.example; do
 done
 
 print_header "6. Unit tests"
-(cd atlas && python -m pytest -q tests/test_websocket_keepalive_settings.py tests/test_startup_security.py tests/test_helm_chart_sync.py 2>&1 | tail -3)
-print_result "${PIPESTATUS[0]}" "keepalive, startup and helm sync tests"
+PYTEST_LOG="$(mktemp)"
+(cd atlas && python -m pytest -q tests/test_websocket_keepalive_settings.py tests/test_startup_security.py tests/test_helm_chart_sync.py >"$PYTEST_LOG" 2>&1)
+RC=$?
+tail -3 "$PYTEST_LOG"
+rm -f "$PYTEST_LOG"
+print_result "$RC" "keepalive, startup and helm sync tests"
 
 echo ""
 echo "Passed: $PASSED  Failed: $FAILED"
