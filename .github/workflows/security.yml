@@ -342,6 +342,13 @@ jobs:
           ERRORS=$((ERRORS + 1))
         }
 
+        # Treat scanner-provided values as text, not Markdown or table syntax.
+        # Encode punctuation and normalize control characters before interpolation.
+        CELL_FILTER='def cell: tostring | explode | map(
+          if . < 32 or . == 127 then " "
+          elif (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122) or . == 32
+          then ([.] | implode)
+          else "&#" + tostring + ";" end) | join("");'
         echo "# Security Scan Summary" > security-summary.md
         echo "" >> security-summary.md
 
@@ -362,7 +369,14 @@ jobs:
         REPORT="dependency-scan-reports/pip-audit-report.json"
         if [ ! -s "$REPORT" ]; then
           report_error "Python dependency audit report unavailable"
-        elif ! jq -e '.dependencies | type == "array" and length > 0 and all(.[]; (.vulns | type) == "array")' "$REPORT" > /dev/null 2>&1; then
+        elif ! jq -e '
+          .dependencies | type == "array" and length > 0 and all(.[];
+            type == "object" and (.name | type) == "string"
+            and (.version | type) == "string" and (.skip_reason | not)
+            and (.vulns | type) == "array" and all(.vulns[];
+              type == "object" and (.id | type) == "string"
+              and (.fix_versions | type) == "array"
+              and all(.fix_versions[]; type == "string")))' "$REPORT" > /dev/null 2>&1; then
           report_error "Python dependency audit report is not valid pip-audit JSON"
         else
           VULN_COUNT=$(jq '[.dependencies[].vulns[]] | length' "$REPORT")
@@ -371,7 +385,7 @@ jobs:
             echo "" >> security-summary.md
             echo "| Package | Installed | Advisory | Fix Versions |" >> security-summary.md
             echo "|---------|-----------|----------|--------------|" >> security-summary.md
-            jq -r '.dependencies[] | . as $dep | .vulns[] | "| \($dep.name) | \($dep.version) | \(.id) | \(.fix_versions | join(", ")) |"' "$REPORT" >> security-summary.md
+            jq -r "$CELL_FILTER"'.dependencies[] | . as $dep | .vulns[] | "| \($dep.name | cell) | \($dep.version | cell) | \(.id | cell) | \(.fix_versions | join(", ") | cell) |"' "$REPORT" >> security-summary.md
           else
             echo "No known vulnerabilities found." >> security-summary.md
           fi
@@ -388,7 +402,13 @@ jobs:
         # shellcheck disable=SC2016  # $v is a jq variable, not a shell one
         NPM_COUNTS_FILTER='.metadata.vulnerabilities as $v
           | if (.vulnerabilities | type) == "object"
-              and all(["info", "low", "moderate", "high", "critical"][]; ($v[.] | type) == "number")
+              and all(["info", "low", "moderate", "high", "critical"][];
+                ($v[.] | type) == "number" and ($v[.] >= 0) and ($v[.] == ($v[.] | floor)))
+              and all(.vulnerabilities[];
+                type == "object" and (.severity | type) == "string"
+                and (.via | type) == "array" and all(.via[];
+                  type == "string" or (type == "object" and (.name | type) == "string"))
+                and ((.fixAvailable | type) == "boolean" or (.fixAvailable | type) == "object"))
             then [($v.info + $v.low + $v.moderate + $v.high + $v.critical), $v.critical, $v.high, $v.moderate, $v.low, $v.info] | @tsv
             else error("incomplete npm audit report") end'
         if [ ! -s "$REPORT" ]; then
@@ -404,7 +424,7 @@ jobs:
             echo "| Package | Severity | Via | Fix Available |" >> security-summary.md
             echo "|---------|----------|----|---------------|" >> security-summary.md
             # limit() rather than `| head`, which would SIGPIPE jq under pipefail.
-            jq -r 'limit(20; .vulnerabilities | to_entries[]) | "| \(.key) | \(.value.severity // "?") | \(.value.via | if type == "array" then [.[] | if type == "string" then . else .name // "?" end] | join(", ") else "?" end) | \(if .value.fixAvailable then "Yes" else "No" end) |"' "$REPORT" >> security-summary.md
+            jq -r "$CELL_FILTER"'limit(20; .vulnerabilities | to_entries[]) | "| \(.key | cell) | \(.value.severity | cell) | \(.value.via | [.[] | if type == "string" then . else .name end] | join(", ") | cell) | \(if .value.fixAvailable then "Yes" else "No" end) |"' "$REPORT" >> security-summary.md
           else
             echo "No vulnerabilities found." >> security-summary.md
           fi
@@ -416,7 +436,15 @@ jobs:
         REPORT="sast-reports/bandit-report.json"
         if [ ! -s "$REPORT" ]; then
           report_error "Bandit SAST report unavailable"
-        elif ! jq -e '.results | type == "array"' "$REPORT" > /dev/null 2>&1; then
+        elif ! jq -e '
+          (.errors | type) == "array" and (.errors | length) == 0
+          and (.results | type) == "array" and all(.results[];
+            type == "object"
+            and (.issue_severity | IN("HIGH", "MEDIUM", "LOW"))
+            and (.issue_confidence | IN("HIGH", "MEDIUM", "LOW", "UNDEFINED"))
+            and (.filename | type) == "string"
+            and (.line_number | type) == "number"
+            and (.issue_text | type) == "string")' "$REPORT" > /dev/null 2>&1; then
           report_error "Bandit SAST report is not valid Bandit JSON"
         else
           ISSUE_COUNT=$(jq '.results | length' "$REPORT")
@@ -432,7 +460,7 @@ jobs:
               echo "" >> security-summary.md
               echo "| Severity | Confidence | File | Line | Issue |" >> security-summary.md
               echo "|----------|------------|------|------|-------|" >> security-summary.md
-              jq -r 'limit(30; .results[] | select(.issue_severity == "HIGH" or .issue_severity == "MEDIUM")) | "| \(.issue_severity) | \(.issue_confidence) | \(.filename | split("/") | .[-2:] | join("/")) | \(.line_number) | \(.issue_text[0:80]) |"' "$REPORT" >> security-summary.md
+              jq -r "$CELL_FILTER"'limit(30; .results[] | select(.issue_severity == "HIGH" or .issue_severity == "MEDIUM")) | "| \(.issue_severity | cell) | \(.issue_confidence | cell) | \(.filename | split("/") | .[-2:] | join("/") | cell) | \(.line_number | cell) | \(.issue_text[0:80] | cell) |"' "$REPORT" >> security-summary.md
             fi
           else
             echo "No security issues found." >> security-summary.md
