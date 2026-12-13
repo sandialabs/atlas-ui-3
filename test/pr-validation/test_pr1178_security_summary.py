@@ -269,8 +269,15 @@ const assert = require('assert');
   assert.ok(!short.includes('truncated to fit'));
 
   const marker = '<!-- security-scan-summary -->';
+  const actionsPoster = { login: 'github-actions[bot]', id: 41898282, type: 'Bot' };
   function owned(id, login, type, text) {
     return { id, body: marker + '\n' + text, user: { login, id: id + 100, type } };
+  }
+  function asActions(issues) {
+    return {
+      users: { getAuthenticated: async () => ({ data: actionsPoster }) },
+      issues,
+    };
   }
   function userComment(id, login, text) {
     return owned(id, login, 'User', text);
@@ -300,13 +307,13 @@ const assert = require('assert');
       userComment(4, 'alice', 'user copy of the marker'),
       owned(9, 'github-actions[bot]', 'Bot', 'old result'),
     ],
-    rest: { issues: {
+    rest: asActions({
       updateComment: async (args) => {
         if (args.body.includes('TOO-BIG')) throw new Error('body is too long');
         calls.push(args);
       },
       createComment: async () => { throw new Error('should update the existing comment'); },
-    } },
+    }),
   }, 'TOO-BIG');
   assert.ok(replaced.caught);
   assert.match(String(replaced.caught), /replaced with a short notice/);
@@ -322,29 +329,54 @@ const assert = require('assert');
   const created = [];
   const onlyUser = await runComment('user marker comment is not updated', {
     paginate: async () => [userComment(4, 'alice', 'user copy of the marker')],
-    rest: { issues: {
+    rest: asActions({
       updateComment: async (args) => { skipped.push(args.comment_id); },
       createComment: async (args) => { created.push(args); },
-    } },
+    }),
   }, 'fresh summary');
   assert.equal(onlyUser.caught, null);
   assert.deepEqual(skipped, []);
   assert.equal(created.length, 1);
   assert.ok(created[0].body.includes('fresh summary'));
 
-  const botIds = [];
-  const botPicked = await runComment('bot author selected ahead of a user comment', {
+  const foreignIds = [];
+  const foreignCreated = [];
+  const foreignBot = await runComment('foreign bot marker comment is ignored', {
     paginate: async () => [
       userComment(4, 'alice', 'user copy of the marker'),
-      owned(3, 'my-app[bot]', 'Bot', 'app result'),
+      owned(3, 'other[bot]', 'Bot', 'foreign result'),
     ],
-    rest: { issues: {
-      updateComment: async (args) => { botIds.push(args.comment_id); },
-      createComment: async () => { throw new Error('should update the bot comment'); },
-    } },
-  }, 'app summary');
-  assert.equal(botPicked.caught, null);
-  assert.deepEqual(botIds, [3]);
+    rest: asActions({
+      updateComment: async (args) => { foreignIds.push(args.comment_id); },
+      createComment: async (args) => { foreignCreated.push(args); },
+    }),
+  }, 'our summary');
+  assert.equal(foreignBot.caught, null);
+  assert.deepEqual(foreignIds, []);
+  assert.equal(foreignCreated.length, 1);
+  assert.ok(foreignCreated[0].body.includes('our summary'));
+  assert.ok(!foreignCreated[0].body.includes('foreign result'));
+
+  const fallbackTargets = [];
+  const foreignFallback = await runComment('foreign bot is not the fallback target', {
+    paginate: async () => [
+      owned(3, 'other[bot]', 'Bot', 'foreign result'),
+    ],
+    rest: asActions({
+      updateComment: async () => { throw new Error('should not update a foreign comment'); },
+      createComment: async (args) => {
+        fallbackTargets.push(args.body);
+        if (!args.body.includes('could not be posted')) throw new Error('primary create failed');
+      },
+    }),
+  }, 'real summary');
+  assert.ok(foreignFallback.caught);
+  assert.match(String(foreignFallback.caught), /replaced with a short notice/);
+  assert.equal(fallbackTargets.length, 2);
+  assert.ok(fallbackTargets[0].includes('real summary'));
+  assert.ok(fallbackTargets[1].includes('could not be posted'));
+  assert.ok(!fallbackTargets[1].includes('foreign result'));
+  assert.ok(foreignFallback.failed.includes('replaced with a short notice'));
 
   const posterIds = [];
   const poster = await runComment('posting identity preferred over another bot', {
@@ -365,36 +397,42 @@ const assert = require('assert');
   assert.deepEqual(posterIds, [8]);
 
   const actionsIds = [];
-  const actionsBot = await runComment('github-actions bot preferred over another bot', {
+  const actionsBot = await runComment('owned actions comment updated, foreign bot ignored', {
     paginate: async () => [
       owned(3, 'other[bot]', 'Bot', 'other bot'),
       userComment(4, 'alice', 'user copy of the marker'),
       owned(9, 'github-actions[bot]', 'Bot', 'old result'),
     ],
-    rest: { issues: {
+    rest: asActions({
       updateComment: async (args) => { actionsIds.push(args.comment_id); },
       createComment: async () => { throw new Error('should update the actions bot comment'); },
-    } },
+    }),
   }, 'actions summary');
   assert.equal(actionsBot.caught, null);
   assert.deepEqual(actionsIds, [9]);
 
-  const fallbackIds = [];
-  const lookupFailed = await runComment('authenticated lookup failure still updates the bot comment', {
+  const lookupUpdates = [];
+  const lookupCreates = [];
+  const lookupFailed = await runComment('authenticated lookup failure does not update another comment', {
     paginate: async () => [
       userComment(4, 'alice', 'user copy of the marker'),
+      owned(3, 'other[bot]', 'Bot', 'foreign result'),
       owned(9, 'github-actions[bot]', 'Bot', 'old result'),
     ],
     rest: {
       users: { getAuthenticated: async () => { throw new Error('unauthorized'); } },
       issues: {
-        updateComment: async (args) => { fallbackIds.push(args.comment_id); },
-        createComment: async () => { throw new Error('should update the actions bot comment'); },
+        updateComment: async (args) => { lookupUpdates.push(args.comment_id); },
+        createComment: async (args) => { lookupCreates.push(args); },
       },
     },
   }, 'after lookup failure');
   assert.equal(lookupFailed.caught, null);
-  assert.deepEqual(fallbackIds, [9]);
+  assert.deepEqual(lookupUpdates, []);
+  assert.equal(lookupCreates.length, 1);
+  assert.ok(lookupCreates[0].body.includes('after lookup failure'));
+  assert.ok(!lookupCreates[0].body.includes('foreign result'));
+  assert.ok(!lookupCreates[0].body.includes('old result'));
   assert.ok(lookupFailed.warnings.some(message => message.includes('Could not resolve')));
   assert.equal(lookupFailed.failed, '');
 
@@ -404,13 +442,13 @@ const assert = require('assert');
       userComment(4, 'alice', 'user copy of the marker'),
       owned(9, 'github-actions[bot]', 'Bot', 'old result'),
     ],
-    rest: { issues: {
+    rest: asActions({
       updateComment: async (args) => {
         replacedIds.push(args.comment_id);
         throw new Error('api down');
       },
       createComment: async () => { throw new Error('should not create when an owned comment exists'); },
-    } },
+    }),
   }, 'will fail');
   assert.ok(cannotReplace.caught);
   assert.match(String(cannotReplace.caught), /could not be replaced/);
@@ -456,7 +494,13 @@ for job_name in ("dependency-scan", "sast-scan", "secrets-scan", "container-scan
 assert checkouts("secrets-scan")[0]["with"]["fetch-depth"] == 0
 trufflehog = next(step for step in workflow["jobs"]["secrets-scan"]["steps"]
                   if str(step.get("uses", "")).startswith("trufflesecurity/trufflehog@"))
-assert trufflehog["with"]["version"] == "3.100.1"
+assert trufflehog["with"]["version"] == (
+    "3.100.1@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452"
+)
+assert re.fullmatch(r"3\.100\.1@sha256:[0-9a-f]{64}", trufflehog["with"]["version"])
+trivy = next(step for step in workflow["jobs"]["container-scan"]["steps"]
+             if str(step.get("uses", "")).startswith("aquasecurity/trivy-action@"))
+assert trivy["with"]["version"] == "v0.70.0"
 scout = next(step for step in workflow["jobs"]["container-scan"]["steps"]
              if str(step.get("uses", "")).startswith("docker/scout-action@"))
 assert scout["with"]["write-comment"] is False
@@ -474,8 +518,36 @@ assert summary_perms["contents"] == "read"
 assert "security-events" not in summary_perms
 bandit_install = next(step for step in workflow["jobs"]["sast-scan"]["steps"]
                       if step.get("name") == "Install Bandit")
-assert bandit_install["env"]["BANDIT_VERSION"] == "1.9.4"
-assert 'bandit[toml]==${BANDIT_VERSION}' in bandit_install["run"]
+assert "env" not in bandit_install
+assert bandit_install["run"].strip() == (
+    "pip install --require-hashes -r .github/security/bandit-requirements.txt"
+)
+bandit_req = (ROOT / ".github/security/bandit-requirements.txt").read_text(encoding="utf-8")
+locked = []
+current = None
+hashes = []
+for line in bandit_req.splitlines():
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        continue
+    if stripped.startswith("--hash="):
+        hashes.append(stripped.rstrip("\\").strip())
+        continue
+    if current is not None:
+        locked.append((current, hashes))
+    current = stripped.rstrip("\\").strip()
+    hashes = []
+if current is not None:
+    locked.append((current, hashes))
+names = [name for name, _hashes in locked]
+assert "bandit[toml]==1.9.4" in names
+assert any(name.startswith("pyyaml==") for name in names)
+assert any(name.startswith("stevedore==") for name in names)
+assert any(name.startswith("rich==") for name in names)
+assert len(locked) > 1
+for name, pkg_hashes in locked:
+    assert pkg_hashes, name
+    assert all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", item) for item in pkg_hashes), name
 for step in workflow["jobs"].values():
     for action_step in step["steps"]:
         uses = str(action_step.get("uses", ""))

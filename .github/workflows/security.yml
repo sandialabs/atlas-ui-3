@@ -249,11 +249,11 @@ jobs:
       with:
         python-version: '3.11'
 
-    # Bandit for Python SAST
+    # Bandit for Python SAST. bandit[toml]==1.9.4 and its dependencies are
+    # hash-locked for the workflow's Python 3.11; --require-hashes refuses
+    # a package that is not pinned in that file.
     - name: Install Bandit
-      env:
-        BANDIT_VERSION: "1.9.4"
-      run: pip install "bandit[toml]==${BANDIT_VERSION}"
+      run: pip install --require-hashes -r .github/security/bandit-requirements.txt
 
     - name: Run Bandit Python SAST
       run: |
@@ -319,13 +319,15 @@ jobs:
         fetch-depth: 0
         persist-credentials: false
 
-    # TruffleHog for secrets scanning. The action default image tag is
-    # "latest"; GHCR publishes the release without the leading "v".
+    # TruffleHog for secrets scanning. The action runs
+    # ghcr.io/trufflesecurity/trufflehog:${version}. Pin tag@digest so the
+    # mutable 3.100.1 tag cannot move the image. GHCR publishes the release
+    # without the leading "v".
     - name: TruffleHog OSS
       uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
       with:
         path: ./
-        version: "3.100.1"
+        version: "3.100.1@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452"
         extra_args: --debug --only-verified
 
     # GitLeaks for additional secret detection (requires GITLEAKS_LICENSE)
@@ -351,13 +353,15 @@ jobs:
       run: |
         docker build -t security-scan:latest .
 
-    # Trivy for container vulnerability scanning
+    # Trivy for container vulnerability scanning. The action's own default
+    # CLI is not a pin in this workflow; set the version it installs.
     - name: Run Trivy vulnerability scanner
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
         image-ref: 'security-scan:latest'
         format: 'sarif'
         output: 'trivy-results.sarif'
+        version: 'v0.70.0'
 
     - name: Upload Trivy scan results to GitHub Security tab
       uses: github/codeql-action/upload-sarif@v3
@@ -650,11 +654,12 @@ jobs:
     # GITHUB_TOKEN, so the API call returns 403 "Resource not accessible by
     # integration"; the summary is still uploaded as an artifact. The posted
     # body stays under GitHub's 65536-character comment limit. If the post
-    # fails, the previous result comment is replaced with a short notice and
+    # fails, the previous owned comment is replaced with a short notice and
     # the step fails, so an old result is not left in place. A comment is
-    # updated only when this workflow owns it (github-actions[bot], another
-    # Bot author, or the identity that is authenticated to post). A user
-    # comment that contains the marker is left alone.
+    # updated only when its author is the identity authenticated to post
+    # (the workflow token, typically github-actions[bot]) and the body
+    # contains the marker. Another bot's comment is left alone. When no
+    # owned comment exists, a new one is created.
     - name: Comment PR with Security Summary
       if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -677,21 +682,17 @@ jobs:
             const bounded = header + cut + note;
             return bounded.length <= limit ? bounded : bounded.slice(0, limit);
           }
-          // Higher rank wins. A person who pasted the marker is 0, so their
-          // comment is never selected. The authenticated poster outranks the
-          // default Actions bot, which outranks any other Bot author.
-          function workflowCommentRank(user, poster) {
-            if (!user || typeof user !== 'object') return 0;
+          // Owned means the comment author is the identity authenticated to
+          // post. Another bot is not that identity, even when its comment
+          // contains the marker.
+          function commentOwnedByPoster(user, poster) {
+            if (!poster || typeof poster !== 'object') return false;
+            if (!user || typeof user !== 'object') return false;
             const login = typeof user.login === 'string' ? user.login : '';
-            let rank = 0;
-            if (user.type === 'Bot') rank = 1;
-            if (login === 'github-actions[bot]') rank = 2;
-            if (poster && typeof poster === 'object') {
-              const sameLogin = typeof poster.login === 'string' && poster.login !== '' && login === poster.login;
-              const sameId = poster.id != null && user.id != null && String(user.id) === String(poster.id);
-              if (sameLogin || sameId) rank = 3;
-            }
-            return rank;
+            const posterLogin = typeof poster.login === 'string' ? poster.login : '';
+            const sameLogin = posterLogin !== '' && login === posterLogin;
+            const sameId = poster.id != null && user.id != null && String(user.id) === String(poster.id);
+            return sameLogin || sameId;
           }
           async function resolveWorkflowPoster(deps) {
             const rest = deps.github && deps.github.rest;
@@ -723,14 +724,11 @@ jobs:
             });
             const poster = await resolveWorkflowPoster(deps);
             let existing = null;
-            let best = 0;
             for (const comment of comments) {
               if (!comment || !comment.body || !comment.body.includes(marker)) continue;
-              const rank = workflowCommentRank(comment.user, poster);
-              if (rank > best) {
-                best = rank;
-                existing = comment;
-              }
+              if (!commentOwnedByPoster(comment.user, poster)) continue;
+              existing = comment;
+              break;
             }
             async function upsert(text) {
               if (existing) {

@@ -1,0 +1,5 @@
+# Source for bandit-requirements.txt. The security workflow installs that
+# hash-locked file with pip install --require-hashes on Python 3.11.
+# Regenerate from this directory:
+#   pip-compile --generate-hashes --no-strip-extras --output-file=bandit-requirements.txt bandit.in
+bandit[toml]==1.9.4
