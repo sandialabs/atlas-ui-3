@@ -100,16 +100,37 @@ jobs:
         fi
         python - <<'PY'
         import json
-        with open("npm-audit-report.json", encoding="utf-8") as report:
-            data = json.load(report)
-        counts = data.get("metadata", {}).get("vulnerabilities")
+        from pathlib import Path
+
+        # Exactly one JSON value. A whitespace-only file is not a document,
+        # and a second value is trailing data. Bucket totals count advisories,
+        # so they need not equal the map length, but a zero total with
+        # packages (or a positive total with none) is an incomplete report.
+        raw = Path("npm-audit-report.json").read_text(encoding="utf-8")
+        try:
+            data, end = json.JSONDecoder().raw_decode(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(
+                f"npm audit report is not a single JSON document: {exc}"
+            ) from exc
+        if raw[end:].strip() or not isinstance(data, dict):
+            raise SystemExit("npm audit report is not a single JSON document")
+        vulns = data.get("vulnerabilities")
+        metadata = data.get("metadata")
+        counts = metadata.get("vulnerabilities") if isinstance(metadata, dict) else None
         buckets = ("info", "low", "moderate", "high", "critical")
-        if not isinstance(data.get("vulnerabilities"), dict):
+        if not isinstance(vulns, dict):
             raise SystemExit("npm audit report missing vulnerabilities map")
-        if not isinstance(counts, dict) or not all(
-            isinstance(counts.get(b), int) for b in buckets
+        if not isinstance(counts, dict) or any(
+            type(counts.get(bucket)) is not int or counts[bucket] < 0
+            for bucket in buckets
         ):
             raise SystemExit("npm audit report missing vulnerability metadata")
+        total = sum(counts[bucket] for bucket in buckets)
+        if (total == 0) != (len(vulns) == 0):
+            raise SystemExit(
+                "npm audit severity counts do not match the vulnerabilities map"
+            )
         print("npm audit report validated")
         PY
 
@@ -315,6 +336,23 @@ jobs:
           sbom.spdx.json
         if-no-files-found: ignore
 
+  # Fail-closed proof for the npm scan validator and the summary renderer.
+  # Uses the committed fixture, which feeds the workflow's own run scripts.
+  # Independent of the scan jobs, so it does not change their runtime or
+  # the artifact flow into the summary.
+  summary-fixtures:
+    name: Security Summary Fixtures
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Install jq and PyYAML
+      run: sudo apt-get update && sudo apt-get install -y jq python3-yaml
+
+    - name: Run security summary fixtures
+      run: python3 test/pr-validation/test_pr1178_security_summary.py
+
   security-summary:
     name: Security Summary
     runs-on: ubuntu-latest
@@ -395,25 +433,35 @@ jobs:
         # --- Node.js Dependencies (npm audit) ---
         echo "### Node.js Dependencies (npm audit)" >> security-summary.md
         REPORT="dependency-scan-reports/frontend/npm-audit-report.json"
-        # The top-level vulnerabilities map and every severity bucket must be
-        # present. The total is the sum of the five buckets only;
-        # metadata.vulnerabilities also carries a "total" key, so summing
-        # every value would double-count.
-        # shellcheck disable=SC2016  # $v is a jq variable, not a shell one
-        NPM_COUNTS_FILTER='.metadata.vulnerabilities as $v
-          | if (.vulnerabilities | type) == "object"
+        # Require exactly one JSON document. jq without -s exits 0 and prints
+        # nothing for a whitespace-only file, and [ -s ] treats that file as
+        # present, so an empty count used to fall through to the clean line.
+        # The total is the sum of the five buckets only; metadata also carries
+        # a "total" key, and summing every value would double-count. Bucket
+        # totals count advisories, not map entries, so the numbers need not
+        # match, but a zero total with packages (or a positive total with
+        # none) is an incomplete report and must not be rendered.
+        # shellcheck disable=SC2016  # $v and $map are jq variables, not shell
+        NPM_COUNTS_FILTER='if length != 1 then error("expected exactly one npm audit document") else .[0] end
+          | .metadata.vulnerabilities as $v
+          | .vulnerabilities as $map
+          | if ($map | type) == "object"
+              and ($v | type) == "object"
               and all(["info", "low", "moderate", "high", "critical"][];
                 ($v[.] | type) == "number" and ($v[.] >= 0) and ($v[.] == ($v[.] | floor)))
-              and all(.vulnerabilities[];
+              and all($map[];
                 type == "object" and (.severity | type) == "string"
                 and (.via | type) == "array" and all(.via[];
                   type == "string" or (type == "object" and (.name | type) == "string"))
                 and ((.fixAvailable | type) == "boolean" or (.fixAvailable | type) == "object"))
+              and ((($v.info + $v.low + $v.moderate + $v.high + $v.critical) == 0)
+                   == ($map | length == 0))
             then [($v.info + $v.low + $v.moderate + $v.high + $v.critical), $v.critical, $v.high, $v.moderate, $v.low, $v.info] | @tsv
             else error("incomplete npm audit report") end'
         if [ ! -s "$REPORT" ]; then
           report_error "Node.js dependency audit report unavailable"
-        elif ! NPM_COUNTS=$(jq -r "$NPM_COUNTS_FILTER" "$REPORT" 2> /dev/null); then
+        elif ! NPM_COUNTS=$(jq -s -r "$NPM_COUNTS_FILTER" "$REPORT" 2> /dev/null) \
+            || ! [[ "$NPM_COUNTS" =~ ^[0-9]+$'\t'[0-9]+$'\t'[0-9]+$'\t'[0-9]+$'\t'[0-9]+$'\t'[0-9]+$ ]]; then
           report_error "Node.js dependency audit report is not valid npm audit JSON"
         else
           IFS=$'\t' read -r TOTAL CRIT HIGH MOD LOW INFO <<< "$NPM_COUNTS"

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise the actual Security Summary workflow script with local reports."""
+"""Exercise the actual Security Summary and npm audit validators."""
 import copy
 import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 import yaml
@@ -14,6 +15,13 @@ workflow = yaml.safe_load((ROOT / ".github/workflows/security.yml").read_text())
 script = next(step["run"] for step in workflow["jobs"]["security-summary"]["steps"]
               if step["name"] == "Generate Security Summary")
 script = re.sub(r"\$\{\{ needs\.[\w-]+\.result \}\}", "success", script)
+
+node_step = next(step["run"] for step in workflow["jobs"]["dependency-scan"]["steps"]
+                 if step["name"] == "Node.js Audit")
+scan_match = re.search(r"python - <<'PY'\n(.*)\nPY\s*\Z", node_step, re.S)
+if scan_match is None:
+    raise SystemExit("npm audit validator not found in the Node.js Audit step")
+scan_validator = scan_match.group(1)
 
 pip = {"dependencies": [{"name": "demo-pkg", "version": "1.0",
                          "vulns": [{"id": "TEST-001", "fix_versions": ["2.0"]}]}]}
@@ -27,8 +35,16 @@ bandit = {"errors": [], "results": [{"issue_severity": "HIGH",
 paths = ("dependency-scan-reports/pip-audit-report.json",
          "dependency-scan-reports/frontend/npm-audit-report.json",
          "sast-reports/bandit-report.json")
+passed = 0
 
-def run(name, reports, expected, errors=0, fragments=()):
+def write_report(target, report):
+    if isinstance(report, str):
+        target.write_text(report, encoding="utf-8")
+    else:
+        target.write_text(json.dumps(report), encoding="utf-8")
+
+def run(name, reports, expected, errors=0, fragments=(), absent=()):
+    global passed
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         for rel, report in zip(paths, reports):
@@ -36,7 +52,7 @@ def run(name, reports, expected, errors=0, fragments=()):
                 continue
             target = root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(report), encoding="utf-8")
+            write_report(target, report)
         proc = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
                               cwd=root, text=True, capture_output=True)
         summary = (root / "security-summary.md").read_text()
@@ -46,10 +62,26 @@ def run(name, reports, expected, errors=0, fragments=()):
             assert "### " + heading in summary, (name, heading, summary)
         for fragment in fragments:
             assert fragment in summary, (name, fragment, summary)
+        for fragment in absent:
+            assert fragment not in summary, (name, fragment, summary)
         if errors:
             assert f"::error::{errors} required security report(s)" in proc.stdout, proc.stdout
+        passed += 1
         print(f"PASS {name}: exit={proc.returncode}, errors={errors}")
         return summary
+
+def run_scan(name, report, expected, fragment):
+    global passed
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        write_report(root / "npm-audit-report.json", report)
+        proc = subprocess.run([sys.executable, "-c", scan_validator],
+                              cwd=root, text=True, capture_output=True)
+        combined = proc.stdout + proc.stderr
+        assert proc.returncode == expected, (name, proc.returncode, combined)
+        assert fragment in combined, (name, combined)
+        passed += 1
+        print(f"PASS scan {name}: exit={proc.returncode}")
 
 run("valid findings", (pip, npm, bandit), 0, fragments=("**1 vulnerabilities found**", "**1 vulnerabilities:**", "**1 issues:**"))
 clean = copy.deepcopy(npm)
@@ -80,4 +112,37 @@ summary = run("scanner text escaped", (a, b, c), 0,
               fragments=("demo&#124;pkg", "demo &#42;text&#42;", "fixture &#124; text second line"))
 assert "demo|pkg" not in summary
 assert "demo *text*" not in summary
-print("8/8 passed")
+
+npm_error = "Node.js dependency audit report is not valid npm audit JSON"
+kept = ("**1 vulnerabilities found**", "**1 issues:**", npm_error)
+run("npm whitespace-only report", (pip, "   \n\t\n", bandit), 1, 1, kept,
+    absent=("No vulnerabilities found.",))
+zero_map = copy.deepcopy(npm)
+zero_map["metadata"]["vulnerabilities"] = {
+    "info": 0, "low": 0, "moderate": 0, "high": 0, "critical": 0, "total": 0}
+run("npm zero counts with vulnerabilities", (pip, zero_map, bandit), 1, 1, kept,
+    absent=("No vulnerabilities found.",))
+pos_empty = copy.deepcopy(npm)
+pos_empty["vulnerabilities"] = {}
+run("npm positive counts with empty map", (pip, pos_empty, bandit), 1, 1, kept,
+    absent=("**1 vulnerabilities:**", "No vulnerabilities found.", "| Package | Severity |"))
+run("npm two documents", (pip, json.dumps(npm) + json.dumps(clean), bandit), 1, 1, kept,
+    absent=("**1 vulnerabilities:**", "No vulnerabilities found."))
+unequal = copy.deepcopy(npm)
+unequal["metadata"]["vulnerabilities"].update(moderate=2, total=2)
+run("npm advisory count differs from package count", (pip, unequal, bandit), 0,
+    fragments=("**2 vulnerabilities:**", "demo&#45;pkg | moderate"))
+
+run_scan("valid findings", npm, 0, "npm audit report validated")
+run_scan("clean", clean, 0, "npm audit report validated")
+run_scan("whitespace-only report", "   \n\t\n", 1, "not a single JSON document")
+run_scan("zero counts with vulnerabilities", zero_map, 1,
+         "severity counts do not match the vulnerabilities map")
+run_scan("positive counts with empty map", pos_empty, 1,
+         "severity counts do not match the vulnerabilities map")
+run_scan("two documents", json.dumps(npm) + json.dumps(clean), 1,
+         "not a single JSON document")
+bool_count = copy.deepcopy(npm)
+bool_count["metadata"]["vulnerabilities"]["moderate"] = True
+run_scan("boolean count", bool_count, 1, "missing vulnerability metadata")
+print(f"{passed}/{passed} passed")
