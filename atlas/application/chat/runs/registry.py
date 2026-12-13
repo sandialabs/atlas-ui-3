@@ -893,7 +893,7 @@ class RunRegistry:
                 return
             try:
                 listeners.remove(listener)
-            except ValueError:
+            except ValueError:  # listener already removed
                 pass
             if not listeners:
                 self._token_listeners.pop(run_id, None)

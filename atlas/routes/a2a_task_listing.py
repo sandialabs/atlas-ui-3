@@ -11,7 +11,7 @@ from atlas.routes.a2a_rpc_errors import INVALID_PARAMS, TASK_NOT_FOUND, RpcError
 from atlas.routes.a2a_task_lifecycle import _authorized_run
 
 if TYPE_CHECKING:
-    from atlas.routes.a2a_routes import Peer
+    from atlas.routes.a2a_peer import Peer
 
 
 LIST_DEFAULT_PAGE, LIST_MAX_PAGE = 50, 100

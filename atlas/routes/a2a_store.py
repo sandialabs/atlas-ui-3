@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
-    from atlas.routes.a2a_routes import Peer
+    from atlas.routes.a2a_peer import Peer
 
 
 # ---------------------------------------------------------------------------

@@ -24,7 +24,6 @@ import logging
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Request
@@ -34,16 +33,13 @@ from atlas.core.agent_runs_paths import A2A_CARD_PATH, A2A_RPC_PATH
 from atlas.routes import a2a_signing
 from atlas.routes.a2a_backend import Backend
 from atlas.routes.a2a_card import agent_card
-from atlas.routes.a2a_dispatch import METHOD_ALIASES as METHOD_ALIASES
 from atlas.routes.a2a_dispatch import canonical_method, dispatch
 from atlas.routes.a2a_limits import RateLimiter
+from atlas.routes.a2a_peer import Peer
 from atlas.routes.a2a_protocol import (
     DEFAULT_MAX_PART_BYTES,
     PROTOCOL_VERSION,
     version_supported,
-)
-from atlas.routes.a2a_protocol import (
-    MAX_PROMPT_TEXT as MAX_PROMPT_TEXT,
 )
 from atlas.routes.a2a_push import PushPolicy, parse_allowed_hosts
 from atlas.routes.a2a_rpc_errors import (
@@ -52,16 +48,8 @@ from atlas.routes.a2a_rpc_errors import (
     VERSION_NOT_SUPPORTED,
     rpc_error,
 )
-from atlas.routes.a2a_store import A2AStore as A2AStore
 from atlas.routes.a2a_store import get_store
-from atlas.routes.a2a_stream_events import (
-    StreamReply,
-    sse_stream,
-)
-from atlas.routes.a2a_stream_events import (
-    sse_frame as sse_frame,
-)
-from atlas.routes.a2a_task_admission import A2A_TASK_PREAMBLE as A2A_TASK_PREAMBLE
+from atlas.routes.a2a_stream_events import StreamReply, sse_stream
 
 logger = logging.getLogger(__name__)
 
@@ -87,26 +75,6 @@ LAUNCH_METHODS = frozenset({"SendMessage", "SendStreamingMessage"})
 # ---------------------------------------------------------------------------
 # Peers
 # ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Peer:
-    """Operator-provisioned peer: one credential, one fixed ATLAS scope."""
-
-    name: str
-    token_sha256: bytes
-    task_ids: frozenset[str] = frozenset()
-    user: str = ""
-    workspace: str = ""
-    model: str = ""
-    compliance_level: Optional[str] = None
-    allow_approval_pause: bool = False
-    rate_limit_per_minute: Optional[int] = None
-    max_streams: Optional[int] = None
-
-    @property
-    def can_launch(self) -> bool:
-        return bool(self.user and self.workspace and self.model)
 
 
 def authenticate(authorization: str, peers: tuple[Peer, ...]) -> Peer | None:

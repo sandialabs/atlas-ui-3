@@ -9,7 +9,6 @@ import pytest
 from atlas.routes.a2a_push import PushConfigError, PushPolicy, parse_allowed_hosts
 from atlas.tests.test_a2a_routes import (  # noqa: F401
     PEERS_DOC,
-    TOKEN_A,
     TOKEN_B,
     TOKEN_OBS,
     auth,
@@ -336,7 +335,8 @@ async def test_failed_delivery_is_retried_and_never_breaks_the_task(client_for, 
 
 
 async def test_push_config_persists_in_the_state_file(tmp_path, runs, net):
-    from atlas.routes.a2a_routes import A2AStore, parse_peers
+    from atlas.routes.a2a_routes import parse_peers
+    from atlas.routes.a2a_store import A2AStore
 
     peer = parse_peers(PEERS_DOC)[0]
     path = str(tmp_path / "state.json")

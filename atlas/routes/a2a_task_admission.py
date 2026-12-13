@@ -22,7 +22,7 @@ from atlas.routes.a2a_rpc_errors import (
 from atlas.routes.a2a_task_lifecycle import _authorized_run, _wait_settled
 
 if TYPE_CHECKING:
-    from atlas.routes.a2a_routes import Peer
+    from atlas.routes.a2a_peer import Peer
 
 logger = logging.getLogger("atlas.routes.a2a_routes")
 

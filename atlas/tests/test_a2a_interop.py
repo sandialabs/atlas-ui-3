@@ -15,6 +15,7 @@ pytest.importorskip("a2a")
 from a2a.client import A2ACardResolver  # noqa: E402
 
 from atlas.routes import a2a_routes  # noqa: E402
+from atlas.routes.a2a_store import A2AStore  # noqa: E402
 from atlas.tests.test_a2a_routes import (  # noqa: E402
     PEERS_DOC,
     TOKEN_A,
@@ -33,7 +34,7 @@ def _app(tmp_path, runs, tokens=None):
         a2a_public_url="https://atlas.test/a2a", a2a_allow_http_url=False,
         a2a_peers_file=str(peers), a2a_state_file=None, a2a_blocking_timeout_seconds=2)
     factory = SimpleNamespace(get_config_manager=lambda: SimpleNamespace(app_settings=settings))
-    store = a2a_routes.A2AStore()
+    store = A2AStore()
     app = FastAPI()
     app.include_router(a2a_routes.router)
     app.dependency_overrides[a2a_routes.get_factory] = lambda: factory

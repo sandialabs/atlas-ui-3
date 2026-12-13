@@ -72,11 +72,26 @@ async def _send(url: str, headers: Mapping[str, str], body: bytes) -> int:
             return response.status_code
 
 
+async def _lookup(resolve: Optional[Callable[[str, int], Awaitable[list[str]]]],
+                  host: str, port: int) -> list[str]:
+    if resolve is None:
+        return await system_resolve(host, port)
+    return await resolve(host, port)
+
+
+async def _post(send: Optional[Callable[[str, Mapping[str, str], bytes], Awaitable[int]]],
+                url: str, headers: Mapping[str, str], body: bytes) -> int:
+    if send is None:
+        return await _send(url, headers, body)
+    return await send(url, headers, body)
+
+
 @dataclass
 class PushPolicy:
     allowed_hosts: frozenset[str] = frozenset()
-    resolve: Callable[[str, int], Awaitable[list[str]]] = system_resolve
-    send: Callable[[str, Mapping[str, str], bytes], Awaitable[int]] = _send
+    # Unset uses ``system_resolve`` and ``_send``. Overrides are plain callables.
+    resolve: Optional[Callable[[str, int], Awaitable[list[str]]]] = None
+    send: Optional[Callable[[str, Mapping[str, str], bytes], Awaitable[int]]] = None
     retry_delay: float = 1.0
     max_configs_per_task: int = MAX_CONFIGS_PER_TASK
 
@@ -106,7 +121,7 @@ class PushPolicy:
         """The URL passes ``check_url`` and every address it resolves to is usable."""
         host, port = self.check_url(url)
         try:
-            addresses = [host] if _is_ip(host) else await self.resolve(host, port)
+            addresses = [host] if _is_ip(host) else await _lookup(self.resolve, host, port)
         except OSError:
             raise PushConfigError("Callback host does not resolve") from None
         if not addresses or any(_blocked(address) for address in addresses):
@@ -148,7 +163,7 @@ class PushPolicy:
         for attempt in range(1, DELIVERY_ATTEMPTS + 1):
             try:
                 await self.check_destination(config["url"])
-                status = await self.send(config["url"], headers, payload)
+                status = await _post(self.send, config["url"], headers, payload)
                 if 200 <= status < 300:
                     return True
                 logger.warning("A2A push callback answered HTTP %s (attempt %s)", status, attempt)

@@ -5,7 +5,7 @@ import base64
 import pytest
 
 from atlas.routes.a2a_protocol import ContentTypeError, parse_message
-from atlas.routes.a2a_routes import A2A_TASK_PREAMBLE
+from atlas.routes.a2a_task_admission import A2A_TASK_PREAMBLE
 from atlas.tests.test_a2a_routes import auth, client_for, rpc, runs  # noqa: F401
 
 

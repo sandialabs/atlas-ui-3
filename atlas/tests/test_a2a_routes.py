@@ -15,8 +15,8 @@ from fastapi import FastAPI
 from atlas.application.chat.runs.launcher import LaunchRefused
 from atlas.core.agent_runs_paths import is_a2a_path
 from atlas.routes import a2a_routes
+from atlas.routes.a2a_protocol import MAX_PROMPT_TEXT
 from atlas.routes.a2a_routes import (
-    A2AStore,
     Backend,
     Peer,
     agent_card,
@@ -26,6 +26,8 @@ from atlas.routes.a2a_routes import (
     get_factory,
     parse_peers,
 )
+from atlas.routes.a2a_store import A2AStore
+from atlas.routes.a2a_task_admission import A2A_TASK_PREAMBLE
 
 TOKEN_A, TOKEN_B, TOKEN_OBS = "a" * 40, "b" * 40, "o" * 40
 V = {"A2A-Version": "1.0"}
@@ -47,9 +49,9 @@ PEERS_DOC = {"peers": [
 class FakeRuns:
     """Agent-runs stand-in: runs complete on the first poll unless held."""
 
-    def __init__(self):
+    def __init__(self, *, hold=False):
         self.runs, self.launches, self.follow_ups, self.cancels = {}, [], [], []
-        self.hold = False
+        self.hold = hold
         self.refuse = None
         self.counter = 0
 
@@ -257,7 +259,7 @@ async def test_send_runs_as_the_peers_fixed_scope_and_blocks_until_done(client_f
     (launch,) = runs.launches
     assert (launch["user_email"], launch["workspace"], launch["model"]) == (
         "a@example.com", "Research", "m1")
-    assert launch["message"] == a2a_routes.A2A_TASK_PREAMBLE + "do it"
+    assert launch["message"] == A2A_TASK_PREAMBLE + "do it"
     assert launch["idempotency_key"].startswith("a2a-")
 
 
@@ -298,14 +300,14 @@ async def test_delegated_task_framing_preserves_work_and_history(client_for, run
         first = (await client.post("/a2a", json=send(task_text), headers=auth())).json()["result"]["task"]
         await client.post("/a2a", json=send(follow_text, contextId=first["contextId"], messageId="m2"), headers=auth())
         history = (await client.post("/a2a", json=rpc("GetTask", {"id": first["id"], "historyLength": 5}), headers=auth())).json()["result"]["history"]
-    assert runs.launches[0]["message"] == a2a_routes.A2A_TASK_PREAMBLE + task_text
-    assert runs.follow_ups[0][1]["message"] == a2a_routes.A2A_TASK_PREAMBLE + follow_text
+    assert runs.launches[0]["message"] == A2A_TASK_PREAMBLE + task_text
+    assert runs.follow_ups[0][1]["message"] == A2A_TASK_PREAMBLE + follow_text
     assert history[0]["parts"][0]["text"] == task_text
     assert runs.launches[0]["allow_approval_pause"] is False
 
 
 async def test_delegated_prompt_length_includes_framing(client_for, runs):
-    size = a2a_routes.MAX_PROMPT_TEXT - len(a2a_routes.A2A_TASK_PREAMBLE)
+    size = MAX_PROMPT_TEXT - len(A2A_TASK_PREAMBLE)
     async with client_for() as client:
         fits = (await client.post("/a2a", json=send("x" * size), headers=auth())).json()
         exceeds = (await client.post("/a2a", json=send("x" * (size + 1), messageId="m2"), headers=auth())).json()

@@ -7,7 +7,6 @@ import pytest
 
 from atlas.routes.a2a_tokens import TokenFeed
 from atlas.tests.test_a2a_routes import (  # noqa: F401
-    TOKEN_A,
     TOKEN_OBS,
     FakeRuns,
     auth,
@@ -51,8 +50,8 @@ class Scripted(FakeRuns):
     """Each poll of a held, running run executes the next scripted step."""
 
     def __init__(self, tokens):
-        super().__init__()
-        self.tokens, self.script, self.hold = tokens, [], True
+        super().__init__(hold=True)
+        self.tokens, self.script = tokens, []
 
     async def get_run(self, run_id):
         run = self.runs.get(run_id)
@@ -267,7 +266,8 @@ async def test_observers_never_get_conversation_tokens(client_for, runs, tokens)
 async def test_closing_the_stream_early_unsubscribes(client_for, runs, tokens):
     import hashlib
 
-    from atlas.routes.a2a_routes import A2AStore, Backend, Peer, dispatch
+    from atlas.routes.a2a_routes import Backend, Peer, dispatch
+    from atlas.routes.a2a_store import A2AStore
 
     peer = Peer("p", hashlib.sha256(b"x").digest(), frozenset(), "u@x", "w", "m")
     be = Backend(get_run=runs.get_run, launch=runs.launch, follow_up=runs.follow_up,

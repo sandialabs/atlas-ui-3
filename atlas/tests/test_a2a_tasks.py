@@ -5,7 +5,8 @@ from dataclasses import replace
 
 import pytest
 
-from atlas.routes.a2a_routes import A2AStore, parse_peers
+from atlas.routes.a2a_routes import parse_peers
+from atlas.routes.a2a_store import A2AStore
 from atlas.tests.test_a2a_routes import (  # noqa: F401
     PEERS_DOC,
     TOKEN_B,

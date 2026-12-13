@@ -22,7 +22,7 @@ from atlas.routes.a2a_task_lifecycle import _cancel_task, _get_task
 from atlas.routes.a2a_task_listing import _list_tasks
 
 if TYPE_CHECKING:
-    from atlas.routes.a2a_routes import Peer
+    from atlas.routes.a2a_peer import Peer
 
 logger = logging.getLogger("atlas.routes.a2a_routes")
 

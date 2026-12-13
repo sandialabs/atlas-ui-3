@@ -4,7 +4,6 @@ import asyncio
 import json
 
 from atlas.tests.test_a2a_routes import (  # noqa: F401
-    TOKEN_A,
     TOKEN_B,
     TOKEN_OBS,
     auth,

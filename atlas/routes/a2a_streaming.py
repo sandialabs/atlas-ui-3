@@ -15,7 +15,7 @@ from atlas.routes.a2a_task_lifecycle import _authorized_run
 from atlas.routes.a2a_tokens import TokenFeed
 
 if TYPE_CHECKING:
-    from atlas.routes.a2a_routes import Peer
+    from atlas.routes.a2a_peer import Peer
 
 
 async def _follow_run(backend: Backend, run: Mapping[str, Any], alias: Optional[str],

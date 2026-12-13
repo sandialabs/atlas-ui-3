@@ -31,13 +31,13 @@ validation in parallel:
 2. **Production image** validates the production Dockerfile on pull requests.
 3. **Runtime-only image** validates `Dockerfile.runtimeonly`.
 4. **Publish image** runs only on branch pushes and publishes the multi-platform
-   production image after the test and runtime-only jobs pass, so a failed
-   validation never pushes the image (or the `latest` tag on `main`).
+   production image after the test, A2A interoperability, and runtime-only jobs
+   pass, so a failed validation never pushes the image (or the `latest` tag on `main`).
 
 The non-blocking reverse-order backend run is limited to pushes to `main`. The
 production-mode e2e run stays on the PR path because debug mode changes the live
-server's auth behaviour. The pull-request status checks are `ci-test`,
-`production-image`, and
+server's auth behaviour. The pull-request status checks include `ci-test`,
+`a2a-interop`, `production-image`, and
 `runtime-only-image`.
 
 ### Local Testing

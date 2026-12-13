@@ -2,7 +2,7 @@
 """v0.3 method names resolve to the 1.0 handlers (wire format stays 1.0)."""
 import pytest
 
-from atlas.routes.a2a_routes import METHOD_ALIASES, canonical_method
+from atlas.routes.a2a_dispatch import METHOD_ALIASES, canonical_method
 from atlas.tests.test_a2a_limits import Clock, limits  # noqa: F401
 from atlas.tests.test_a2a_routes import (  # noqa: F401
     TOKEN_A,

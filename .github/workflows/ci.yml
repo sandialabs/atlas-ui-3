@@ -127,7 +127,8 @@ jobs:
         docker run --rm --workdir /app -e DEBUG_MODE=false test-image:latest bash /app/test/run_tests.sh e2e
 
   a2a-interop:
-    # Keep the official SDK in a test-only, locked environment.
+    # Keep the official SDK in a test-only, locked environment. The display
+    # name is a release-gate check, and publish-image waits on this job.
     name: a2a-interop
     runs-on: ubuntu-latest
     permissions:
@@ -381,11 +382,11 @@ jobs:
 
   publish-image:
     # Branch pushes only: the PR path validates the production build in the
-    # `production-image` job. Waiting on the test and runtime-image jobs keeps a
-    # failing validation from publishing the production image -- including the
-    # `latest` tag on main -- to the registry.
+    # `production-image` job. Waiting on the test, A2A interoperability, and
+    # runtime-image jobs keeps a failing validation from publishing the
+    # production image -- including the `latest` tag on main -- to the registry.
     if: github.event_name != 'pull_request'
-    needs: [test, python-versions, runtime-only-image]
+    needs: [test, python-versions, runtime-only-image, a2a-interop]
     runs-on: ubuntu-latest
     permissions:
       contents: read

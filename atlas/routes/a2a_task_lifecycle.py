@@ -11,7 +11,7 @@ from atlas.routes.a2a_protocol import SETTLED_RUN_STATES, TERMINAL_RUN_STATES
 from atlas.routes.a2a_rpc_errors import INVALID_PARAMS, RUN_REFUSED, TASK_NOT_CANCELABLE, TASK_NOT_FOUND, RpcError
 
 if TYPE_CHECKING:
-    from atlas.routes.a2a_routes import Peer
+    from atlas.routes.a2a_peer import Peer
 
 
 async def _authorized_run(peer: Peer, backend: Backend, task_id: Any):

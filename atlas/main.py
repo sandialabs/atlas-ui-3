@@ -132,8 +132,8 @@ from atlas.infrastructure.transport.websocket_connection_adapter import WebSocke
 from atlas.modules.config.settings import agent_mode_available, warn_removed_agent_portal_settings
 from atlas.modules.file_storage.manager import FileManager
 from atlas.modules.help.help_config import report_help_config_problem, resolve_help_config
-from atlas.routes.admin_routes import admin_router
 from atlas.routes.a2a_routes import router as a2a_router
+from atlas.routes.admin_routes import admin_router
 from atlas.routes.agent_run_routes import router as agent_run_router
 from atlas.routes.audio_routes import audio_router
 

@@ -18,7 +18,7 @@ from atlas.routes.a2a_task_lifecycle import _authorized_run
 from atlas.routes.a2a_task_listing import LIST_DEFAULT_PAGE, LIST_MAX_PAGE, _page_offset
 
 if TYPE_CHECKING:
-    from atlas.routes.a2a_routes import Peer
+    from atlas.routes.a2a_peer import Peer
 
 logger = logging.getLogger("atlas.routes.a2a_routes")
 
