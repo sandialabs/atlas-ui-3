@@ -20,13 +20,19 @@ const AdminModal = ({ data, onClose, onSave, onDownload, addNotification }) => {
 
   const handleSave = async () => {
     setSaving(true)
-    await onSave(content)
-    setSaving(false)
+    try {
+      return await onSave(content)
+    } finally {
+      setSaving(false)
+    }
   }
 
+  // "Done" saves and closes, but a save that reports failure (onSave resolves
+  // false) keeps the editor open so the content is not lost behind the error
+  // notification (issue #1309).
   const handleSaveAndClose = async () => {
-    await handleSave()
-    onClose()
+    const saved = await handleSave()
+    if (saved !== false) onClose()
   }
 
   const renderContent = () => {

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Plus, Pencil, Trash2, Check, X, Sparkles, BookPlus } from 'lucide-react'
+import { Plus, Pencil, Trash2, Check, X, Sparkles, BookPlus, Save } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
 import { userPromptKey, isUserPromptKey, userPromptIdFromKey } from '../hooks/chat/useSelections'
 import PromptLibraryPanel from './PromptLibraryPanel'
@@ -18,10 +18,13 @@ import PromptLibraryPanel from './PromptLibraryPanel'
  * otherwise leaving and re-entering this tab would yank the editor back to the
  * originally-clicked prompt. `onDirtyChange` reports an in-progress draft so
  * the host panel can guard its close the way it does for tool selections.
+ * `onSaveAndClose` adds a "Save and Close" to the editor (issue #1309): it
+ * fires only after the prompt was saved, so a failed save keeps the editor --
+ * and the host panel -- open with the error showing.
  */
 const emptyDraft = { title: '', content: '' }
 
-const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange = null }) => {
+const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange = null, onSaveAndClose = null }) => {
   const {
     userPrompts = [],
     userPromptsLoading,
@@ -53,6 +56,9 @@ const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange =
   const [editingId, setEditingId] = useState(null)
   const [draft, setDraft] = useState(emptyDraft)
   const [saving, setSaving] = useState(false)
+  // Set when the last save of the open editor failed, so the error shows next
+  // to the editor rather than only at the top of a possibly long list.
+  const [saveFailed, setSaveFailed] = useState(false)
   // Each intent object is applied at most once so a later prompt-list refresh
   // never re-opens the editor over what the user is typing.
   const appliedIntentRef = useRef(null)
@@ -118,22 +124,28 @@ const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange =
     claimIntent()
     setEditingId('new')
     setDraft(emptyDraft)
+    setSaveFailed(false)
   }
 
   const startEdit = (prompt) => {
     claimIntent()
     setEditingId(prompt.id)
     setDraft({ title: prompt.title, content: prompt.content })
+    setSaveFailed(false)
   }
 
   const cancelEdit = () => {
     setEditingId(null)
     setDraft(emptyDraft)
+    setSaveFailed(false)
   }
 
-  const handleSave = async () => {
-    if (!canSave || saving) return
+  // Resolves true once the draft is stored. A failed request leaves the
+  // editor open on the draft, with the error shown beside it.
+  const commitDraft = async () => {
+    if (!canSave || saving) return false
     setSaving(true)
+    setSaveFailed(false)
     let result
     if (editingId === 'new') {
       result = await createUserPrompt(draft.title.trim(), draft.content)
@@ -141,7 +153,22 @@ const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange =
       result = await updateUserPrompt(editingId, draft.title.trim(), draft.content)
     }
     setSaving(false)
-    if (result) cancelEdit()
+    if (!result) {
+      setSaveFailed(true)
+      return false
+    }
+    cancelEdit()
+    return true
+  }
+
+  // Plain Save stays in the tab: the library is a management surface where
+  // several prompts are often written in one sitting.
+  const handleSave = async () => {
+    await commitDraft()
+  }
+
+  const handleSaveAndClose = async () => {
+    if (await commitDraft()) onSaveAndClose?.()
   }
 
   const handleDelete = async (prompt) => {
@@ -177,6 +204,11 @@ const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange =
         rows={8}
         className="w-full px-3 py-2 bg-gray-800 text-gray-50 rounded-lg border border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono text-sm resize-y"
       />
+      {saveFailed && (
+        <div role="alert" className="p-3 atlas-notice-danger border rounded-lg text-sm">
+          {userPromptsError || 'The prompt could not be saved.'}
+        </div>
+      )}
       <div className="flex items-center justify-end gap-2">
         <button
           onClick={cancelEdit}
@@ -193,6 +225,17 @@ const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange =
         >
           <Check className="w-4 h-4" /> {saving ? 'Saving…' : 'Save'}
         </button>
+        {onSaveAndClose && (
+          <button
+            onClick={handleSaveAndClose}
+            disabled={!canSave || saving}
+            className={`flex items-center gap-1 px-3 py-2 rounded-lg transition-colors text-sm font-medium ${
+              canSave && !saving ? 'bg-blue-600 hover:bg-blue-700 text-white' : 'bg-gray-600 cursor-not-allowed text-gray-50'
+            }`}
+          >
+            <Save className="w-4 h-4" /> Save and Close
+          </button>
+        )}
       </div>
     </div>
   )

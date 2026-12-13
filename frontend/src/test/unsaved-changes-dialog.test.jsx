@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { BrowserRouter } from 'react-router-dom'
 import ToolsPanel from '../components/ToolsPanel'
+import UnsavedChangesDialog from '../components/UnsavedChangesDialog'
 import { useChat } from '../contexts/ChatContext'
 import { useMarketplace } from '../contexts/MarketplaceContext'
 
@@ -254,5 +255,66 @@ describe('ToolsPanel - Unsaved Changes Dialog', () => {
     
     // Dialog should be hidden
     expect(screen.queryByText('Unsaved Changes')).not.toBeInTheDocument()
+  })
+})
+
+/**
+ * The dialog itself is shared by every close guard in the combined panel
+ * (issue #1309): the tools guard (save / discard / cancel), the prompt-draft
+ * guard (discard / cancel -- an unfinished prompt cannot be saved from a
+ * prompt), and the General settings guard (save / discard / cancel).
+ */
+describe('UnsavedChangesDialog', () => {
+  it('renders nothing while closed', () => {
+    render(<UnsavedChangesDialog isOpen={false} onDiscard={vi.fn()} onCancel={vi.fn()} />)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('offers Save Changes only when there is a save action', () => {
+    const { rerender } = render(
+      <UnsavedChangesDialog isOpen title="Unsaved Prompt" onDiscard={vi.fn()} onCancel={vi.fn()} />
+    )
+    const dialog = screen.getByRole('dialog', { name: 'Unsaved Prompt' })
+    expect(within(dialog).queryByRole('button', { name: /Save Changes/ })).not.toBeInTheDocument()
+    expect(within(dialog).getByRole('button', { name: /Discard Changes/ })).toBeInTheDocument()
+
+    rerender(
+      <UnsavedChangesDialog isOpen title="Unsaved Settings" onSave={vi.fn()} onDiscard={vi.fn()} onCancel={vi.fn()} />
+    )
+    expect(within(screen.getByRole('dialog', { name: 'Unsaved Settings' }))
+      .getByRole('button', { name: /Save Changes/ })).toBeInTheDocument()
+  })
+
+  it('routes each button to its own handler', () => {
+    const onSave = vi.fn()
+    const onDiscard = vi.fn()
+    const onCancel = vi.fn()
+    render(
+      <UnsavedChangesDialog isOpen title="Unsaved Settings" message="General has changes."
+        onSave={onSave} onDiscard={onDiscard} onCancel={onCancel} />
+    )
+    expect(screen.getByText('General has changes.')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /Save Changes/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Discard Changes/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^Cancel$/ }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(onDiscard).toHaveBeenCalledTimes(1)
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('treats Escape and the backdrop as Cancel, never as a save or discard', () => {
+    const onSave = vi.fn()
+    const onDiscard = vi.fn()
+    const onCancel = vi.fn()
+    render(
+      <UnsavedChangesDialog isOpen onSave={onSave} onDiscard={onDiscard} onCancel={onCancel} />
+    )
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    fireEvent.click(screen.getByRole('dialog'))
+    expect(onCancel).toHaveBeenCalledTimes(2)
+    expect(onSave).not.toHaveBeenCalled()
+    expect(onDiscard).not.toHaveBeenCalled()
   })
 })

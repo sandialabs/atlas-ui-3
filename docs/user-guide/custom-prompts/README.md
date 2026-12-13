@@ -40,7 +40,9 @@ will replace the default when this prompt is active.
 ### 3. Saved to the library
 
 Saving persists the prompt to the database (`POST /api/user-prompts`). Each
-entry has **Use / Edit / Delete** actions.
+entry has **Use / Edit / Delete** actions. **Save** keeps you in the library;
+**Save and Close** also closes the Tools and Settings panel. If the save fails,
+the editor stays open with the error shown.
 
 ![Saved prompt in the list](screenshots/153-03-prompt-saved-list.png)
 
