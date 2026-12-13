@@ -291,6 +291,29 @@ describe('phone-width composer layout', () => {
     expect(Number(floor[1])).toBeLessThanOrEqual(3)
   })
 
+  it('anchors the phone shell and its fixed overlays to the visual viewport', () => {
+    const query = '@media (max-width: 639px) and (pointer: coarse) {'
+    const start = css.indexOf(query)
+    const end = css.indexOf('@media print', start)
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    const phone = css.slice(start, end)
+    const root = phone.match(/html\[style\*="--app-viewport-height"\] #root\s*\{([^}]+)\}/)?.[1]
+    expect(root).toBeDefined()
+    expect(root).toMatch(/position:\s*fixed;/)
+    expect(root).toMatch(/top:\s*var\(--app-viewport-top, 0px\);/)
+    expect(root).toMatch(/height:\s*var\(--app-viewport-height, 100dvh\);/)
+    expect(root).toMatch(/contain:\s*layout;/)
+    expect(root).toMatch(/--atlas-fixed-origin-top:\s*var\(--app-viewport-top, 0px\);/)
+    expect(root).toMatch(/--atlas-fixed-viewport-height:\s*var\(--app-viewport-height, 100dvh\);/)
+    const aux = phone.match(/\.composer-aux\s*\{([^}]+)\}/)?.[1]
+    expect(aux).toBeDefined()
+    expect(aux).toMatch(/max-height:\s*max\(3rem, calc\(var\(--app-viewport-height, 100dvh\) \* 0\.2\)\);/)
+    expect(aux).toMatch(/overflow-y:\s*auto;/)
+    expect(aux).toMatch(/overscroll-behavior:\s*contain;/)
+    expect(phone).toMatch(/\.composer-shell:focus-within \.composer-textarea\s*\{[^}]*min-height:\s*min\(4rem, calc\(var\(--app-viewport-height, 100dvh\) \* 0\.16\)\);/)
+  })
+
   it('publishes the chat top that the phone panel cap reads, and clears it', () => {
     // jsdom has no layout, so give elements a box for this render.
     const spy = vi.spyOn(HTMLElement.prototype, 'getClientRects').mockReturnValue([{}])
