@@ -7,7 +7,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { renderHook, act, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { useWorkingContextSync, WORKING_CONTEXT_OWNER_KEY } from '../hooks/useWorkingContextSync'
-import { diffWorkingContext, revalidateWorkingContext, describeDropped } from '../utils/workingContext'
+import { diffWorkingContext, revalidateWorkingContext, describeDropped, rebaseEdits } from '../utils/workingContext'
 
 const json = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body })
 
@@ -55,6 +55,25 @@ describe('working context helpers', () => {
     }
   })
 
+  it('leaves the model alone when the config carries no model catalog, like the lists', () => {
+    const kept = revalidateWorkingContext({ selected_model: 'gpt' }, {})
+    expect(kept.settings.selected_model).toBe('gpt')
+    expect(kept.dropped.model).toBe(false)
+    const gone = revalidateWorkingContext({ selected_model: 'gpt' }, { models: [] })
+    expect(gone.settings).not.toHaveProperty('selected_model')
+    expect(gone.dropped.model).toBe(true)
+  })
+
+  it('moves only the edited delta of a list onto new defaults', () => {
+    const pristine = { selected_tools: ['alice_a', 'alice_b'], rag_enabled: false }
+    const current = { selected_tools: ['alice_a', 'alice_b', 'bob_x'], rag_enabled: true }
+    expect(rebaseEdits(current, pristine, { selected_tools: ['atlas_canvas'], rag_enabled: false }))
+      .toEqual({ selected_tools: ['atlas_canvas', 'bob_x'], rag_enabled: true })
+    // A removal is a removal from the new base too; untouched keys are absent.
+    expect(rebaseEdits({ selected_tools: ['alice_a'], rag_enabled: false }, pristine, { selected_tools: ['alice_b', 'c'] }))
+      .toEqual({ selected_tools: ['c'] })
+  })
+
   it('leaves a list alone when the config does not carry it', () => {
     const { settings, dropped } = revalidateWorkingContext({ selected_tools: ['x_y'] }, {})
     expect(settings.selected_tools).toEqual(['x_y'])
@@ -93,6 +112,8 @@ describe('useWorkingContextSync', () => {
   let toast
   beforeEach(() => {
     localStorage.clear()
+    // By default the browser cache is the signed-in account's own.
+    localStorage.setItem(WORKING_CONTEXT_OWNER_KEY, 'alice@example.com')
     toast = { error: vi.fn(), info: vi.fn() }
   })
   afterEach(() => {
@@ -405,6 +426,138 @@ describe('useWorkingContextSync', () => {
     await waitFor(() => expect(toast.error).toHaveBeenCalled())
     expect(result.current.ctx.selected_tools).toEqual([])
     expect(result.current.ctx.rag_enabled).toBe(false)
+  })
+
+  it('treats a cache with no owner marker as another account\'s', async () => {
+    localStorage.removeItem(WORKING_CONTEXT_OWNER_KEY)
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return json(200, { settings: {}, version: 1 })
+      return json(200, { settings: {}, version: 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({
+      toast, user: 'bob@example.com', initial: { selected_tools: ['someone_elses_tool'], rag_enabled: true },
+    }))
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual([]))
+    expect(result.current.ctx.rag_enabled).toBe(false)
+    await waitFor(() => expect(localStorage.getItem(WORKING_CONTEXT_OWNER_KEY)).toBe('bob@example.com'))
+    await new Promise(r => setTimeout(r, 900))
+    for (const [, init] of fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')) {
+      expect(JSON.parse(init.body).changes.selected_tools ?? []).not.toContain('someone_elses_tool')
+    }
+  })
+
+  it('drops a save that resolves after the account changed', async () => {
+    let releaseAlice
+    const fetchMock = vi.fn((url, init) => {
+      const body = init?.body ? JSON.parse(init.body) : null
+      if (init?.method === 'PATCH') {
+        if (body.changes.rag_enabled === true && body.expected_version === 4) {
+          // Alice's save, refused late with Alice's record.
+          return new Promise(r => { releaseAlice = () => r(json(409, { detail: { current: {
+            settings: { selected_tools: ['alice_tool'], rag_enabled: false }, version: 9,
+          } } })) })
+        }
+        return Promise.resolve(json(200, { settings: {}, version: 8 }))
+      }
+      return Promise.resolve(fetchMock.mock.calls.filter(([, i]) => !i?.method).length === 1
+        ? json(200, { settings: { selected_tools: ['alice_tool'] }, version: 4 })
+        : json(200, { settings: { selected_tools: ['bob_tool'] }, version: 7 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, rerender } = renderHook(({ user }) => useHarness({ toast, user }),
+      { initialProps: { user: 'alice@example.com' } })
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['alice_tool']))
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    await waitFor(() => expect(releaseAlice).toBeTypeOf('function'), { timeout: 2000 })
+    rerender({ user: 'bob@example.com' })
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['bob_tool']))
+    await act(async () => releaseAlice())
+    // Alice's late conflict did not apply her record to Bob.
+    expect(result.current.ctx.selected_tools).toEqual(['bob_tool'])
+    act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['bob_tool', 'bob_2'] })))
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH').length).toBeGreaterThan(1), { timeout: 2000 })
+    const bobPatches = fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH').slice(1).map(c => JSON.parse(c[1].body))
+    for (const body of bobPatches) {
+      expect(body.expected_version).toBe(7)
+      expect(body.changes.selected_tools).not.toContain('alice_tool')
+    }
+  })
+
+  it('a second conflict after a lost seed compares against the adopted record, not the cache', async () => {
+    let patches = 0
+    let releaseFirst
+    const fetchMock = vi.fn((url, init) => {
+      if (init?.method === 'PATCH') {
+        patches += 1
+        if (patches === 1) {
+          return new Promise(r => { releaseFirst = () => r(json(409, { detail: { current: {
+            settings: { selected_tools: ['winner'], rag_enabled: false }, version: 1,
+          } } })) })
+        }
+        if (patches === 2) {
+          return Promise.resolve(json(409, { detail: { current: {
+            settings: { selected_tools: ['newer_winner'], rag_enabled: false }, version: 2,
+          } } }))
+        }
+        return Promise.resolve(json(200, { settings: {}, version: 3 }))
+      }
+      return Promise.resolve(json(200, { settings: {}, version: 0 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 2000 })
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    await act(async () => releaseFirst())
+    await waitFor(() => expect(patches).toBe(3), { timeout: 2000 })
+    expect(result.current.ctx.selected_tools).toEqual(['newer_winner'])
+    const third = JSON.parse(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')[2][1].body)
+    expect(third).toEqual({ changes: { rag_enabled: true }, expected_version: 2 })
+  })
+
+  it('resets another account\'s cache before the config is in, and keeps the new account\'s early edit', async () => {
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return json(200, { settings: {}, version: 4 })
+      return json(200, { settings: { selected_tools: ['saved'], rag_enabled: true }, version: 3 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, rerender } = renderHook(({ ready }) => useHarness({
+      toast, user: 'bob@example.com', ready, initial: { selected_tools: ['alice_tool'], rag_enabled: false },
+    }), { initialProps: { ready: false } })
+    // Reset as soon as the account is known, before any edit is accepted.
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual([]))
+    act(() => {
+      result.current.sync.noteLocalChange()
+      result.current.setCtx(prev => ({ ...prev, selected_tools: [...prev.selected_tools, 'bob_tool'] }))
+    })
+    rerender({ ready: true })
+    await waitFor(() => expect(result.current.ctx.rag_enabled).toBe(true))
+    expect(result.current.ctx.selected_tools).toEqual(['bob_tool'])
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
+    expect(body).toEqual({ changes: { selected_tools: ['bob_tool'] }, expected_version: 3 })
+  })
+
+  it('moves an edit made before the account was known onto the defaults', async () => {
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return json(200, { settings: {}, version: 2 })
+      return json(200, { settings: {}, version: 1 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, rerender } = renderHook(({ user }) => useHarness({
+      toast, user, initial: { selected_tools: ['alice_tool'], rag_enabled: false },
+    }), { initialProps: { user: 'Unknown' } })
+    act(() => {
+      result.current.sync.noteLocalChange()
+      result.current.setCtx(prev => ({ selected_tools: [...prev.selected_tools, 'bob_tool'], rag_enabled: true }))
+    })
+    rerender({ user: 'bob@example.com' })
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['bob_tool']))
+    expect(result.current.ctx.rag_enabled).toBe(true)
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
+    expect(body.changes.selected_tools).toEqual(['bob_tool'])
+    expect(body.changes.rag_enabled).toBe(true)
   })
 
   it('does nothing when the deployment has not enabled it', async () => {

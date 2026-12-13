@@ -1,6 +1,6 @@
 # Workspaces and Roaming User Settings
 
-Last updated: 2026-12-11
+Last updated: 2026-12-12
 
 Saved workspaces and each user's current working context (active workspace,
 selected tools, prompts and data sources, the RAG toggle, the active prompt,
@@ -88,8 +88,12 @@ Failures are never reported as success:
   not restore; the server re-checks authorization on every chat turn anyway.
 - Two accounts on one browser profile do not inherit each other's
   selections: the cache records which account it belongs to and resets to
-  defaults for a different account before applying that account's own
-  context.
+  defaults for a different account as soon as that account is known, before
+  applying its own context. A cache with no owner record (for example one
+  written before this feature) is treated the same way, so it never seeds an
+  account; a user upgrading from browser-only selections starts from the
+  defaults once. Loads and saves are bound to the signed-in account, and a
+  late response for a previous account is discarded.
 
 ## Precedence
 

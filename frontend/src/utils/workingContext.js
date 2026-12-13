@@ -62,6 +62,34 @@ function modelNames(models) {
 }
 
 /**
+ * Re-apply the edits a user made on top of `pristine` to `base` instead.
+ *
+ * Used when a cached context turns out to belong to another account after
+ * the user already changed something: the cache is replaced by `base` (the
+ * defaults), but the user's own edit survives. For a selection list only the
+ * delta moves over (what they added, minus what they removed), so editing
+ * one entry cannot carry the rest of the previous account's list along.
+ * Returns only the keys that were edited.
+ */
+export function rebaseEdits(current, pristine, base) {
+  const out = {}
+  for (const key of Object.keys(diffWorkingContext(current, pristine || {}))) {
+    if (LIST_KEYS.has(key)) {
+      const before = new Set(Array.isArray(pristine?.[key]) ? pristine[key] : [])
+      const now = Array.isArray(current[key]) ? current[key] : []
+      const nowSet = new Set(now)
+      const added = now.filter(k => !before.has(k))
+      const removed = new Set([...before].filter(k => !nowSet.has(k)))
+      const start = Array.isArray(base?.[key]) ? base[key] : []
+      out[key] = [...new Set([...start, ...added])].filter(k => !removed.has(k))
+    } else {
+      out[key] = current[key]
+    }
+  }
+  return out
+}
+
+/**
  * Drop restored selections this user cannot use here, and say which.
  *
  * The server stores references only; whether a tool, source, prompt or model
@@ -110,14 +138,19 @@ export function revalidateWorkingContext(settings, cfg) {
     : null
   filterList('selected_data_sources', validSources, 'sources')
 
+  // Like the lists, the model is only checked against a catalog the config
+  // carries; without one there is nothing to check it against.
   if (typeof out.selected_model === 'string' && out.selected_model) {
-    const known = modelNames(cfg?.models).has(out.selected_model)
-      || !!parseGatewayModelKey(out.selected_model, cfg?.llmGateways || [])
-    if (!known) {
-      delete out.selected_model
-      dropped.model = true
+    if (Array.isArray(cfg?.models)) {
+      const known = modelNames(cfg.models).has(out.selected_model)
+        || !!parseGatewayModelKey(out.selected_model, cfg?.llmGateways || [])
+      if (!known) {
+        delete out.selected_model
+        dropped.model = true
+      }
     }
   } else if ('selected_model' in out) {
+    // Nothing to restore: an empty or malformed value is not a choice.
     delete out.selected_model
   }
 

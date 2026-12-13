@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { diffWorkingContext, describeDropped } from '../utils/workingContext'
+import { diffWorkingContext, describeDropped, rebaseEdits } from '../utils/workingContext'
 import { isKnownUser } from '../utils/userStorage'
 import { calculateBackoffDelay } from './usePollingWithBackoff'
 
@@ -13,6 +13,7 @@ const WRITE_DEBOUNCE_MS = 700
 // jitter, so an idle tab does not hammer storage that is down.
 const RETRY_BASE_MS = 2000
 const RETRY_MAX_MS = 120000
+const MAX_CONFLICT_ROUNDS = 3
 const ENDPOINT = '/api/user-settings'
 
 function readOwner() {
@@ -61,8 +62,15 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   const versionRef = useRef(0)
   const baselineRef = useRef(null)
   const hydratedForRef = useRef(null)
+  // The account the refs below belong to, and a counter bumped whenever it
+  // changes. Every load, save and retry captures the counter and drops its
+  // result if it moved, so a late response for the previous account can never
+  // touch this one's version, baseline or selections.
+  const identityRef = useRef(null)
+  const epochRef = useRef(0)
   const localChangeRef = useRef(false)
-  const inFlightRef = useRef(false)
+  // The epoch of the save in flight, or null.
+  const inFlightRef = useRef(null)
   const errorShownRef = useRef(false)
   const timerRef = useRef(null)
   const retryTimerRef = useRef(null)
@@ -93,26 +101,35 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     )
   }, [])
 
-  const hydrate = useCallback(async (forUser) => {
+  const hydrate = useCallback(async (forUser, epoch) => {
+    const stale = () => epochRef.current !== epoch
     setStatus('loading')
     // What the tab showed before the request, to tell later edits apart.
     const atStart = { ...latest.current.current }
     let res
+    let state
     try {
       res = await fetch(ENDPOINT)
+      if (stale()) return
+      if (res.status === 404) { setStatus('disabled'); return }
+      if (!res.ok) {
+        const message = await errorMessage(res)
+        if (!stale()) reportError(message, { loading: true })
+        return
+      }
+      state = await res.json()
     } catch (e) {
-      reportError(e?.message || 'network error', { loading: true })
+      if (!stale()) reportError(e?.message || 'network error', { loading: true })
       return
     }
-    if (hydratedForRef.current !== null && hydratedForRef.current !== forUser) return
-    if (res.status === 404) { setStatus('disabled'); return }
-    if (!res.ok) { reportError(await errorMessage(res), { loading: true }); return }
-    const state = await res.json()
+    if (stale()) return
     const server = (state && typeof state.settings === 'object' && state.settings) || {}
     versionRef.current = Number(state?.version) || 0
 
-    const owner = readOwner()
-    const foreignCache = !!owner && owner !== forUser
+    // A cache with no owner marker is not known to be this account's (it may
+    // predate the marker, or another account may have used this browser), so
+    // it is treated like another account's: it never seeds this one.
+    const foreignCache = readOwner() !== forUser
     const { settings: usable, dropped } = latest.current.revalidate(server)
 
     const target = foreignCache ? { ...latest.current.defaults, ...usable } : usable
@@ -149,35 +166,60 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     setWriteTick(t => t + 1)
   }, [reportError])
 
-  // Hydrate once per signed-in account, after the full config is in.
+  // Bind all sync state to the signed-in account as soon as it is known --
+  // before the full config is in, so the user never edits on top of another
+  // account's cache.
   useEffect(() => {
-    if (!active || !ready) return
-    if (hydratedForRef.current === user) return
-    const switched = hydratedForRef.current !== null
-    hydratedForRef.current = user
+    if (!active || identityRef.current === user) return
+    const switched = identityRef.current !== null
+    identityRef.current = user
+    epochRef.current += 1
     baselineRef.current = null
     versionRef.current = 0
     seedRef.current = null
     failuresRef.current = 0
+    inFlightRef.current = null
+    errorShownRef.current = false
     if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null }
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
     if (switched) {
       // A different account in the same tab starts clean: nothing the
       // previous one did counts as this account's edit.
       localChangeRef.current = false
       pristineRef.current = null
     }
-    // The cache belongs to another account: drop its selections now, before
-    // the request, so they are not shown or used even if loading fails.
-    const owner = readOwner()
-    if (owner && owner !== user) latest.current.apply(latest.current.defaults)
-    hydrate(user)
+    // The cache is not known to be this account's: drop its selections now,
+    // so they are not shown, edited or used even if loading fails. An edit
+    // already made (before the account was known) is moved onto the
+    // defaults rather than reverted.
+    if (readOwner() !== user) {
+      const { current, defaults } = latest.current
+      if (localChangeRef.current && pristineRef.current) {
+        latest.current.apply({ ...defaults, ...rebaseEdits(current, pristineRef.current, defaults) })
+        // Edits are now measured against the clean defaults.
+        pristineRef.current = { ...pristineRef.current, ...defaults }
+      } else {
+        latest.current.apply(defaults)
+      }
+    }
+  }, [active, user])
+
+  // Hydrate once per signed-in account, after the full config is in.
+  useEffect(() => {
+    if (!active || !ready || identityRef.current !== user) return
+    if (hydratedForRef.current === user) return
+    hydratedForRef.current = user
+    hydrate(user, epochRef.current)
   }, [active, ready, user, hydrate])
 
   const write = useCallback(async () => {
-    if (inFlightRef.current || baselineRef.current === null) return
+    if (inFlightRef.current !== null || baselineRef.current === null) return
     let changes = diffWorkingContext(latest.current.current, baselineRef.current)
     if (Object.keys(changes).length === 0) return
-    inFlightRef.current = true
+    const epoch = epochRef.current
+    // Late results for an account that is no longer signed in are dropped.
+    const stale = () => epochRef.current !== epoch
+    inFlightRef.current = epoch
     let failed = false
     const send = (expected) => fetch(ENDPOINT, {
       method: 'PATCH',
@@ -186,11 +228,16 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     })
     try {
       let res = await send(versionRef.current)
-      if (res.status === 409) {
-        // Another device saved first. Adopt its values for keys this tab did
-        // not change, then re-send only this tab's own changes.
+      if (stale()) return
+      // Another device saved first. Each refusal carries the newer record,
+      // so a few rounds settle even while other devices keep saving; after
+      // that the refusal is reported and retried with backoff like any error.
+      for (let round = 0; res && res.status === 409 && round < MAX_CONFLICT_ROUNDS; round += 1) {
+        // Adopt the saved values for keys this tab did not change, then
+        // re-send only this tab's own changes.
         let current = null
         try { current = (await res.json())?.detail?.current } catch { /* ignore */ }
+        if (stale()) return
         if (current && typeof current === 'object') {
           versionRef.current = Number(current.version) || 0
           const server = current.settings || {}
@@ -207,8 +254,16 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
           const { settings: usable } = latest.current.revalidate(others)
           if (Object.keys(usable).length) latest.current.apply(usable)
           baselineRef.current = { ...server, ...usable }
+          // The migration is settled: the cache has yielded to the saved
+          // record, and what is left to send is the user's own edits. Any
+          // later conflict compares against the adopted record, never the
+          // stale cache snapshot, or adopted values would count as edits.
+          seedRef.current = null
           changes = local
           res = Object.keys(changes).length ? await send(versionRef.current) : null
+          if (stale()) return
+        } else {
+          break
         }
       }
       if (res === null) {
@@ -217,24 +272,32 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
         return
       }
       if (!res.ok) {
+        const message = await errorMessage(res)
+        if (stale()) return
         failed = true
-        reportError(await errorMessage(res))
+        reportError(message)
         return
       }
+      const state = await res.json()
+      if (stale()) return
       // Only a confirmed save ends the migration; a failed one retries as a
       // seed, so it still yields to another browser's first save.
       seedRef.current = null
-      const state = await res.json()
       versionRef.current = Number(state?.version) || versionRef.current
       baselineRef.current = { ...baselineRef.current, ...changes }
       errorShownRef.current = false
       setStatus('ready')
     } catch (e) {
-      failed = true
-      reportError(e?.message || 'network error')
+      if (!stale()) {
+        failed = true
+        reportError(e?.message || 'network error')
+      }
     } finally {
-      inFlightRef.current = false
-      if (failed) {
+      if (inFlightRef.current === epoch) inFlightRef.current = null
+      if (stale()) {
+        // The account changed while this was out: its retry and follow-up
+        // belong to the previous account and are not scheduled.
+      } else if (failed) {
         failuresRef.current += 1
         const delay = calculateBackoffDelay(failuresRef.current, RETRY_BASE_MS, RETRY_MAX_MS)
         if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
@@ -282,7 +345,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       if (!localChangeRef.current) pristineRef.current = { ...latest.current.current }
       localChangeRef.current = true
     }
-    if (status === 'error' && baselineRef.current === null && active && ready) hydrate(user)
+    if (status === 'error' && baselineRef.current === null && active && ready
+        && identityRef.current === user) hydrate(user, epochRef.current)
   }, [status, active, ready, user, hydrate])
 
   return { status, noteLocalChange }
