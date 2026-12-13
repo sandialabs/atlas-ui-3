@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.user_identity import normalize_user_email
+from atlas.modules.mcp_tools.mcp_discovery import usable_tools
 
 logger = logging.getLogger(__name__)
 
@@ -572,7 +573,7 @@ class UserDiscoveryMixin:
             )
             logger.debug("Per-user discovery traceback for %s:", safe_server, exc_info=True)
             return None
-        return list(tools or [])
+        return usable_tools(server_name, tools)
 
     @staticmethod
     async def _open_and_list(client: Any) -> List[Any]:
