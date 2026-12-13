@@ -574,6 +574,33 @@ export function useChatConfig() {
     })()
   }, [user, currentModel, models, llmGateways, defaultModel])
 
+  // Return the selection to the deployment's default, as Atlas chose it (not
+  // a pick): used when the account's saved model preference was cleared, so
+  // a model this browser remembers is not promoted back into the account.
+  // Starts on the static default at once; a LiteLLM team default is
+  // confirmed by the server and replaces it unless the user picks meanwhile.
+  const resetCurrentModelToDefault = useCallback(() => {
+    const forUser = userRef.current
+    if (!isKnownUser(forUser)) return
+    const cfg = { models, llm_gateways: llmGateways, default_model: defaultModel }
+    const applyDefault = model => {
+      setCurrentModel(model)
+      currentModelRef.current = model
+      modelOwnerRef.current = forUser
+      autoSelectedRef.current = true
+      setCurrentModelAuto(true)
+      writeSavedModel(forUser, model, { auto: true })
+    }
+    const fallback = defaultModelOf(cfg)
+    if (fallback) applyDefault(fallback)
+    if (!hasGatewayDefault(cfg)) return
+    ;(async () => {
+      const serverModel = await fetchServerDefaultModel(forUser)
+      if (userRef.current !== forUser || !autoSelectedRef.current) return
+      if (serverModel && serverModel !== currentModelRef.current) applyDefault(serverModel)
+    })()
+  }, [models, llmGateways, defaultModel])
+
   // The current gateway model joins the list so every "look up the current
   // model's capabilities" call site finds it like any configured model.
   const modelsWithGateway = useMemo(
@@ -600,6 +627,7 @@ export function useChatConfig() {
     setIsCanvasOpen,
     currentModel,
     currentModelAuto,
+    resetCurrentModelToDefault,
     setCurrentModel: (model) => {
       setCurrentModel(model)
       currentModelRef.current = model

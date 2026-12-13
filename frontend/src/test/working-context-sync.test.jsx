@@ -64,6 +64,16 @@ describe('working context helpers', () => {
     expect(gone.dropped.model).toBe(true)
   })
 
+  it('keeps an explicitly cleared model preference as null', () => {
+    for (const cleared of [null, '']) {
+      const { settings, dropped } = revalidateWorkingContext({ selected_model: cleared }, { models: [{ name: 'gpt' }] })
+      expect(settings.selected_model).toBeNull()
+      expect(dropped.model).toBe(false)
+    }
+    // A malformed value is not a choice and is dropped.
+    expect(revalidateWorkingContext({ selected_model: 42 }, {}).settings).not.toHaveProperty('selected_model')
+  })
+
   it('moves only the edited delta of a list onto new defaults', () => {
     const pristine = { selected_tools: ['alice_a', 'alice_b'], rag_enabled: false }
     const current = { selected_tools: ['alice_a', 'alice_b', 'bob_x'], rag_enabled: true }

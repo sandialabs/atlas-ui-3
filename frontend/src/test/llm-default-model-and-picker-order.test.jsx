@@ -145,6 +145,29 @@ describe('useChatConfig starting model from llmconfig.yml', () => {
     expect(result.current.currentModelAuto).toBe(false)
   })
 
+  it('returns a picked model to the configured default when the account preference is cleared', async () => {
+    localStorage.setItem(`chatui-current-model:${USER}`, 'static-a')
+    mockFetch(config({ llm_gateways: [GATEWAY], default_model: 'static-b' }))
+    const { result } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(result.current.currentModel).toBe('static-a'))
+    expect(result.current.currentModelAuto).toBe(false)
+    act(() => result.current.resetCurrentModelToDefault())
+    expect(result.current.currentModel).toBe('static-b')
+    // Chosen by Atlas again, so the roaming settings do not save it back.
+    expect(result.current.currentModelAuto).toBe(true)
+    expect(localStorage.getItem(`chatui-current-model-auto:${USER}`)).toBe('1')
+  })
+
+  it('upgrades a cleared preference to the team default the server confirms', async () => {
+    localStorage.setItem(`chatui-current-model:${USER}`, 'static-b')
+    mockFetch(config())
+    const { result } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(result.current.currentModel).toBe('static-b'))
+    act(() => result.current.resetCurrentModelToDefault())
+    await waitFor(() => expect(result.current.currentModel).toBe(ALPHA_KEY))
+    expect(result.current.currentModelAuto).toBe(true)
+  })
+
   it('starts a fresh session on the default LiteLLM team model the server confirms', async () => {
     defaultModelResponse = () => ({ ok: true, json: async () => (
       { model: ALPHA_KEY, source: 'configured', team_label: 'Project Alpha' }) })

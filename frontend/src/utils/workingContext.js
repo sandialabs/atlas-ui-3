@@ -149,8 +149,13 @@ export function revalidateWorkingContext(settings, cfg) {
         dropped.model = true
       }
     }
+  } else if (out.selected_model === null || out.selected_model === '') {
+    // An explicitly cleared preference: the caller returns the selection to
+    // the deployment default instead of keeping a model this browser
+    // remembers (which would then be saved back to the account).
+    out.selected_model = null
   } else if ('selected_model' in out) {
-    // Nothing to restore: an empty or malformed value is not a choice.
+    // A malformed value is not a choice.
     delete out.selected_model
   }
 

@@ -46,10 +46,16 @@ const h = vi.hoisted(() => ({
   noteLocalChange: vi.fn(),
   createWorkspace: vi.fn(),
   makePromptActive: vi.fn(),
+  syncArgs: null,
+  resetModel: vi.fn(),
+  setModel: vi.fn(),
 }))
 
 vi.mock('../hooks/useWorkingContextSync', () => ({
-  useWorkingContextSync: () => ({ status: 'ready', noteLocalChange: h.noteLocalChange }),
+  useWorkingContextSync: (args) => {
+    h.syncArgs = args
+    return { status: 'ready', noteLocalChange: h.noteLocalChange }
+  },
 }))
 
 vi.mock('../contexts/WSContext', () => ({
@@ -78,6 +84,9 @@ vi.mock('../hooks/chat/useChatConfig', () => ({
     isInAdminGroup: false,
     fileExtraction: {},
     setIsCanvasOpen: vi.fn(),
+    currentModelAuto: false,
+    setCurrentModel: h.setModel,
+    resetCurrentModelToDefault: h.resetModel,
   }),
 }))
 
@@ -110,6 +119,7 @@ vi.mock('../hooks/chat/useSelections', async (importActual) => {
       setComplianceLevelFilter: vi.fn(),
       setRagEnabled: vi.fn(),
       applyWorkspace: h.applyWorkspace,
+      applyWorkingContext: vi.fn(),
       snapshotSelections: h.snapshotSelections,
     }),
   }
@@ -665,5 +675,15 @@ describe('account settings sync boundaries (issue #1306)', () => {
     h.noteLocalChange.mockClear()
     await act(async () => { await result.current.saveCurrentAsWorkspace('New') })
     expect(h.noteLocalChange).not.toHaveBeenCalled()
+  })
+
+  it('returns the model to the deployment default when the saved preference was cleared', () => {
+    renderChat()
+    act(() => { h.syncArgs.apply({ selected_model: null }) })
+    expect(h.resetModel).toHaveBeenCalledTimes(1)
+    expect(h.setModel).not.toHaveBeenCalled()
+    act(() => { h.syncArgs.apply({ selected_model: 'gpt' }) })
+    expect(h.setModel).toHaveBeenCalledWith('gpt')
+    expect(h.resetModel).toHaveBeenCalledTimes(1)
   })
 })

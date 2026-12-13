@@ -838,7 +838,7 @@ export const ChatProvider = ({ children }) => {
 		return ctx
 	}, [selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
 	const { applyWorkingContext } = selections
-	const { setCurrentModel: setConfigModel } = config
+	const { setCurrentModel: setConfigModel, resetCurrentModelToDefault, currentModelAuto } = config
 	const { setAgentModeEnabled, agentModeAvailable } = agent
 	const applyServerWorkingContext = useCallback(ctx => {
 		applyWorkingContext(ctx)
@@ -847,9 +847,13 @@ export const ChatProvider = ({ children }) => {
 		// explicit choice, and an automatic default must not replace it later.
 		if (typeof ctx.selected_model === 'string' && ctx.selected_model) {
 			setConfigModel(ctx.selected_model)
+		} else if (ctx.selected_model === null && !currentModelAuto) {
+			// The account's preference was cleared: follow the deployment
+			// default again rather than re-saving this browser's old pick.
+			resetCurrentModelToDefault?.()
 		}
 		if (agentModeAvailable && typeof ctx.agent_mode_enabled === 'boolean') setAgentModeEnabled(ctx.agent_mode_enabled)
-	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, agentModeAvailable, setAgentModeEnabled])
+	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled])
 	const revalidateServerWorkingContext = useCallback(ctx => revalidateWorkingContext(ctx, {
 		tools: config.tools,
 		prompts: config.prompts,
