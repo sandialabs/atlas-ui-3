@@ -4,7 +4,9 @@ on:
   push:
     branches: [ main, develop ]
   pull_request:
-    branches: [ main ]
+    # The follow-up PRs target the security-audit branch. Include it so the
+    # summary-fixtures job runs on those heads, not only on pull requests to main.
+    branches: [ main, fix/security-audit-reporting-20261107 ]
   schedule:
     # Run security checks daily at 2 AM UTC
     - cron: '0 2 * * *'
@@ -88,12 +90,33 @@ jobs:
         deps = data.get("dependencies")
         if not isinstance(deps, list) or not deps:
             raise SystemExit("pip-audit report has no dependencies array")
-        skipped = [d.get("name") for d in deps if d.get("skip_reason")]
+        skipped = [d.get("name") for d in deps if isinstance(d, dict) and d.get("skip_reason")]
         if skipped:
             raise SystemExit(f"pip-audit skipped packages: {skipped}")
-        unaudited = [d.get("name") for d in deps if not isinstance(d.get("vulns"), list)]
-        if unaudited:
-            raise SystemExit(f"pip-audit entries without a vulns list: {unaudited}")
+        # Same advisory shape as the summary filter: string name and version,
+        # and each vuln has a string id and a fix_versions array of strings.
+        # An empty fix_versions list is valid (no fix is known yet).
+        invalid = []
+        for dep in deps:
+            name = dep.get("name") if isinstance(dep, dict) else None
+            label = name if isinstance(name, str) else "<entry>"
+            vulns = dep.get("vulns") if isinstance(dep, dict) else None
+            version = dep.get("version") if isinstance(dep, dict) else None
+            if not isinstance(name, str) or not isinstance(version, str) or not isinstance(vulns, list):
+                invalid.append(label)
+                continue
+            for vuln in vulns:
+                fixes = vuln.get("fix_versions") if isinstance(vuln, dict) else None
+                if (
+                    not isinstance(vuln, dict)
+                    or not isinstance(vuln.get("id"), str)
+                    or not isinstance(fixes, list)
+                    or any(not isinstance(fix, str) for fix in fixes)
+                ):
+                    invalid.append(label)
+                    break
+        if invalid:
+            raise SystemExit(f"pip-audit report has an invalid advisory row: {invalid}")
         print(f"pip-audit report validated: {len(deps)} locked packages audited")
         PY
 
@@ -594,40 +617,82 @@ jobs:
 
     # Comment on PR with security summary. Fork PRs get a read-only
     # GITHUB_TOKEN, so the API call returns 403 "Resource not accessible by
-    # integration"; the summary is still uploaded as an artifact. Guard against
-    # forks and keep a future permission surprise from failing the workflow.
+    # integration"; the summary is still uploaded as an artifact. The posted
+    # body stays under GitHub's 65536-character comment limit. If the post
+    # fails, the previous result comment is replaced with a short notice and
+    # the step fails, so an old result is not left in place.
     - name: Comment PR with Security Summary
       if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-      continue-on-error: true
       uses: actions/github-script@v9
       with:
         script: |
           const fs = require('fs');
+          // security-comment-lib:start
+          function boundSecurityComment(summary) {
+            const marker = '<!-- security-scan-summary -->';
+            const header = `${marker}\n## Security Scan Results\n\n`;
+            const note = '\n\nThe rendered summary was truncated to fit GitHub\'s comment limit. The full report is in the security-summary workflow artifact and the job log.\n';
+            const limit = 65000;
+            const body = header + summary;
+            if (body.length <= limit) return body;
+            let budget = limit - header.length - note.length;
+            if (budget < 0) budget = 0;
+            let cut = summary.slice(0, budget);
+            const newline = cut.lastIndexOf('\n');
+            if (newline > 0) cut = cut.slice(0, newline);
+            const bounded = header + cut + note;
+            return bounded.length <= limit ? bounded : bounded.slice(0, limit);
+          }
+          async function publishSecurityComment(deps) {
+            const marker = '<!-- security-scan-summary -->';
+            const fallback = `${marker}\n## Security Scan Results\n\n**ERROR:** The security summary could not be posted. The full report is in the security-summary workflow artifact and the job log. The previous result was replaced so it is not left in place.\n`;
+            const comments = await deps.github.paginate(deps.github.rest.issues.listComments, {
+              issue_number: deps.context.issue.number,
+              owner: deps.context.repo.owner,
+              repo: deps.context.repo.repo,
+              per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            async function upsert(text) {
+              if (existing) {
+                await deps.github.rest.issues.updateComment({
+                  owner: deps.context.repo.owner,
+                  repo: deps.context.repo.repo,
+                  comment_id: existing.id,
+                  body: text,
+                });
+              } else {
+                await deps.github.rest.issues.createComment({
+                  issue_number: deps.context.issue.number,
+                  owner: deps.context.repo.owner,
+                  repo: deps.context.repo.repo,
+                  body: text,
+                });
+              }
+            }
+            try {
+              await upsert(deps.body);
+            } catch (err) {
+              deps.core.warning(String(err));
+              try {
+                await upsert(fallback);
+              } catch (fallbackErr) {
+                const message = `Security summary comment failed and the previous result could not be replaced: ${fallbackErr}`;
+                deps.core.setFailed(message);
+                throw new Error(message);
+              }
+              const message = `Security summary comment failed; the previous result was replaced with a short notice: ${err}`;
+              deps.core.setFailed(message);
+              throw new Error(message);
+            }
+          }
+          // security-comment-lib:end
           const summary = fs.existsSync('security-summary.md')
             ? fs.readFileSync('security-summary.md', 'utf8')
             : '**ERROR:** security summary was not generated; see the workflow logs.';
-          
-          // Find and update existing security comment, or create a new one
-          const comments = await github.rest.issues.listComments({
-            issue_number: context.issue.number,
-            owner: context.repo.owner,
-            repo: context.repo.repo,
+          await publishSecurityComment({
+            github,
+            context,
+            core,
+            body: boundSecurityComment(summary),
           });
-          const marker = '<!-- security-scan-summary -->';
-          const body = `${marker}\n## Security Scan Results\n\n${summary}`;
-          const existing = comments.data.find(c => c.body.includes(marker));
-          if (existing) {
-            await github.rest.issues.updateComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              comment_id: existing.id,
-              body: body,
-            });
-          } else {
-            await github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: body,
-            });
-          }

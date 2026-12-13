@@ -233,4 +233,72 @@ run_pip_scan("malformed document then valid", json.dumps({"not": "pip"}) + json.
              "not a single JSON document")
 run_pip_scan("leading whitespace", " \n\t" + json.dumps(pip), 0, "locked packages audited")
 run_pip_scan("leading bom", "\ufeff" + json.dumps(pip), 0, "locked packages audited")
+missing_id = copy.deepcopy(pip)
+del missing_id["dependencies"][0]["vulns"][0]["id"]
+run("pip advisory missing id", (missing_id, npm, bandit), 1, 1,
+    ("not valid pip-audit JSON",),
+    absent=("**1 vulnerabilities found**", "No known vulnerabilities found."))
+run_pip_scan("advisory missing id", missing_id, 1, "invalid advisory row")
+missing_fix = copy.deepcopy(pip)
+del missing_fix["dependencies"][0]["vulns"][0]["fix_versions"]
+run_pip_scan("advisory missing fix_versions", missing_fix, 1, "invalid advisory row")
+empty_fix = copy.deepcopy(pip)
+empty_fix["dependencies"][0]["vulns"][0]["fix_versions"] = []
+run("pip advisory empty fix_versions", (empty_fix, npm, bandit), 0,
+    fragments=("**1 vulnerabilities found**",))
+run_pip_scan("advisory empty fix_versions", empty_fix, 0, "locked packages audited")
+
+comment_step = next(step for step in workflow["jobs"]["security-summary"]["steps"]
+                    if step["name"] == "Comment PR with Security Summary")
+comment_script = comment_step["with"]["script"]
+lib_start = comment_script.index("// security-comment-lib:start")
+lib_end = comment_script.index("// security-comment-lib:end")
+comment_lib = comment_script[lib_start:lib_end]
+node_check = r"""
+const assert = require('assert');
+""" + comment_lib + r"""
+(async () => {
+  const huge = ('row of advisory text\n').repeat(8000);
+  const bounded = boundSecurityComment(huge);
+  assert.ok(bounded.length <= 65000, bounded.length);
+  assert.ok(bounded.includes('truncated to fit GitHub'));
+  assert.ok(bounded.includes('security-summary workflow artifact'));
+  assert.ok(bounded.startsWith('<!-- security-scan-summary -->'));
+  const short = boundSecurityComment('hello summary\n');
+  assert.ok(short.includes('hello summary'));
+  assert.ok(!short.includes('truncated to fit'));
+
+  const calls = [];
+  const github = {
+    paginate: async () => [{ id: 9, body: '<!-- security-scan-summary -->\nold result' }],
+    rest: { issues: {
+      updateComment: async (args) => {
+        if (args.body.includes('TOO-BIG')) throw new Error('body is too long');
+        calls.push(args.body);
+      },
+      createComment: async () => { throw new Error('should update the existing comment'); },
+    } },
+  };
+  const context = { issue: { number: 1 }, repo: { owner: 'o', repo: 'r' } };
+  let failed = '';
+  const core = { warning() {}, setFailed(message) { failed = message; } };
+  await assert.rejects(
+    () => publishSecurityComment({ github, context, core, body: 'TOO-BIG' }),
+    /replaced with a short notice/,
+  );
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes('could not be posted'));
+  assert.ok(calls[0].includes('previous result was replaced'));
+  assert.ok(!calls[0].includes('old result'));
+  assert.ok(failed.includes('replaced with a short notice'));
+  console.log('comment-bound ok', bounded.length);
+})();
+"""
+with tempfile.TemporaryDirectory() as directory:
+    program = Path(directory) / "comment-bound.js"
+    program.write_text(node_check, encoding="utf-8")
+    proc = subprocess.run(["node", str(program)], text=True, capture_output=True)
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+passed += 1
+print(f"PASS comment body bound: {proc.stdout.strip()}")
 print(f"{passed}/{passed} passed")
