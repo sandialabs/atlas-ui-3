@@ -56,6 +56,12 @@ const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange =
   const [editingId, setEditingId] = useState(null)
   const [draft, setDraft] = useState(emptyDraft)
   const [saving, setSaving] = useState(false)
+  // The host's close callback is read when the save resolves, not when it
+  // started: while a slow request is in flight the user can dirty another tab,
+  // and a callback captured at click time would close over the old dirty
+  // flags and skip that tab's guard.
+  const onSaveAndCloseRef = useRef(onSaveAndClose)
+  onSaveAndCloseRef.current = onSaveAndClose
   // Set when the last save of the open editor failed, so the error shows next
   // to the editor rather than only at the top of a possibly long list.
   const [saveFailed, setSaveFailed] = useState(false)
@@ -168,7 +174,7 @@ const PromptManager = ({ intent = null, onIntentConsumed = null, onDirtyChange =
   }
 
   const handleSaveAndClose = async () => {
-    if (await commitDraft()) onSaveAndClose?.()
+    if (await commitDraft()) onSaveAndCloseRef.current?.()
   }
 
   const handleDelete = async (prompt) => {

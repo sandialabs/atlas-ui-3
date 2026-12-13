@@ -447,13 +447,16 @@ describe('Save and Close from every tab', () => {
       expect(screen.queryByRole('dialog', { name: /Unsaved/ })).not.toBeInTheDocument()
     })
 
-    it('closes from a clean General tab too, like the tools tab', () => {
+    it('closes from a clean General tab too, without writing the untouched draft', () => {
       const onClose = vi.fn()
-      renderPanel({ onClose, initialTab: 'general' })
+      const updateSettings = vi.fn()
+      renderPanel({ onClose, initialTab: 'general' }, { updateSettings })
 
       fireEvent.click(screen.getByRole('button', { name: 'Save and Close' }))
 
       expect(onClose).toHaveBeenCalledTimes(1)
+      // The draft may be older than a change another browser tab saved.
+      expect(updateSettings).not.toHaveBeenCalled()
     })
 
     it('still asks about staged tool selections before closing', () => {

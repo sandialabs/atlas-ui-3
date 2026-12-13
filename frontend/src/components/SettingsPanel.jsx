@@ -393,9 +393,11 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
 
   // General's "Save and Close". The draft is written through the settings
   // hook (local storage, no request), then the panel closes through the
-  // other tabs' guards.
+  // other tabs' guards. A clean draft is not written: it is only loaded on
+  // mount, so it can be older than a change another browser tab has saved
+  // since, and writing it back would undo that change.
   const handleSaveAndClose = () => {
-    saveSettings(settings)
+    if (generalDirtyRef.current) saveSettings(settings)
     saveAndClose('general')
   }
 

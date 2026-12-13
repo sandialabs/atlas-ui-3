@@ -100,6 +100,26 @@ describe('PromptManager Save and Close', () => {
     expect(screen.getByDisplayValue('Strict reviewer')).toBeInTheDocument()
   })
 
+  it('calls the host close callback current when the save resolves', async () => {
+    let resolveCreate
+    const createUserPrompt = vi.fn(() => new Promise(resolve => { resolveCreate = resolve }))
+    mockChat({ createUserPrompt })
+    const staleClose = vi.fn()
+    const currentClose = vi.fn()
+    const { rerender } = render(<PromptManager onSaveAndClose={staleClose} />)
+
+    openNewEditor()
+    fireEvent.click(screen.getByRole('button', { name: /Save and Close/ }))
+
+    // While the request is in flight another tab goes dirty, so the host
+    // hands down a callback that knows to ask about it.
+    rerender(<PromptManager onSaveAndClose={currentClose} />)
+    resolveCreate({ id: 'p2' })
+
+    await waitFor(() => expect(currentClose).toHaveBeenCalledTimes(1))
+    expect(staleClose).not.toHaveBeenCalled()
+  })
+
   it('plain Save keeps the host open even when it succeeds', async () => {
     const createUserPrompt = vi.fn().mockResolvedValue({ id: 'p2' })
     mockChat({ createUserPrompt })
