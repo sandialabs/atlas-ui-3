@@ -389,8 +389,8 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
 
   // Save handler. "Save and Close" commits the staged selections and then
   // dismisses. Standalone that closes this modal. Embedded it dismisses the
-  // whole combined panel via onSaveAndClose, which still asks about an
-  // unsaved prompt draft elsewhere -- the tools guard is skipped because the
+  // whole combined panel via onSaveAndClose, which still asks about unsaved
+  // work on the other tabs (prompt draft, General settings) -- the tools guard is skipped because the
   // commit that just ran is the reason the panel is closing (the parent's
   // copy of the dirty flag only updates in an effect, so the regular guard
   // would read it as still dirty and ask about changes that were just saved).

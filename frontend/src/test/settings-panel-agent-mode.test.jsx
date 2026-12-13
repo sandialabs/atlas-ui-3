@@ -175,10 +175,10 @@ describe('SettingsPanel agent mode settings', () => {
     fireEvent.click(await screen.findByRole('tab', { name: /General/ }))
     fireEvent.click(await screen.findByRole('switch', { name: 'Reduce helper text' }))
 
-    // Touch another draft-backed setting so Save Changes is enabled, then save.
+    // Touch another draft-backed setting so there is a draft to save, then save.
     const [temperature] = await screen.findAllByRole('slider')
     fireEvent.change(temperature, { target: { value: '0.9' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save and Close' }))
 
     expect(updateSettings).toHaveBeenLastCalledWith(
       expect.objectContaining({ reduceHelpText: true, llmTemperature: 0.9 })
@@ -200,7 +200,7 @@ describe('SettingsPanel agent mode settings', () => {
     fireEvent.click(await screen.findByRole('tab', { name: /General/ }))
     const [temperature] = await screen.findAllByRole('slider')
     fireEvent.change(temperature, { target: { value: '0.9' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save and Close' }))
 
     expect(updateSettings).toHaveBeenCalledTimes(1)
     const payload = updateSettings.mock.calls[0][0]

@@ -72,9 +72,12 @@ export function useAdminConfigActions() {
     currentEndpointRef.current = null
   }, [])
 
+  // Resolves true when the configuration was saved and false when it was not
+  // (the error is raised as a notification), so callers can keep an editor
+  // open over a failed save.
   const saveConfig = useCallback(async (content) => {
     const currentEndpoint = currentEndpointRef.current
-    if (!currentEndpoint) return
+    if (!currentEndpoint) return false
 
     try {
       let payload
@@ -107,8 +110,10 @@ export function useAdminConfigActions() {
       addNotification('Configuration saved successfully: ' + result.message, 'success')
 
       await loadSystemStatus()
+      return true
     } catch (err) {
       addNotification('Error saving configuration: ' + err.message, 'error')
+      return false
     }
   }, [addNotification, loadSystemStatus])
 

@@ -1,6 +1,6 @@
 # Tools and Settings Panel (issue #836)
 
-Last updated: 2026-12-11
+Last updated: 2026-12-12
 
 The top bar used to carry three separate entry points -- a wrench for tools and
 integrations, a gear for settings, and a sun/moon for the theme. They are now
@@ -32,6 +32,37 @@ remembers the tab you were last on for the rest of the session.
 Tool selections are still staged: change what is enabled, then **Save and Close**.
 Switching tabs keeps pending selections, and closing the panel with unsaved
 selections still raises the save/discard prompt.
+
+## Saving and closing
+
+Every tab ends the same way: one button at the bottom that takes you out of the
+panel (issue #1309).
+
+| Tab | Footer button | What it does |
+| --- | ------------- | ------------ |
+| Tools & Integrations | **Save and Close** (and **Discard Changes**) | Saves the staged selections and closes the panel |
+| General | **Save and Close** (and **Cancel**, **Reset to Defaults**) | Saves the temperature, agent iterations, debug and helper-text settings and closes the panel. **Cancel** throws the unsaved General changes away and closes |
+| Prompts | **Done**; the prompt editor has **Save** and **Save and Close** | **Save** stores the prompt and keeps you in the library, so you can write several in a row. **Save and Close** stores it and closes the panel |
+| Data Sources | **Done** | Closes the panel. Source changes apply as you make them, so there is nothing to save |
+| User Info | **Done** | Closes the panel |
+| Admin | **Done** | Closes the panel. Admin configuration is saved inside each card's editor (**Save** keeps the editor open, **Done** saves and closes it) |
+
+Switches that already apply immediately -- the theme, **Auto-Approve Tool
+Calls**, **Compact Tool Messages**, **Reduce helper text**, debug mode, and the
+audio buttons -- do not wait for **Save and Close**.
+
+Unsaved work on *another* tab is never dropped silently. Save and Close, Done,
+the X, Escape, and clicking outside the panel all check every tab first and
+switch to the one that still has changes:
+
+- an unfinished prompt in the editor asks whether to discard it;
+- unsaved **General** settings ask whether to save or discard them;
+- staged tool selections ask whether to save or discard them.
+
+Choosing **Cancel** in any of these prompts keeps the panel open with your
+changes intact. If a save fails -- for example, the server rejects a prompt or
+an admin configuration -- the panel and the editor stay open and the error is
+shown, so nothing you typed is lost.
 
 ## Light and dark mode
 

@@ -189,7 +189,7 @@ describe('Retro Design System attribution and CSS isolation', () => {
     const chat = readFileSync('src/components/ChatArea.jsx', 'utf8')
     expect(index).toContain('var(--atlas-user-bubble-bg')
     expect(settings).toContain('atlas-theme-backdrop')
-    expect(settings).toMatch(/<RetroButton[\s\S]*Cancel[\s\S]*<RetroButton[\s\S]*Save Changes/)
+    expect(settings).toMatch(/<RetroButton[\s\S]*Cancel[\s\S]*<RetroButton[\s\S]*Save and Close/)
     expect(chat).toContain('atlas-theme-accent-fill')
     expect(index).toContain('.atlas-status-red')
   })

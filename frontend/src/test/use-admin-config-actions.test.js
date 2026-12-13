@@ -79,6 +79,30 @@ describe('useAdminConfigActions', () => {
     expect(hook.result.current.notifications[0].message).toContain('boom')
   })
 
+  // AdminModal's Done keeps the editor open over a failed save (issue #1309),
+  // so the result has to say whether the save went through.
+  it('resolves true for a saved config and false for a failed one', async () => {
+    const { result } = renderHook(() => useAdminConfigActions())
+    act(() => { result.current.openModal('t', 'x', 'banners') })
+    let saved
+    await act(async () => { saved = await result.current.saveConfig('x') })
+    expect(saved).toBe(true)
+
+    global.fetch = vi.fn(() => Promise.resolve({
+      ok: false, status: 500, json: () => Promise.resolve({ detail: 'boom' }),
+    }))
+    await act(async () => { saved = await result.current.saveConfig('x') })
+    expect(saved).toBe(false)
+  })
+
+  it('resolves false when no editor endpoint is open', async () => {
+    const { result } = renderHook(() => useAdminConfigActions())
+    let saved
+    await act(async () => { saved = await result.current.saveConfig('x') })
+    expect(saved).toBe(false)
+    expect(global.fetch).not.toHaveBeenCalled()
+  })
+
   it('auto-dismisses notifications, later for errors than for successes', () => {
     const { result } = renderHook(() => useAdminConfigActions())
 
