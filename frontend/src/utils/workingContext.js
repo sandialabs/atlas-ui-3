@@ -145,7 +145,11 @@ export function revalidateWorkingContext(settings, cfg) {
       const known = modelNames(cfg.models).has(out.selected_model)
         || !!parseGatewayModelKey(out.selected_model, cfg?.llmGateways || [])
       if (!known) {
-        delete out.selected_model
+        // Not offered here: fall back to the deployment default, as for a
+        // cleared preference, so this browser's remembered pick is not
+        // saved over the account's model (which stays saved for devices
+        // that can use it).
+        out.selected_model = null
         dropped.model = true
       }
     }

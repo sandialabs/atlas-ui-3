@@ -39,7 +39,8 @@ describe('working context helpers', () => {
     expect(settings.selected_tools).toEqual(['calc_add'])
     expect(settings.selected_prompts).toEqual(['p_x'])
     expect(settings.selected_data_sources).toEqual(['rag:docs'])
-    expect(settings).not.toHaveProperty('selected_model')
+    // Unavailable here: returned to the default rather than left to a cached pick.
+    expect(settings.selected_model).toBeNull()
     expect(settings.rag_enabled).toBe(true)
     expect(describeDropped(dropped)).toMatch(/1 tool, 1 prompt, 1 data source, the selected model/)
   })
@@ -60,7 +61,7 @@ describe('working context helpers', () => {
     expect(kept.settings.selected_model).toBe('gpt')
     expect(kept.dropped.model).toBe(false)
     const gone = revalidateWorkingContext({ selected_model: 'gpt' }, { models: [] })
-    expect(gone.settings).not.toHaveProperty('selected_model')
+    expect(gone.settings.selected_model).toBeNull()
     expect(gone.dropped.model).toBe(true)
   })
 
@@ -568,6 +569,38 @@ describe('useWorkingContextSync', () => {
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body.changes.selected_tools).toEqual(['bob_tool'])
     expect(body.changes.rag_enabled).toBe(true)
+  })
+
+  it('does not save a cached model over an account model this browser cannot use', async () => {
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return json(200, { settings: {}, version: 5 })
+      return json(200, { settings: { selected_model: 'model_b', selected_tools: ['a'] }, version: 4 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => {
+      const [ctx, setCtx] = useState({ selected_tools: ['a'], selected_model: 'model_a' })
+      const sync = useWorkingContextSync({
+        enabled: true,
+        user: 'alice@example.com',
+        ready: true,
+        current: ctx,
+        // Like ChatContext: a null model returns to the automatic default,
+        // which is not part of the synced context.
+        apply: next => setCtx(prev => {
+          const out = { ...prev, ...next }
+          if (out.selected_model === null) delete out.selected_model
+          return out
+        }),
+        revalidate: s => revalidateWorkingContext(s, { models: [{ name: 'model_a' }] }),
+        defaults: {},
+        toast,
+      })
+      return { ctx, sync }
+    })
+    await waitFor(() => expect(result.current.ctx).not.toHaveProperty('selected_model'))
+    await new Promise(r => setTimeout(r, 900))
+    expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')).toHaveLength(0)
+    expect(toast.info.mock.calls[0][0]).toMatch(/the selected model/)
   })
 
   it('does nothing when the deployment has not enabled it', async () => {
