@@ -130,8 +130,28 @@ run("npm two documents", (pip, json.dumps(npm) + json.dumps(clean), bandit), 1, 
     absent=("**1 vulnerabilities:**", "No vulnerabilities found."))
 unequal = copy.deepcopy(npm)
 unequal["metadata"]["vulnerabilities"].update(moderate=2, total=2)
-run("npm advisory count differs from package count", (pip, unequal, bandit), 0,
-    fragments=("**2 vulnerabilities:**", "demo&#45;pkg | moderate"))
+run("npm bucket count differs from package rows", (pip, unequal, bandit), 1, 1, kept,
+    absent=("**2 vulnerabilities:**", "No vulnerabilities found."))
+under = copy.deepcopy(npm)
+under["vulnerabilities"]["demo-pkg"]["severity"] = "critical"
+run("npm headline understates package severity", (pip, under, bandit), 1, 1, kept,
+    absent=("**1 vulnerabilities:**", "No vulnerabilities found."))
+multi = copy.deepcopy(npm)
+multi["vulnerabilities"]["demo-pkg"]["severity"] = "high"
+multi["vulnerabilities"]["demo-pkg"]["via"] = [
+    {"name": "demo-pkg", "severity": "moderate"},
+    {"name": "demo-pkg", "severity": "high"},
+    {"name": "demo-pkg", "severity": "high"},
+]
+multi["metadata"]["vulnerabilities"] = {
+    "info": 0, "low": 0, "moderate": 0, "high": 1, "critical": 0, "total": 1}
+run("npm several via advisories one package row", (pip, multi, bandit), 0,
+    fragments=("**1 vulnerabilities:** 0 critical, 1 high, 0 moderate, 0 low, 0 info",))
+prefixed = json.dumps(npm)
+run("npm leading whitespace", (pip, " \n\t" + prefixed, bandit), 0,
+    fragments=("**1 vulnerabilities:**",))
+run("npm leading bom", (pip, "\ufeff" + prefixed, bandit), 0,
+    fragments=("**1 vulnerabilities:**",))
 
 run_scan("valid findings", npm, 0, "npm audit report validated")
 run_scan("clean", clean, 0, "npm audit report validated")
@@ -142,6 +162,14 @@ run_scan("positive counts with empty map", pos_empty, 1,
          "severity counts do not match the vulnerabilities map")
 run_scan("two documents", json.dumps(npm) + json.dumps(clean), 1,
          "not a single JSON document")
+run_scan("bucket count differs from package rows", unequal, 1,
+         "severity counts do not match the vulnerabilities map")
+run_scan("headline understates package severity", under, 1,
+         "severity counts do not match the vulnerabilities map")
+run_scan("several via advisories one package row", multi, 0, "npm audit report validated")
+run_scan("leading whitespace", " \n\t" + prefixed, 0, "npm audit report validated")
+run_scan("leading bom", "\ufeff" + prefixed, 0, "npm audit report validated")
+run_scan("bom then whitespace", "\ufeff\n " + prefixed, 0, "npm audit report validated")
 bool_count = copy.deepcopy(npm)
 bool_count["metadata"]["vulnerabilities"]["moderate"] = True
 run_scan("boolean count", bool_count, 1, "missing vulnerability metadata")

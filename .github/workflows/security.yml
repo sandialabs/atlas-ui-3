@@ -103,10 +103,14 @@ jobs:
         from pathlib import Path
 
         # Exactly one JSON value. A whitespace-only file is not a document,
-        # and a second value is trailing data. Bucket totals count advisories,
-        # so they need not equal the map length, but a zero total with
-        # packages (or a positive total with none) is an incomplete report.
-        raw = Path("npm-audit-report.json").read_text(encoding="utf-8")
+        # and a second value is trailing data. Leading whitespace and a UTF-8
+        # BOM are ignored, matching jq -s in the summary. npm audit v2
+        # metadata buckets count package rows by .severity. A row's via list
+        # can hold several advisories, and a via dependency can have a
+        # different severity than the row, so the buckets are checked against
+        # the rows rather than via entries.
+        raw = Path("npm-audit-report.json").read_text(encoding="utf-8-sig")
+        raw = raw.lstrip(" \t\r\n\ufeff")
         try:
             data, end = json.JSONDecoder().raw_decode(raw)
         except json.JSONDecodeError as exc:
@@ -126,8 +130,15 @@ jobs:
             for bucket in buckets
         ):
             raise SystemExit("npm audit report missing vulnerability metadata")
-        total = sum(counts[bucket] for bucket in buckets)
-        if (total == 0) != (len(vulns) == 0):
+        row_counts = {bucket: 0 for bucket in buckets}
+        for entry in vulns.values():
+            severity = entry.get("severity") if isinstance(entry, dict) else None
+            if severity not in row_counts:
+                raise SystemExit(
+                    "npm audit severity counts do not match the vulnerabilities map"
+                )
+            row_counts[severity] += 1
+        if any(counts[bucket] != row_counts[bucket] for bucket in buckets):
             raise SystemExit(
                 "npm audit severity counts do not match the vulnerabilities map"
             )
@@ -343,9 +354,13 @@ jobs:
   summary-fixtures:
     name: Security Summary Fixtures
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
     - name: Install jq and PyYAML
       run: sudo apt-get update && sudo apt-get install -y jq python3-yaml
@@ -436,12 +451,13 @@ jobs:
         # Require exactly one JSON document. jq without -s exits 0 and prints
         # nothing for a whitespace-only file, and [ -s ] treats that file as
         # present, so an empty count used to fall through to the clean line.
-        # The total is the sum of the five buckets only; metadata also carries
-        # a "total" key, and summing every value would double-count. Bucket
-        # totals count advisories, not map entries, so the numbers need not
-        # match, but a zero total with packages (or a positive total with
-        # none) is an incomplete report and must not be rendered.
-        # shellcheck disable=SC2016  # $v and $map are jq variables, not shell
+        # jq -s accepts leading whitespace and a UTF-8 BOM. The total is the
+        # sum of the five buckets only; metadata also carries a "total" key,
+        # and summing every value would double-count. npm audit v2 buckets
+        # count package rows by .severity. via can list several advisories,
+        # so a bucket is accepted only when it equals the number of rows of
+        # that severity.
+        # shellcheck disable=SC2016  # $v, $map, and $sev are jq variables
         NPM_COUNTS_FILTER='if length != 1 then error("expected exactly one npm audit document") else .[0] end
           | .metadata.vulnerabilities as $v
           | .vulnerabilities as $map
@@ -450,12 +466,12 @@ jobs:
               and all(["info", "low", "moderate", "high", "critical"][];
                 ($v[.] | type) == "number" and ($v[.] >= 0) and ($v[.] == ($v[.] | floor)))
               and all($map[];
-                type == "object" and (.severity | type) == "string"
+                type == "object" and (.severity | IN("info", "low", "moderate", "high", "critical"))
                 and (.via | type) == "array" and all(.via[];
                   type == "string" or (type == "object" and (.name | type) == "string"))
                 and ((.fixAvailable | type) == "boolean" or (.fixAvailable | type) == "object"))
-              and ((($v.info + $v.low + $v.moderate + $v.high + $v.critical) == 0)
-                   == ($map | length == 0))
+              and all(["info", "low", "moderate", "high", "critical"][];
+                . as $sev | ($v[$sev] == ([$map[] | select(.severity == $sev)] | length)))
             then [($v.info + $v.low + $v.moderate + $v.high + $v.critical), $v.critical, $v.high, $v.moderate, $v.low, $v.info] | @tsv
             else error("incomplete npm audit report") end'
         if [ ! -s "$REPORT" ]; then
