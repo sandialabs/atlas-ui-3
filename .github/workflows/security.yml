@@ -70,8 +70,21 @@ jobs:
         fi
         python - <<'PY'
         import json
-        with open("pip-audit-report.json", encoding="utf-8") as report:
-            data = json.load(report)
+        from pathlib import Path
+
+        # One JSON document. A second value is trailing data, including a
+        # malformed object before a valid report. Leading whitespace and a
+        # UTF-8 BOM are ignored, matching jq -s in the summary.
+        raw = Path("pip-audit-report.json").read_text(encoding="utf-8-sig")
+        raw = raw.lstrip(" \t\r\n\ufeff")
+        try:
+            data, end = json.JSONDecoder().raw_decode(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(
+                f"pip-audit report is not a single JSON document: {exc}"
+            ) from exc
+        if raw[end:].strip() or not isinstance(data, dict):
+            raise SystemExit("pip-audit report is not a single JSON document")
         deps = data.get("dependencies")
         if not isinstance(deps, list) or not deps:
             raise SystemExit("pip-audit report has no dependencies array")
@@ -130,14 +143,31 @@ jobs:
             for bucket in buckets
         ):
             raise SystemExit("npm audit report missing vulnerability metadata")
+        def row_ok(entry):
+            # Same row contract as the summary jq filter: a severity bucket,
+            # a via list of strings or {name: string} objects, and a boolean
+            # or object fixAvailable.
+            if not isinstance(entry, dict):
+                return False
+            if entry.get("severity") not in buckets:
+                return False
+            via = entry.get("via")
+            if not isinstance(via, list):
+                return False
+            for item in via:
+                if isinstance(item, str):
+                    continue
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    continue
+                return False
+            fix = entry.get("fixAvailable")
+            return isinstance(fix, bool) or isinstance(fix, dict)
+
         row_counts = {bucket: 0 for bucket in buckets}
         for entry in vulns.values():
-            severity = entry.get("severity") if isinstance(entry, dict) else None
-            if severity not in row_counts:
-                raise SystemExit(
-                    "npm audit severity counts do not match the vulnerabilities map"
-                )
-            row_counts[severity] += 1
+            if not row_ok(entry):
+                raise SystemExit("npm audit report has an invalid vulnerability row")
+            row_counts[entry["severity"]] += 1
         if any(counts[bucket] != row_counts[bucket] for bucket in buckets):
             raise SystemExit(
                 "npm audit severity counts do not match the vulnerabilities map"
@@ -416,20 +446,26 @@ jobs:
         echo "" >> security-summary.md
 
         # --- Python Dependencies (pip-audit) ---
-        # Every dependency entry must carry a vulns array; a skipped entry
-        # (skip_reason, no vulns) means the package was not audited.
+        # Exactly one JSON document, same as npm. jq without -s feeds every
+        # value to the filter and -e keeps only the last result, so a bad
+        # document followed by a valid one would pass. jq -s also accepts a
+        # leading BOM and whitespace. Every dependency entry must carry a
+        # vulns array; a skipped entry (skip_reason, no vulns) was not audited.
+        # The table shows at most 20 advisories so the PR comment stays within
+        # GitHub's size limit; the headline still counts every advisory.
         echo "### Python Dependencies (pip-audit)" >> security-summary.md
         REPORT="dependency-scan-reports/pip-audit-report.json"
         if [ ! -s "$REPORT" ]; then
           report_error "Python dependency audit report unavailable"
-        elif ! jq -e '
-          .dependencies | type == "array" and length > 0 and all(.[];
-            type == "object" and (.name | type) == "string"
-            and (.version | type) == "string" and (.skip_reason | not)
-            and (.vulns | type) == "array" and all(.vulns[];
-              type == "object" and (.id | type) == "string"
-              and (.fix_versions | type) == "array"
-              and all(.fix_versions[]; type == "string")))' "$REPORT" > /dev/null 2>&1; then
+        elif ! jq -s -e '
+          if length != 1 then false else .[0] | (
+            .dependencies | type == "array" and length > 0 and all(.[];
+              type == "object" and (.name | type) == "string"
+              and (.version | type) == "string" and (.skip_reason | not)
+              and (.vulns | type) == "array" and all(.vulns[];
+                type == "object" and (.id | type) == "string"
+                and (.fix_versions | type) == "array"
+                and all(.fix_versions[]; type == "string")))) end' "$REPORT" > /dev/null 2>&1; then
           report_error "Python dependency audit report is not valid pip-audit JSON"
         else
           VULN_COUNT=$(jq '[.dependencies[].vulns[]] | length' "$REPORT")
@@ -438,7 +474,12 @@ jobs:
             echo "" >> security-summary.md
             echo "| Package | Installed | Advisory | Fix Versions |" >> security-summary.md
             echo "|---------|-----------|----------|--------------|" >> security-summary.md
-            jq -r "$CELL_FILTER"'.dependencies[] | . as $dep | .vulns[] | "| \($dep.name | cell) | \($dep.version | cell) | \(.id | cell) | \(.fix_versions | join(", ") | cell) |"' "$REPORT" >> security-summary.md
+            # limit() rather than `| head`, which would SIGPIPE jq under pipefail.
+            jq -r "$CELL_FILTER"'limit(20; .dependencies[] | . as $dep | .vulns[] | "| \($dep.name | cell) | \($dep.version | cell) | \(.id | cell) | \(.fix_versions | join(", ") | cell) |")' "$REPORT" >> security-summary.md
+            if [ "$VULN_COUNT" -gt 20 ]; then
+              echo "" >> security-summary.md
+              echo "Showing 20 of $VULN_COUNT advisories." >> security-summary.md
+            fi
           else
             echo "No known vulnerabilities found." >> security-summary.md
           fi
@@ -498,17 +539,21 @@ jobs:
         # --- Python SAST (Bandit) ---
         echo "### Python SAST (Bandit)" >> security-summary.md
         REPORT="sast-reports/bandit-report.json"
+        # One JSON document, for the same reason as pip-audit: jq -e on a
+        # stream would accept a bad document when a later one is valid.
+        # jq -s accepts a leading BOM and whitespace.
         if [ ! -s "$REPORT" ]; then
           report_error "Bandit SAST report unavailable"
-        elif ! jq -e '
-          (.errors | type) == "array" and (.errors | length) == 0
-          and (.results | type) == "array" and all(.results[];
-            type == "object"
-            and (.issue_severity | IN("HIGH", "MEDIUM", "LOW"))
-            and (.issue_confidence | IN("HIGH", "MEDIUM", "LOW", "UNDEFINED"))
-            and (.filename | type) == "string"
-            and (.line_number | type) == "number"
-            and (.issue_text | type) == "string")' "$REPORT" > /dev/null 2>&1; then
+        elif ! jq -s -e '
+          if length != 1 then false else .[0] | (
+            (.errors | type) == "array" and (.errors | length) == 0
+            and (.results | type) == "array" and all(.results[];
+              type == "object"
+              and (.issue_severity | IN("HIGH", "MEDIUM", "LOW"))
+              and (.issue_confidence | IN("HIGH", "MEDIUM", "LOW", "UNDEFINED"))
+              and (.filename | type) == "string"
+              and (.line_number | type) == "number"
+              and (.issue_text | type) == "string")) end' "$REPORT" > /dev/null 2>&1; then
           report_error "Bandit SAST report is not valid Bandit JSON"
         else
           ISSUE_COUNT=$(jq '.results | length' "$REPORT")
