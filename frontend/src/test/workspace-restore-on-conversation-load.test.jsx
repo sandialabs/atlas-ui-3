@@ -41,6 +41,15 @@ const h = vi.hoisted(() => ({
   // local-save spy + the persisted save mode that gates it
   saveLocalConv: vi.fn(() => Promise.resolve()),
   saveMode: 'none',
+  // account settings sync (issue #1306): the local-change notification and
+  // the workspace create call, so tests can check the order of operations.
+  noteLocalChange: vi.fn(),
+  createWorkspace: vi.fn(),
+  makePromptActive: vi.fn(),
+}))
+
+vi.mock('../hooks/useWorkingContextSync', () => ({
+  useWorkingContextSync: () => ({ status: 'ready', noteLocalChange: h.noteLocalChange }),
 }))
 
 vi.mock('../contexts/WSContext', () => ({
@@ -95,7 +104,7 @@ vi.mock('../hooks/chat/useSelections', async (importActual) => {
       toggleTool: vi.fn(),
       togglePrompt: vi.fn(),
       toggleDataSource: vi.fn(),
-      makePromptActive: vi.fn(),
+      makePromptActive: h.makePromptActive,
       setSinglePrompt: vi.fn(),
       clearToolsAndPrompts: vi.fn(),
       setComplianceLevelFilter: vi.fn(),
@@ -158,7 +167,7 @@ vi.mock('../hooks/useWorkspaces', () => ({
     loaded: h.wsState.loaded,
     error: h.wsState.error,
     fetchWorkspaces: vi.fn(),
-    createWorkspace: vi.fn(),
+    createWorkspace: h.createWorkspace,
     updateWorkspace: vi.fn(),
     deleteWorkspace: vi.fn(),
   }),
@@ -620,5 +629,41 @@ describe('sending a turn cancels a queued restore (issue #829)', () => {
     rerender()
 
     expect(h.applyWorkspace).not.toHaveBeenCalled()
+  })
+})
+
+describe('account settings sync boundaries (issue #1306)', () => {
+  it('notes a conversation\'s pinned prompt as a local choice even without a workspace', () => {
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    act(() => {
+      result.current.loadSavedConversation(makeConversation({
+        metadata: { prompt_library: { prompt_id: 'p1', version_id: 'v1' } },
+      }))
+    })
+    expect(h.makePromptActive).toHaveBeenCalled()
+    expect(h.noteLocalChange).toHaveBeenCalled()
+    // Noted before the pin is applied, so the pre-edit context is recorded.
+    expect(h.noteLocalChange.mock.invocationCallOrder[0])
+      .toBeLessThan(h.makePromptActive.mock.invocationCallOrder[0])
+  })
+
+  it('notes activating a newly saved workspace as a local choice', async () => {
+    h.createWorkspace.mockResolvedValue({ id: 'ws-new', name: 'New' })
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    await act(async () => { await result.current.saveCurrentAsWorkspace('New') })
+    expect(h.setActiveWorkspaceId).toHaveBeenCalledWith('ws-new')
+    expect(h.noteLocalChange).toHaveBeenCalled()
+    expect(h.noteLocalChange.mock.invocationCallOrder[0])
+      .toBeLessThan(h.setActiveWorkspaceId.mock.invocationCallOrder.at(-1))
+  })
+
+  it('does not note a change when saving the workspace failed', async () => {
+    h.createWorkspace.mockResolvedValue(null)
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    await act(async () => { await result.current.saveCurrentAsWorkspace('New') })
+    expect(h.noteLocalChange).not.toHaveBeenCalled()
   })
 })

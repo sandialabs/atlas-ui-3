@@ -524,6 +524,8 @@ export const ChatProvider = ({ children }) => {
 					: null
 				conversationLibraryPinRef.current = key
 				setConversationTeamPin(pin)
+				// The conversation's stored pin is a local context change.
+				noteLocalContextChangeRef.current()
 				if (key) selectionsRef.current?.makePromptActive?.(key)
 				else selectionsRef.current?.clearActivePrompt?.()
 				libraryPinRevisionRef.current = data.prompt_library_pin_revision
@@ -670,7 +672,12 @@ export const ChatProvider = ({ children }) => {
 
 	const saveCurrentAsWorkspace = useCallback(async (name, description = null) => {
 		const created = await workspaces.createWorkspace(name, snapshotSelections(), description)
-		if (created) setActiveWorkspaceId(created.id)
+		if (created) {
+			// Activating the new workspace is the user's choice: a slow load of
+			// the saved context must not replace it.
+			noteLocalContextChangeRef.current()
+			setActiveWorkspaceId(created.id)
+		}
 		return created
 	}, [workspaces, snapshotSelections, setActiveWorkspaceId])
 
@@ -1040,6 +1047,8 @@ export const ChatProvider = ({ children }) => {
 					? libraryPromptKey(pin.prompt_id, pin.version_id)
 					: null
 				conversationLibraryPinRef.current = key
+				// The conversation's stored pin is a local context change.
+				noteLocalContextChangeRef.current()
 				if (key) selections.makePromptActive(key)
 				else selections.clearActivePrompt()
 			},
@@ -2110,6 +2119,11 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 				(pin && typeof pin.prompt_id === 'string' && typeof pin.version_id === 'string')
 					? libraryPromptKey(pin.prompt_id, pin.version_id)
 					: null
+			// The conversation's pinned prompt outranks the account's saved
+			// context too, with or without a workspace. Noted directly rather
+			// than through the guarded setter, which would also cancel the
+			// workspace restore queued just above.
+			if (conversationLibraryPinRef.current) noteLocalContextChangeRef.current()
 			restoreWorkspace(meta.workspace_id)
 			if (conversationLibraryPinRef.current) {
 				selections.makePromptActive(conversationLibraryPinRef.current)
