@@ -36,7 +36,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, FrozenSet, List, Optional
 from uuid import UUID, uuid4
 
 # The admission errors live in their own module so the coordinator can raise
@@ -56,6 +56,7 @@ from atlas.core.coordination_metrics import (
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.user_identity import normalize_user_email
 from atlas.domain.conversation_origin import origin_for_run_source
+from atlas.domain.tool_auto_approval import allowlist_from_frame
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +196,11 @@ class RunRecord:
     # Server-side only: not part of the public dict. Never set on a launched
     # child; those tools are covered by the launch approval, not this switch.
     auto_approve_user_tools: bool = False
+    # The tools the user marked "Always allow" (issue #1310), captured and
+    # updated the same way as the switch above. It covers only a request the
+    # switch could have answered; the gate applies the same exclusions.
+    # Server-side only, never set on a launched child.
+    auto_approve_tool_names: FrozenSet[str] = field(default_factory=frozenset)
     # Free-form label for what the run is waiting on (e.g. "tool_approval"),
     # surfaced to the client alongside WAITING_FOR_INPUT.
     waiting_on: Optional[str] = None
@@ -296,9 +302,13 @@ class RunRecord:
         """
         if not self.follows_user_auto_approve() or self.is_terminal:
             return
-        if not isinstance(frame, dict) or "auto_approve_tools" not in frame:
+        if not isinstance(frame, dict):
             return
-        self.auto_approve_user_tools = frame.get("auto_approve_tools") is True
+        if "auto_approve_tools" in frame:
+            self.auto_approve_user_tools = frame.get("auto_approve_tools") is True
+        tool_names = allowlist_from_frame(frame)
+        if tool_names is not None:
+            self.auto_approve_tool_names = tool_names
 
     def to_public_dict(self) -> Dict[str, Any]:
         """The shape sent to the client for conversation-history indicators."""
@@ -537,13 +547,21 @@ class RunRegistry:
             and (include_terminal or not self._runs[child_id].is_terminal)
         ]
 
-    def set_auto_approve_user_tools(self, user_email: str, enabled: bool) -> int:
+    def set_auto_approve_user_tools(
+        self,
+        user_email: str,
+        enabled: bool,
+        tool_names: Optional[FrozenSet[str]] = None,
+    ) -> int:
         """Apply the user's switch to the user-started runs this process owns.
 
-        Returns how many records changed. Launched children are skipped, and
-        another user's runs are never touched. The executor reads the flag on
-        the replica that owns the run; a socket attached to a different
-        replica can only update runs that replica itself is executing.
+        ``tool_names`` is the user's "Always allow" list (issue #1310); None
+        leaves each run's list as it is, which is what a sender that predates
+        the list means. Returns how many records changed. Launched children
+        are skipped, and another user's runs are never touched. The executor
+        reads the flag on the replica that owns the run; a socket attached to
+        a different replica can only update runs that replica itself is
+        executing.
         """
         owner = normalize_user_email(user_email)
         opted_in = enabled is True
@@ -555,9 +573,13 @@ class RunRegistry:
                 or not record.follows_user_auto_approve()
             ):
                 continue
-            if record.auto_approve_user_tools is opted_in:
+            switch_same = record.auto_approve_user_tools is opted_in
+            list_same = tool_names is None or record.auto_approve_tool_names == tool_names
+            if switch_same and list_same:
                 continue
             record.auto_approve_user_tools = opted_in
+            if tool_names is not None:
+                record.auto_approve_tool_names = tool_names
             changed += 1
         return changed
 

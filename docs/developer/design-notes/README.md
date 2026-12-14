@@ -45,4 +45,5 @@ docs that describe how the system works today, see the
 - [Parent-Child Conversations in the Sidebar](conversation-tree-sidebar-2026-10-17.md) - Launched sub-conversations nest under their parent, durably and with owner-scoped links (issue #1081)
 - [Empty Checkpoint Recovery](empty-checkpoint-recovery-2026-11-01.md) - Diagnostics, reasoning-aware output budget and one bounded retry for blank summarizer replies (issue #1138)
 - [Server-side Auto-approve for Background Runs](server-side-auto-approve-2026-11-07.md) - The auto-approve switch is captured on the run and answered by the tool gate, so opted-in runs keep executing after the browser closes (PR #1171)
+- [Per-tool Always Allow](per-tool-auto-approve-2026-12-14.md) - Users can auto-approve individual tools; the list travels with the switch and is bounded by the same server-side gates (issue #1310)
 - [Team Prompt Library](team-prompt-library-2026-11-09.md) - Versioned, group-shared system prompts resolved and authorized server-side on every turn (issue #1169)

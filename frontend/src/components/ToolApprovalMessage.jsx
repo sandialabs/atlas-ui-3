@@ -1,7 +1,14 @@
 import { useState, useEffect, useRef } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useToast } from './ui/toastContext'
-import { approvalReason, resolveAutoApproved } from '../utils/toolApproval'
+import {
+  approvalReason,
+  canOfferAlwaysAllow,
+  clientMayAutoApprove,
+  resolveAutoApproved,
+  userChoiceCovers,
+  withToolAlwaysAllowed,
+} from '../utils/toolApproval'
 import { FOCUS_RING } from '../utils/focusRing'
 import ToolNameLabel from './ToolNameLabel'
 
@@ -29,7 +36,7 @@ function resultPatch(message, patch) {
 }
 
 const ToolApprovalMessage = ({ message, compact = true }) => {
-  const { sendApprovalResponse, settings, updateToolResult } = useChat()
+  const { sendApprovalResponse, settings, updateSettings, updateToolResult } = useChat()
   const toast = useToast()
   // Keep a stable handle for the effect: the no-provider useToast fallback
   // returns a fresh object every call, and putting `toast` in the effect deps
@@ -82,6 +89,11 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
   const [reviewCollapsed, setReviewCollapsed] = useState(false)
   const isExpanded = !reviewCollapsed
   const toggleCollapsed = () => setReviewCollapsed(c => !c)
+  // The user's choices (switch on, or this tool set to Always allow) answer
+  // this request, within the server's exclusions. One boolean, so the
+  // effect below depends on the rule rather than on each setting it reads.
+  const mayAutoApprove = clientMayAutoApprove(message, settings)
+  const offerAlwaysAllow = isPending && !isEditing && canOfferAlwaysAllow(message, settings)
 
   useEffect(() => {
     // A boolean `auto_approved` means the decision was already recorded
@@ -89,16 +101,18 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     // Do not auto-send again in either case.
     if (typeof message.auto_approved === 'boolean') return
     if (autoApprovalSentRef.current) return
-    // Same rule as clientMayAutoApprove, spelled out so the effect's
-    // dependencies stay checkable. `auto_approvable: false` is a request the
-    // server kept on the gate on purpose (hook escalation, launched child).
-    if (settings?.autoApproveTools && !message.admin_required && message.auto_approvable !== false && message.status === 'pending') {
+    // clientMayAutoApprove: the switch, or this tool set to Always allow
+    // (#1310), and never a request the server kept on the gate on purpose
+    // (`auto_approvable: false`: hook escalation, launched child) or an
+    // admin-required tool.
+    if (mayAutoApprove && message.status === 'pending') {
       const timer = setTimeout(() => {
         if (autoApprovalSentRef.current) return
-        // Another tab may have persisted Off after this row rendered.
+        // Another tab may have persisted Off, or revoked this tool, after
+        // this row rendered.
         try {
           const saved = JSON.parse(localStorage.getItem('chatui-settings') || 'null')
-          if (saved && saved.autoApproveTools === false) return
+          if (saved && !userChoiceCovers({ tool_name: message.tool_name }, saved)) return
         } catch {
           // Unreadable storage: keep this tab's value.
         }
@@ -135,7 +149,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
       }, 100)
       return () => clearTimeout(timer)
     }
-  }, [settings?.autoApproveTools, message.admin_required, message.auto_approvable, message.status, message.auto_approved, message.tool_call_id, message.arguments, message.run_id, message.conversation_id, message.invocation_id, message.step, sendApprovalResponse, updateToolResult])
+  }, [mayAutoApprove, message.tool_name, message.status, message.auto_approved, message.tool_call_id, message.arguments, message.run_id, message.conversation_id, message.invocation_id, message.step, sendApprovalResponse, updateToolResult])
 
   const handleApprove = () => {
     if (resolvedStatus !== 'pending') return
@@ -155,6 +169,40 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     setDecision('approved')
     updateToolResult?.(message.tool_call_id, resultPatch(message, { status: 'approved', auto_approved: false }))
   }
+
+  // Approve this call and stop asking about this tool (#1310). The call is
+  // answered first: a dropped socket must not leave a saved choice with the
+  // call still waiting. The setting then publishes the list to the server,
+  // so later calls of this tool run unattended within the same exclusions
+  // as the switch. Undone from Tools and Settings > General.
+  const handleAlwaysAllow = () => {
+    if (resolvedStatus !== 'pending' || !canOfferAlwaysAllow(message, settings)) return
+    const sent = sendApprovalResponse({
+      type: 'tool_approval_response',
+      tool_call_id: message.tool_call_id,
+      approved: true,
+      arguments: message.arguments,
+      ...approvalIdentity(message),
+    })
+    if (!sent) {
+      toastRef.current.error('Could not send approval (not connected). Try again when reconnected.')
+      return
+    }
+    setDecision('approved')
+    updateToolResult?.(message.tool_call_id, resultPatch(message, { status: 'approved', auto_approved: false }))
+    updateSettings?.({ autoApproveToolNames: withToolAlwaysAllowed(settings, message.tool_name) })
+  }
+
+  const alwaysAllowButton = offerAlwaysAllow ? (
+    <button
+      type="button"
+      onClick={handleAlwaysAllow}
+      title="Approve this call and stop asking about this tool. Other tools still ask. Undo in Tools and Settings > General."
+      className={`px-3 py-1.5 text-sm bg-gray-700 hover:bg-gray-600 text-gray-200 rounded border border-gray-600 transition-colors whitespace-nowrap shrink-0 ${FOCUS_RING}`}
+    >
+      Always allow
+    </button>
+  ) : null
 
   const handleReject = () => {
     if (resolvedStatus !== 'pending') return
@@ -307,6 +355,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
           >
             Approve {isEditing ? '(with edits)' : ''}
           </button>
+          {alwaysAllowButton}
           <button
             type="button"
             onClick={handleReject}
@@ -414,6 +463,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
         >
           Approve {isEditing ? '(with edits)' : ''}
         </button>
+        {alwaysAllowButton}
         <button
           type="button"
           onClick={handleReject}

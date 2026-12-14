@@ -1,6 +1,6 @@
 # Tools and Settings Panel (issue #836)
 
-Last updated: 2026-12-12
+Last updated: 2026-12-14
 
 The top bar used to carry three separate entry points -- a wrench for tools and
 integrations, a gear for settings, and a sun/moon for the theme. They are now
@@ -242,6 +242,27 @@ The same switch sits on the **Active Tools** bar above the message box
 row says why it is asking: auto-approve is off, an administrator marked the
 tool as requiring approval, or auto-approve is on but the server still asked
 and the automatic answer could not be sent, so it waits for you.
+
+### Always allow one tool
+
+You can stop being asked about a single tool without turning auto-approve on
+for everything (issue #1310). An **APPROVAL REQUIRED** row offers **Always
+allow** next to **Approve**: it approves that call and remembers the tool, so
+later calls of the same tool run without asking while every other tool still
+asks. This suits a read-only tool such as a search or a lookup, while tools
+that write, delete or send stay behind the prompt.
+
+- The choice follows the same rules as the switch: the server applies it, so
+  it keeps working in conversations you are not viewing and after you close
+  the browser.
+- It never answers a tool an administrator marked as requiring approval, a
+  call a policy hook escalated to "ask", or a call inside a conversation an
+  agent launched. **Always allow** is not offered on those rows.
+- It matches the tool's exact name (`server_tool`). A tool with the same name
+  on a different server is a different tool and still asks.
+- **General → Auto-Approve Tool Calls** lists your always allowed tools once
+  you have one. **Remove** stops allowing a tool and **Remove all** clears the
+  list. **Reset** in General clears it too.
 
 ## Model capability icons
 

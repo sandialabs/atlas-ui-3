@@ -36,7 +36,12 @@ import { resolveTurnDataSources } from '../utils/ragSources'
 import { SEARCH_TOOL, ATLAS_SERVER, migrateToolName } from '../constants/atlasTools'
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
-import { clientMayAutoApprove } from '../utils/toolApproval'
+import {
+	alwaysAllowedTools,
+	autoApprovePublication,
+	autoApprovePublicationKey,
+	clientMayAutoApprove,
+} from '../utils/toolApproval'
 import { authRecovery, PROBE_OK } from '../utils/authRecovery'
 import { discardReauthSnapshot, hasReauthSnapshot, peekReauthSnapshot, saveReauthSnapshot, serverRecordCoversSnapshot } from '../utils/reauthConversationSnapshot'
 
@@ -1462,6 +1467,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// the cross-tab forward do: render state can lag another tab's
 			// off-toggle and would admit the run with the older bit.
 			auto_approve_tools: (readLatestSettingsRef.current?.() || settings)?.autoApproveTools === true,
+			// The tools the user set to Always allow (#1310), recorded on the
+			// run with the switch and subject to the same server-side gates.
+			auto_approve_tool_names: alwaysAllowedTools(readLatestSettingsRef.current?.() || settings),
 			compliance_level_filter: selections.complianceLevelFilter,
 			save_mode: saveMode,
 			// Backward compat: backend still checks incognito for older clients
@@ -3155,19 +3163,23 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	// A failed send stays pending. A reload drops that ref, so each new
 	// connection also sends the saved setting and retries until the socket
 	// accepts it. Either way the frame only updates runs on this process.
-	const publishAutoApprove = useCallback((enabled) => {
+	// The frame carries the switch and the Always allow list together (#1310),
+	// so a run never holds one without the other.
+	const publishAutoApprove = useCallback((publication) => {
 		const sent = sendMessageRef.current?.({
 			type: 'auto_approve_tools',
-			enabled: enabled === true,
+			enabled: publication?.enabled === true,
+			auto_approve_tool_names: publication?.tool_names || [],
 		}) === true
-		pendingAutoApproveRef.current = sent ? null : enabled === true
-		if (sent) lastPublishedAutoApproveRef.current = enabled === true
+		pendingAutoApproveRef.current = sent ? null : publication
+		if (sent) lastPublishedAutoApproveRef.current = autoApprovePublicationKey(publication)
 		return sent
 	}, [])
 	const updateSettingsAndPublish = useCallback((patch) => {
 		const next = updateSettings(patch)
-		if (patch && Object.prototype.hasOwnProperty.call(patch, 'autoApproveTools')) {
-			publishAutoApprove(patch.autoApproveTools === true)
+		const has = (key) => Boolean(patch) && Object.prototype.hasOwnProperty.call(patch, key)
+		if (has('autoApproveTools') || has('autoApproveToolNames')) {
+			publishAutoApprove(autoApprovePublication(next || readLatestSettingsRef.current?.()))
 		}
 		return next
 	}, [updateSettings, publishAutoApprove])
@@ -3188,8 +3200,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// may have turned the switch off since this one last rendered,
 			// and announcing the older value would turn it back on.
 			const latest = readLatestSettingsRef.current?.() || settingsRef.current
-			const enabled = latest?.autoApproveTools === true
-			if (publishAutoApprove(enabled)) {
+			if (publishAutoApprove(autoApprovePublication(latest))) {
 				autoApproveNeedsAnnounceRef.current = false
 				return
 			}
@@ -3213,14 +3224,13 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	// The value sent is the latest persisted one, as for the announcement,
 	// so a render that lags behind another tab's off-toggle cannot send the
 	// older bit back.
-	const autoApproveSetting = settings?.autoApproveTools === true
+	const autoApproveSetting = autoApprovePublicationKey(autoApprovePublication(settings))
 	useEffect(() => {
 		if (!isConnected || !settingsLoaded || autoApproveNeedsAnnounceRef.current) return
 		if (lastPublishedAutoApproveRef.current === null) return
-		const latest = readLatestSettingsRef.current?.() || settingsRef.current
-		const enabled = latest?.autoApproveTools === true
-		if (lastPublishedAutoApproveRef.current === enabled) return
-		publishAutoApprove(enabled)
+		const latest = autoApprovePublication(readLatestSettingsRef.current?.() || settingsRef.current)
+		if (lastPublishedAutoApproveRef.current === autoApprovePublicationKey(latest)) return
+		publishAutoApprove(latest)
 	}, [autoApproveSetting, isConnected, settingsLoaded, publishAutoApprove])
 
 	const value = {

@@ -4,6 +4,7 @@ const DEFAULT_SETTINGS = {
   llmTemperature: 0.7,
   maxIterations: 10,
   autoApproveTools: false,  // User-level auto-approval for non-admin-required tools
+  autoApproveToolNames: [],  // Tools the user chose to Always allow (#1310); same exclusions as the switch
   debugMode: false,  // Show raw tool call input/output in chat (#135)
   compactMessages: true,  // Compact tool/approval/system rows vs. classic avatar+header bubbles (#673)
   reduceHelpText: false,  // Hide optional onboarding copy, explanatory links, and hover hints

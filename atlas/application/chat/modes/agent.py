@@ -13,6 +13,7 @@ from atlas.domain.messages.models import (
     ToolResult,
 )
 from atlas.domain.sessions.models import Session
+from atlas.domain.tool_auto_approval import TOOL_NAMES_FIELD, normalize_tool_allowlist
 from atlas.interfaces.events import EventPublisher
 
 from ..agent import AgentLoopFactory
@@ -169,6 +170,9 @@ class AgentModeRunner:
             # Stashed on the session by ChatService for this turn (#925).
             incognito=bool(session.context.get("incognito", False)),
             auto_approve_tools=session.context.get("auto_approve_tools") is True,
+            auto_approve_tool_names=normalize_tool_allowlist(
+                session.context.get(TOOL_NAMES_FIELD)
+            ) or frozenset(),
             # One register per turn, seeded from the numbers this conversation
             # has already used so ``[3]`` means one document for the whole
             # transcript (issue #874). Owned here, not by the loop: an

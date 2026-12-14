@@ -119,6 +119,7 @@ from atlas.domain.errors import (
     SessionStoreUnavailableError,
     ValidationError,
 )
+from atlas.domain.tool_auto_approval import allowlist_from_frame
 
 # Import from atlas.infrastructure
 from atlas.infrastructure.app_factory import app_factory
@@ -2863,6 +2864,9 @@ async def websocket_endpoint(websocket: WebSocket):
                             # True opts in; the service stores it on the
                             # session for turns that are not tracked runs.
                             auto_approve_tools=data.get("auto_approve_tools") is True,
+                            # The tools the user marked "Always allow"
+                            # (issue #1310); validated by the service.
+                            auto_approve_tool_names=allowlist_from_frame(data),
                         )
                     except RateLimitError as e:
                         logger.warning(f"Rate limit error in chat handler: {e}")
@@ -3519,7 +3523,14 @@ async def websocket_endpoint(websocket: WebSocket):
                 # the bit on its record, which is what the tool gate reads, and
                 # a closed browser still executes against. Only a real boolean
                 # True opts in.
-                await set_auto_approve(run_registry, user_email, data.get("enabled") is True)
+                # The frame may also carry the "Always allow" list (issue
+                # #1310); absent means unchanged, for older clients.
+                await set_auto_approve(
+                    run_registry,
+                    user_email,
+                    data.get("enabled") is True,
+                    allowlist_from_frame(data),
+                )
 
             elif message_type == "tool_approval_response":
                 # Handle tool approval response. Arguments stay out of the

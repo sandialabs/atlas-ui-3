@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Dict, FrozenSet, List, Optional, Protocol
 from uuid import UUID
 
 from atlas.domain.messages.models import ConversationHistory
@@ -40,6 +40,9 @@ class AgentContext:
     # run record when one is bound; this copy covers a turn that is not a
     # tracked run, so the decision still does not wait on a browser.
     auto_approve_tools: bool = False
+    # The tools the user marked "Always allow" (issue #1310), the same
+    # fallback for a turn that is not a tracked run.
+    auto_approve_tool_names: FrozenSet[str] = field(default_factory=frozenset)
     # Context compaction for this run (issue #877): a RunCompactionGuard that
     # keeps the working transcript inside the model's window at step
     # boundaries and recovers from a context-length error. None disables it.

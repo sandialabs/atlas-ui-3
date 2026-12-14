@@ -15,6 +15,11 @@ from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.domain.chat.citation_register import CITATION_REGISTER_KEY
 from atlas.domain.errors import ToolError
 from atlas.domain.messages.models import ToolCall, ToolResult
+from atlas.domain.tool_auto_approval import (
+    TOOL_NAMES_FIELD,
+    allowlist_covers,
+    normalize_tool_allowlist,
+)
 from atlas.hooks import HookEvent, get_hook_manager
 from atlas.modules.llm.tool_call_guard import repair_structural_json
 from atlas.modules.mcp_tools.atlas_server import (
@@ -285,8 +290,16 @@ def user_switch_covers_turn() -> bool:
     return record.follows_user_auto_approve()
 
 
-def server_auto_approves_user_tool(session_context: Optional[Dict[str, Any]]) -> bool:
+def server_auto_approves_user_tool(
+    session_context: Optional[Dict[str, Any]],
+    tool_name: Optional[str] = None,
+) -> bool:
     """Whether this call can skip the browser approval gate.
+
+    Either the user's switch is on, or ``tool_name`` is one the user marked
+    "Always allow" (issue #1310). The list is read from the same place as the
+    switch and is subject to the same exclusions below; the caller has
+    already kept admin-required and hook-escalated calls off this path.
 
     A run stores the switch on its record, which outlives the socket, so a
     closed browser does not park a user-level tool and a toggle reaches a turn
@@ -310,10 +323,16 @@ def server_auto_approves_user_tool(session_context: Optional[Dict[str, Any]]) ->
             return False
         if not record.follows_user_auto_approve():
             return False
-        return record.auto_approve_user_tools is True
+        if record.auto_approve_user_tools is True:
+            return True
+        return allowlist_covers(record.auto_approve_tool_names, tool_name)
     if not session_context:
         return False
-    return session_context.get("auto_approve_tools") is True
+    if session_context.get("auto_approve_tools") is True:
+        return True
+    return allowlist_covers(
+        normalize_tool_allowlist(session_context.get(TOOL_NAMES_FIELD)), tool_name
+    )
 
 
 def tool_accepts_mcp_data(tool_name: str, tool_manager) -> bool:
@@ -774,7 +793,7 @@ async def execute_single_tool(
             if (
                 needs_approval
                 and user_auto_approvable
-                and server_auto_approves_user_tool(session_context)
+                and server_auto_approves_user_tool(session_context, tool_call.function.name)
             ):
                 logger.info(
                     "Tool %s auto-approved on the server for user %s "

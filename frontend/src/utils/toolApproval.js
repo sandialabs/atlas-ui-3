@@ -11,16 +11,77 @@ export const resolveAutoApproved = (message, settings) => {
   return clientMayAutoApprove(message, settings)
 }
 
-// Whether the auto-approve switch may answer this request in the browser.
+// Per-tool "Always allow" (#1310). The user can stop being asked about one
+// tool while the switch stays off, so a read-only lookup runs unattended and
+// a tool that writes or sends still asks. The list is the exact names the
+// approval request carries (`server_tool`). Same bounds as the server, which
+// validates the list again: these only keep the stored value sane.
+export const MAX_ALWAYS_ALLOWED_TOOLS = 500
+const MAX_TOOL_NAME_LENGTH = 256
+
+const isToolName = (name) => typeof name === 'string' && name.length > 0 && name.length <= MAX_TOOL_NAME_LENGTH
+
+// The stored list, cleaned: strings only, no duplicates, sorted, so two tabs
+// holding the same choices publish the same frame.
+export const alwaysAllowedTools = (settings) => {
+  const raw = settings?.autoApproveToolNames
+  if (!Array.isArray(raw)) return []
+  return Array.from(new Set(raw.filter(isToolName))).sort()
+}
+
+export const toolAlwaysAllowed = (settings, toolName) =>
+  isToolName(toolName) && alwaysAllowedTools(settings).includes(toolName)
+
+// The list with one tool added or removed, for an `autoApproveToolNames`
+// settings patch. Adding past the cap is refused rather than evicting an
+// older choice the user made.
+export const withToolAlwaysAllowed = (settings, toolName) => {
+  const current = alwaysAllowedTools(settings)
+  if (!isToolName(toolName) || current.includes(toolName)) return current
+  if (current.length >= MAX_ALWAYS_ALLOWED_TOOLS) return current
+  return [...current, toolName].sort()
+}
+
+export const withoutToolAlwaysAllowed = (settings, toolName) =>
+  alwaysAllowedTools(settings).filter(name => name !== toolName)
+
+// Whether the user's own choices (the switch, or this tool on the list)
+// cover the request. Says nothing about the server's exclusions.
+export const userChoiceCovers = (message, settings) => Boolean(
+  settings?.autoApproveTools || toolAlwaysAllowed(settings, message?.tool_name)
+)
+
+// Whether the user's choices may answer this request in the browser.
 // The server sends `auto_approvable: false` for a request it deliberately
 // left on the gate even with the switch on: a policy hook escalated it to
 // "ask", or it belongs to a model-launched child conversation. Answering it
-// here would undo that. Admin-required tools are never the switch's to answer.
+// here would undo that. Admin-required tools are never the user's to answer,
+// whether by the switch or by "Always allow".
 export const clientMayAutoApprove = (message, settings) => Boolean(
-  settings?.autoApproveTools &&
+  userChoiceCovers(message, settings) &&
   !message?.admin_required &&
   message?.auto_approvable !== false
 )
+
+// Whether a pending request may offer "Always allow": only a request the
+// user's choices could answer in future, and only when they do not already.
+export const canOfferAlwaysAllow = (message, settings) => Boolean(
+  isToolName(message?.tool_name) &&
+  !message?.admin_required &&
+  message?.auto_approvable !== false &&
+  !userChoiceCovers(message, settings) &&
+  alwaysAllowedTools(settings).length < MAX_ALWAYS_ALLOWED_TOOLS
+)
+
+// What the server is told: the switch and the list travel together, on the
+// chat frame at admission and on the `auto_approve_tools` control frame when
+// either changes, so every run applies both at once.
+export const autoApprovePublication = (settings) => ({
+  enabled: settings?.autoApproveTools === true,
+  tool_names: alwaysAllowedTools(settings),
+})
+export const autoApprovePublicationKey = (publication) =>
+  `${publication?.enabled === true ? 1 : 0}:${(publication?.tool_names || []).join('\n')}`
 
 // One wording for what Auto-Approve Tool Calls does, shared by the settings
 // toggle, the Active Tools strip and the approval row, so the three never
@@ -50,10 +111,19 @@ export const approvalReason = (message, settings) => {
   if (message?.auto_approvable === false && settings?.autoApproveTools) {
     return 'Auto-approve is on, but this call needs your answer: a policy check asked for review, or it runs in a conversation an agent launched.'
   }
+  if (message?.auto_approvable === false && toolAlwaysAllowed(settings, message?.tool_name)) {
+    return 'This tool is set to Always allow, but this call needs your answer: a policy check asked for review, or it runs in a conversation an agent launched.'
+  }
   if (message?.auto_approved === false && settings?.autoApproveTools) {
     return 'Auto-approve is on, but this call could not be approved automatically. Approve or reject it here.'
   }
+  if (message?.auto_approved === false && toolAlwaysAllowed(settings, message?.tool_name)) {
+    return 'This tool is set to Always allow, but this call could not be approved automatically. Approve or reject it here.'
+  }
   // Points only at Settings: the Active Tools bar is hidden when no tools
   // are selected, which is exactly when an agent launch can still ask.
+  if (canOfferAlwaysAllow(message, settings)) {
+    return 'Asking because Auto-Approve Tool Calls is off. Choose Always allow to stop being asked about this tool only, or turn auto-approve on in Tools and Settings > General.'
+  }
   return 'Asking because Auto-Approve Tool Calls is off. You can turn it on in Tools and Settings > General.'
 }
