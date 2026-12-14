@@ -818,7 +818,13 @@ async def execute_single_tool(
             )
             if auto_approval_source is not None:
                 # `source` says which choice answered: the switch, or this
-                # tool set to Always allow (#1310).
+                # tool set to Always allow (#1310). Known gap: this log line,
+                # the span attribute and the `tool_auto_approved` metric cover
+                # server-side auto-approvals only. When the open page answers
+                # instead (the frame said auto_approvable but the server had
+                # not yet seen the user's switch or list, for example just
+                # after a toggle), the call comes back as an ordinary approval
+                # response and is not counted or tagged here.
                 logger.info(
                     "Tool %s auto-approved on the server for user %s "
                     "(source=%s, run_id=%s, conversation_id=%s); no client is required",

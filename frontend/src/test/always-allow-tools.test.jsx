@@ -45,6 +45,7 @@ const pending = {
 }
 
 const toastError = vi.fn()
+const toastInfo = vi.fn()
 
 const setChat = (overrides = {}) => {
   const sendApprovalResponse = overrides.sendApprovalResponse || vi.fn().mockReturnValue(true)
@@ -63,7 +64,7 @@ const setChat = (overrides = {}) => {
 beforeEach(() => {
   vi.clearAllMocks()
   localStorage.clear()
-  useToast.mockReturnValue({ error: toastError, success: vi.fn(), info: vi.fn(), dismiss: vi.fn() })
+  useToast.mockReturnValue({ error: toastError, success: vi.fn(), info: toastInfo, dismiss: vi.fn() })
 })
 
 afterEach(() => {
@@ -203,6 +204,37 @@ describe('Always allow on the approval prompt', () => {
 
     expect(sendApprovalResponse).toHaveBeenCalledTimes(1)
     expect(updateSettings).not.toHaveBeenCalled()
+  })
+
+  it('still saves the tool when another tab turned the all-tools switch on', () => {
+    // The switch is a separate choice that can be turned off later; the user
+    // asked for this tool, so it goes on the list anyway.
+    localStorage.setItem('chatui-settings', JSON.stringify({ autoApproveTools: true, autoApproveToolNames: [] }))
+    const { sendApprovalResponse, updateSettings } = setChat({
+      readLatestSettings: () => JSON.parse(localStorage.getItem('chatui-settings')),
+    })
+    render(<ToolApprovalMessage message={pending} compact={true} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow' }))
+
+    expect(sendApprovalResponse).toHaveBeenCalledTimes(1)
+    expect(updateSettings).toHaveBeenCalledWith({ autoApproveToolNames: ['docs_search'] })
+  })
+
+  it('approves but tells the user when another tab filled the list', () => {
+    const full = Array.from({ length: MAX_ALWAYS_ALLOWED_TOOLS }, (_, i) => `tool_${String(i).padStart(3, '0')}`)
+    localStorage.setItem('chatui-settings', JSON.stringify({ autoApproveTools: false, autoApproveToolNames: full }))
+    const { sendApprovalResponse, updateSettings } = setChat({
+      readLatestSettings: () => JSON.parse(localStorage.getItem('chatui-settings')),
+    })
+    render(<ToolApprovalMessage message={pending} compact={true} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow' }))
+
+    expect(sendApprovalResponse).toHaveBeenCalledTimes(1)
+    expect(updateSettings).not.toHaveBeenCalled()
+    expect(toastInfo).toHaveBeenCalledTimes(1)
+    expect(toastInfo.mock.calls[0][0]).toMatch(/list is full/)
   })
 
   it('sends one answer even when the saved choice re-arms auto-approval', async () => {

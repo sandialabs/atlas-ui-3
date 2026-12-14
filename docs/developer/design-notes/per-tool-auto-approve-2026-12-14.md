@@ -48,8 +48,11 @@ A call the server approves logs `source=switch` or `source=always_allow`, sets
 the same value as the `auto_approval_source` attribute on the `tool.call` span,
 and emits a `tool_auto_approved` metric with `tool_name` and `source`. When
 both choices cover a call the switch is reported, since it would have answered
-alone. A call the browser answers is not tagged this way: the response frame
-does not say which choice sent it.
+alone. A call the browser answers is neither tagged nor counted in
+`tool_auto_approved`: the response frame does not say which choice sent it.
+That happens when the server has not yet seen the user's switch or list (for
+example right after a toggle), so the metric is a lower bound on auto-approved
+calls, not a total.
 
 ## Storage
 

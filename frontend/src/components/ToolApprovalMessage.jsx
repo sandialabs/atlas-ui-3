@@ -2,10 +2,13 @@ import { useState, useEffect, useRef } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useToast } from './ui/toastContext'
 import {
+  MAX_ALWAYS_ALLOWED_TOOLS,
+  alwaysAllowedTools,
   approvalReason,
   canOfferAlwaysAllow,
   clientMayAutoApprove,
   resolveAutoApproved,
+  toolAlwaysAllowed,
   userChoiceCovers,
   withToolAlwaysAllowed,
 } from '../utils/toolApproval'
@@ -198,8 +201,16 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     // Build the new list from the settings as they stand now, not as they
     // stood at render: another tab may have removed a tool since, and a
     // list built from render state would quietly put it back.
+    // Only the per-tool entry counts here: the all-tools switch is a separate
+    // choice another tab can turn off later, and the user asked for this tool.
     const latest = readLatestSettings?.() || settings
-    if (userChoiceCovers(message, latest)) return
+    if (toolAlwaysAllowed(latest, message.tool_name)) return
+    if (alwaysAllowedTools(latest).length >= MAX_ALWAYS_ALLOWED_TOOLS) {
+      toastRef.current.info(
+        `Approved this call, but ${message.tool_name} was not saved: the Always allowed tools list is full. Remove a tool in Settings > General to make room.`
+      )
+      return
+    }
     updateSettings?.({ autoApproveToolNames: withToolAlwaysAllowed(latest, message.tool_name) })
   }
 
