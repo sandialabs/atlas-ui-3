@@ -56,13 +56,18 @@ jobs:
         SITE_PACKAGES=$("$AUDIT_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
         echo "AUDIT_SITE_PACKAGES=$SITE_PACKAGES" >> "$GITHUB_ENV"
 
+    # pip-audit==2.10.1 and its dependencies are hash-locked for the
+    # workflow's Python 3.11; --require-hashes refuses a package that is not
+    # pinned in that file. Installed into the runner environment, not the
+    # audit virtualenv, so the scanner's packages stay out of the report.
+    - name: Install pip-audit
+      run: pip install --require-hashes -r .github/security/pip-audit-requirements.txt
+
     - name: Python Dependency Audit
-      env:
-        PIP_AUDIT_VERSION: "2.10.1"
       run: |
         rm -f pip-audit-report.json
         set +e
-        timeout 300 uvx --from "pip-audit==${PIP_AUDIT_VERSION}" pip-audit \
+        timeout 300 pip-audit \
           --path "$AUDIT_SITE_PACKAGES" --strict \
           --format json --output pip-audit-report.json
         audit_status=$?
@@ -160,8 +165,15 @@ jobs:
         # metadata buckets count package rows by .severity. A row's via list
         # can hold several advisories, and a via dependency can have a
         # different severity than the row, so the buckets are checked against
-        # the rows rather than via entries.
-        raw = Path("npm-audit-report.json").read_text(encoding="utf-8-sig")
+        # the rows rather than via entries. A missing report file is reported
+        # with an ::error:: annotation.
+        report_path = Path("npm-audit-report.json")
+        try:
+            raw = report_path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            message = "npm audit report was not written"
+            print(f"::error::{message}", flush=True)
+            raise SystemExit(message)
         raw = raw.lstrip(" \t\r\n\ufeff")
         try:
             data, end = json.JSONDecoder().raw_decode(raw)
@@ -680,6 +692,9 @@ jobs:
     - name: Comment PR with Security Summary
       if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        # Read in the script with process.env. The value stays data.
+        SCANNED_SHA: ${{ github.event.pull_request.head.sha }}
       with:
         script: |
           const fs = require('fs');
@@ -838,7 +853,7 @@ jobs:
           const summary = fs.existsSync('security-summary.md')
             ? fs.readFileSync('security-summary.md', 'utf8')
             : '**ERROR:** security summary was not generated; see the workflow logs.';
-          const scannedSha = '${{ github.event.pull_request.head.sha }}';
+          const scannedSha = process.env.SCANNED_SHA || '';
           await publishSecurityComment({
             github,
             context,
