@@ -78,11 +78,12 @@ def run(name, reports, expected, errors=0, fragments=(), absent=()):
         print(f"PASS {name}: exit={proc.returncode}, errors={errors}")
         return summary
 
-def run_validator(label, validator, filename, name, report, expected, fragment):
+def run_validator(label, validator, filename, name, report, expected, fragment, present=True):
     global passed
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        write_report(root / filename, report)
+        if present:
+            write_report(root / filename, report)
         proc = subprocess.run([sys.executable, "-c", validator],
                               cwd=root, text=True, capture_output=True)
         combined = proc.stdout + proc.stderr
@@ -91,9 +92,9 @@ def run_validator(label, validator, filename, name, report, expected, fragment):
         passed += 1
         print(f"PASS {label} {name}: exit={proc.returncode}")
 
-def run_scan(name, report, expected, fragment):
+def run_scan(name, report, expected, fragment, present=True):
     run_validator("scan", scan_validator, "npm-audit-report.json",
-                  name, report, expected, fragment)
+                  name, report, expected, fragment, present=present)
 
 def run_pip_scan(name, report, expected, fragment):
     run_validator("pip scan", pip_scan_validator, "pip-audit-report.json",
@@ -248,6 +249,22 @@ empty_fix["dependencies"][0]["vulns"][0]["fix_versions"] = []
 run("pip advisory empty fix_versions", (empty_fix, npm, bandit), 0,
     fragments=("**1 vulnerabilities found**",))
 run_pip_scan("advisory empty fix_versions", empty_fix, 0, "locked packages audited")
+empty_deps = {"dependencies": []}
+run("pip empty dependencies", (empty_deps, npm, bandit), 1, 1,
+    (pip_error,),
+    absent=("No known vulnerabilities found.", "**1 vulnerabilities found**"))
+run_pip_scan("empty dependencies", empty_deps, 1, "no dependencies array")
+run_pip_scan("dependencies not a list", {"dependencies": {}}, 1, "no dependencies array")
+skipped_dep = copy.deepcopy(pip)
+skipped_dep["dependencies"][0]["skip_reason"] = "dependency not found on PyPI"
+run("pip skipped package", (skipped_dep, npm, bandit), 1, 1,
+    (pip_error,),
+    absent=("**1 vulnerabilities found**", "No known vulnerabilities found."))
+run_pip_scan("skipped package", skipped_dep, 1, "skipped packages")
+null_skip = copy.deepcopy(pip)
+null_skip["dependencies"][0]["skip_reason"] = None
+run_pip_scan("null skip_reason is audited", null_skip, 0, "locked packages audited")
+run_scan("report file missing", None, 1, "::error::npm audit report was not written", present=False)
 
 comment_step = next(step for step in workflow["jobs"]["security-summary"]["steps"]
                     if step["name"] == "Comment PR with Security Summary")
@@ -548,9 +565,11 @@ for line in comment_passes:
     print(line)
 
 call_site = comment_script[lib_end:]
-assert "github.event.pull_request.head.sha" in call_site
+assert "${{" not in comment_script
+assert "process.env.SCANNED_SHA" in call_site
 assert "boundSecurityComment(summary, scannedSha)" in call_site
 assert "scannedSha," in call_site
+assert comment_step["env"]["SCANNED_SHA"] == "${{ github.event.pull_request.head.sha }}"
 generate_summary = next(step for step in workflow["jobs"]["security-summary"]["steps"]
                         if step["name"] == "Generate Security Summary")
 assert generate_summary.get("if") == "always()"
@@ -616,6 +635,65 @@ run_npm_audit(
     passthrough_timeout,
 )
 
+def run_pip_audit(name, audit_body, audit_exit, timeout_body=None):
+    global passed
+    script = next(step["run"] for step in workflow["jobs"]["dependency-scan"]["steps"]
+                  if step["name"] == "Python Dependency Audit")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        bindir = root / "bin"
+        bindir.mkdir()
+        audit_bin = bindir / "pip-audit"
+        audit_bin.write_text(audit_body, encoding="utf-8")
+        audit_bin.chmod(0o755)
+        if timeout_body is not None:
+            timeout_bin = bindir / "timeout"
+            timeout_bin.write_text(timeout_body, encoding="utf-8")
+            timeout_bin.chmod(0o755)
+        python_bin = bindir / "python"
+        python_bin.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+        python_bin.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        proc = subprocess.run(["bash", "-c", script], cwd=root, text=True,
+                              capture_output=True, env=env)
+        assert proc.returncode == audit_exit, (name, proc.returncode, proc.stdout, proc.stderr)
+        passed += 1
+        print(f"PASS pip-audit {name}: exit={proc.returncode}")
+        return proc
+
+assert "timeout 300 pip-audit" in pip_step
+assert "uvx" not in pip_step
+assert "PIP_AUDIT_VERSION" not in pip_step
+assert "|| true" not in pip_step
+valid_pip = json.dumps(pip)
+pip_timeout = run_pip_audit(
+    "timeout is a scanner failure",
+    "#!/bin/sh\nexit 0\n",
+    1,
+    "#!/bin/sh\nexit 124\n",
+)
+assert "::error::pip-audit failed (exit 124)" in pip_timeout.stdout
+run_pip_audit(
+    "scanner error exit",
+    "#!/bin/sh\nexit 2\n",
+    1,
+    passthrough_timeout,
+)
+run_pip_audit(
+    "missing report",
+    "#!/bin/sh\nexit 0\n",
+    1,
+    passthrough_timeout,
+)
+pip_advisories = run_pip_audit(
+    "advisories still validate",
+    "#!/bin/sh\ncat > pip-audit-report.json <<'EOF'\n" + valid_pip + "\nEOF\nexit 1\n",
+    0,
+    passthrough_timeout,
+)
+assert "locked packages audited" in pip_advisories.stdout
+
 raw_workflow = (ROOT / ".github/workflows/security.yml").read_text()
 sha = re.compile(r"^[0-9a-f]{40}$")
 expected_pins = {
@@ -664,38 +742,62 @@ summary_perms = workflow["jobs"]["security-summary"]["permissions"]
 assert summary_perms["pull-requests"] == "write"
 assert summary_perms["contents"] == "read"
 assert "security-events" not in summary_perms
+def hash_locked_packages(path):
+    locked = []
+    current = None
+    hashes = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("--hash="):
+            hashes.append(stripped.rstrip("\\").strip())
+            continue
+        if current is not None:
+            locked.append((current, hashes))
+        current = stripped.rstrip("\\").strip()
+        hashes = []
+    if current is not None:
+        locked.append((current, hashes))
+    return locked
+
+def assert_hash_locked(path, required):
+    locked = hash_locked_packages(path)
+    names = [name for name, _hashes in locked]
+    for required_name in required:
+        assert any(name == required_name or name.startswith(required_name) for name in names), (
+            path.name, required_name, names)
+    assert len(locked) > 1, path.name
+    for name, pkg_hashes in locked:
+        assert "==" in name, name
+        assert pkg_hashes, name
+        assert all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", item) for item in pkg_hashes), name
+    assert "WARNING" not in path.read_text(encoding="utf-8")
+    return names
+
 bandit_install = next(step for step in workflow["jobs"]["sast-scan"]["steps"]
                       if step.get("name") == "Install Bandit")
 assert "env" not in bandit_install
 assert bandit_install["run"].strip() == (
     "pip install --require-hashes -r .github/security/bandit-requirements.txt"
 )
-bandit_req = (ROOT / ".github/security/bandit-requirements.txt").read_text(encoding="utf-8")
-locked = []
-current = None
-hashes = []
-for line in bandit_req.splitlines():
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        continue
-    if stripped.startswith("--hash="):
-        hashes.append(stripped.rstrip("\\").strip())
-        continue
-    if current is not None:
-        locked.append((current, hashes))
-    current = stripped.rstrip("\\").strip()
-    hashes = []
-if current is not None:
-    locked.append((current, hashes))
-names = [name for name, _hashes in locked]
-assert "bandit[toml]==1.9.4" in names
-assert any(name.startswith("pyyaml==") for name in names)
-assert any(name.startswith("stevedore==") for name in names)
-assert any(name.startswith("rich==") for name in names)
-assert len(locked) > 1
-for name, pkg_hashes in locked:
-    assert pkg_hashes, name
-    assert all(re.fullmatch(r"--hash=sha256:[0-9a-f]{64}", item) for item in pkg_hashes), name
+assert_hash_locked(
+    ROOT / ".github/security/bandit-requirements.txt",
+    ("bandit[toml]==1.9.4", "pyyaml==", "stevedore==", "rich=="),
+)
+pip_audit_install = next(step for step in workflow["jobs"]["dependency-scan"]["steps"]
+                         if step.get("name") == "Install pip-audit")
+assert "env" not in pip_audit_install
+assert pip_audit_install["run"].strip() == (
+    "pip install --require-hashes -r .github/security/pip-audit-requirements.txt"
+)
+assert_hash_locked(
+    ROOT / ".github/security/pip-audit-requirements.txt",
+    ("pip-audit==2.10.1", "pip-api==", "requests==", "cyclonedx-python-lib==", "pip=="),
+)
+assert (ROOT / ".github/security/pip-audit.in").read_text(encoding="utf-8").rstrip().endswith(
+    "pip-audit==2.10.1"
+)
 for step in workflow["jobs"].values():
     for action_step in step["steps"]:
         uses = str(action_step.get("uses", ""))
