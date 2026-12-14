@@ -134,7 +134,18 @@ jobs:
     - name: Node.js Audit
       run: |
         cd frontend
-        npm audit --audit-level moderate --json > npm-audit-report.json || true
+        rm -f npm-audit-report.json
+        set +e
+        timeout 300 npm audit --audit-level moderate --json > npm-audit-report.json
+        audit_status=$?
+        set -e
+        # Exit 0 is clean and exit 1 means advisories at or above the audit
+        # level (report-first). timeout exits 124. Any other exit, or a
+        # missing report, is a scanner failure and must not be swallowed.
+        if [ "$audit_status" -gt 1 ] || [ ! -s npm-audit-report.json ]; then
+          echo "::error::npm audit failed (exit $audit_status) or report missing"
+          exit 1
+        fi
         if [ -s npm-audit-report.json ]; then
           echo "NPM vulnerabilities found. Check the report:"
           cat npm-audit-report.json
@@ -472,7 +483,10 @@ jobs:
     # is rendered, a missing or malformed report is recorded as an ERROR in
     # its section, and the step fails at the end if any report was bad, so the
     # uploaded artifact and PR comment below still carry the full diagnostic.
+    # always(): a failed artifact download or jq install must not skip this
+    # step. The all-jobs-failed case is the one this summary exists to report.
     - name: Generate Security Summary
+      if: always()
       shell: bash
       run: |
         set -euo pipefail
@@ -656,10 +670,13 @@ jobs:
     # body stays under GitHub's 65536-character comment limit. If the post
     # fails, the previous owned comment is replaced with a short notice and
     # the step fails, so an old result is not left in place. A comment is
-    # updated only when its author is the identity authenticated to post
-    # (the workflow token, typically github-actions[bot]) and the body
-    # contains the marker. Another bot's comment is left alone. When no
-    # owned comment exists, a new one is created.
+    # updated only when its author is the identity that posts it. The default
+    # workflow token cannot call the authenticated-user endpoint, so that
+    # lookup falls back to github-actions[bot]. Another author's comment is
+    # left alone. When no owned comment exists, a new one is created. A run
+    # whose scanned head SHA is no longer the pull request head does not
+    # publish, and does not fail the step. The comment body records the
+    # scanned SHA.
     - name: Comment PR with Security Summary
       if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -667,9 +684,11 @@ jobs:
         script: |
           const fs = require('fs');
           // security-comment-lib:start
-          function boundSecurityComment(summary) {
+          function boundSecurityComment(summary, scannedSha) {
             const marker = '<!-- security-scan-summary -->';
-            const header = `${marker}\n## Security Scan Results\n\n`;
+            const sha = typeof scannedSha === 'string' ? scannedSha.toLowerCase() : '';
+            const shaLine = /^[0-9a-f]{40}$/.test(sha) ? `Scanned commit: \`${sha}\`\n` : '';
+            const header = `${marker}\n## Security Scan Results\n\n${shaLine}`;
             const note = '\n\nThe rendered summary was truncated to fit GitHub\'s comment limit. The full report is in the security-summary workflow artifact and the job log.\n';
             const limit = 65000;
             const body = header + summary;
@@ -682,9 +701,13 @@ jobs:
             const bounded = header + cut + note;
             return bounded.length <= limit ? bounded : bounded.slice(0, limit);
           }
-          // Owned means the comment author is the identity authenticated to
-          // post. Another bot is not that identity, even when its comment
-          // contains the marker.
+          // Published user id of github-actions[bot], the identity of the
+          // default GITHUB_TOKEN. Used only when the authenticated-user
+          // endpoint is unavailable to that token.
+          const ACTIONS_BOT = { login: 'github-actions[bot]', id: 41898282, type: 'Bot' };
+          // Owned means the comment author is the identity that posts.
+          // Another bot is not that identity, even when its comment contains
+          // the marker.
           function commentOwnedByPoster(user, poster) {
             if (!poster || typeof poster !== 'object') return false;
             if (!user || typeof user !== 'object') return false;
@@ -694,28 +717,76 @@ jobs:
             const sameId = poster.id != null && user.id != null && String(user.id) === String(poster.id);
             return sameLogin || sameId;
           }
+          function warnPosterFallback(deps, err) {
+            if (deps.core && typeof deps.core.warning === 'function') {
+              deps.core.warning(
+                'Authenticated user lookup is unavailable to the workflow token; ' +
+                'comment ownership falls back to github-actions[bot]: ' + err
+              );
+            }
+          }
           async function resolveWorkflowPoster(deps) {
             const rest = deps.github && deps.github.rest;
             const users = rest && rest.users;
             const getAuthenticated = users && users.getAuthenticated;
-            if (typeof getAuthenticated !== 'function') return null;
+            if (typeof getAuthenticated !== 'function') {
+              warnPosterFallback(deps, 'authenticated-user endpoint is not available');
+              return ACTIONS_BOT;
+            }
             try {
               const response = await getAuthenticated();
               const data = response && response.data && typeof response.data === 'object'
                 ? response.data
                 : response;
-              if (!data || typeof data !== 'object') return null;
+              if (!data || typeof data !== 'object' || typeof data.login !== 'string' || data.login === '') {
+                warnPosterFallback(deps, 'authenticated user has no login');
+                return ACTIONS_BOT;
+              }
               return { login: data.login, id: data.id, type: data.type };
             } catch (err) {
-              if (deps.core && typeof deps.core.warning === 'function') {
-                deps.core.warning('Could not resolve the workflow comment author: ' + err);
-              }
-              return null;
+              warnPosterFallback(deps, err);
+              return ACTIONS_BOT;
             }
+          }
+          async function pullRequestHeadSha(deps) {
+            const response = await deps.github.rest.pulls.get({
+              owner: deps.context.repo.owner,
+              repo: deps.context.repo.repo,
+              pull_number: deps.context.issue.number,
+            });
+            const data = response && response.data && typeof response.data === 'object'
+              ? response.data
+              : response;
+            const sha = data && data.head && data.head.sha;
+            if (typeof sha !== 'string' || !/^[0-9a-fA-F]{40}$/.test(sha)) {
+              throw new Error('pull request head SHA is missing');
+            }
+            return sha.toLowerCase();
           }
           async function publishSecurityComment(deps) {
             const marker = '<!-- security-scan-summary -->';
-            const fallback = `${marker}\n## Security Scan Results\n\n**ERROR:** The security summary could not be posted. The full report is in the security-summary workflow artifact and the job log. The previous result was replaced so it is not left in place.\n`;
+            const scanned = typeof deps.scannedSha === 'string' ? deps.scannedSha.toLowerCase() : '';
+            if (!/^[0-9a-f]{40}$/.test(scanned)) {
+              const message = 'Security summary comment failed: scanned commit SHA is missing';
+              deps.core.setFailed(message);
+              throw new Error(message);
+            }
+            let currentHead;
+            try {
+              currentHead = await pullRequestHeadSha(deps);
+            } catch (err) {
+              const message = `Security summary comment failed: could not read the pull request head: ${err}`;
+              deps.core.setFailed(message);
+              throw new Error(message);
+            }
+            if (currentHead !== scanned) {
+              deps.core.warning(
+                `Security summary not published: scanned commit ${scanned} is not the pull request head ${currentHead}`
+              );
+              return;
+            }
+            const shaLine = `Scanned commit: \`${scanned}\`\n\n`;
+            const fallback = `${marker}\n## Security Scan Results\n\n${shaLine}**ERROR:** The security summary could not be posted. The full report is in the security-summary workflow artifact and the job log. The previous result was replaced so it is not left in place.\n`;
             const comments = await deps.github.paginate(deps.github.rest.issues.listComments, {
               issue_number: deps.context.issue.number,
               owner: deps.context.repo.owner,
@@ -767,9 +838,11 @@ jobs:
           const summary = fs.existsSync('security-summary.md')
             ? fs.readFileSync('security-summary.md', 'utf8')
             : '**ERROR:** security summary was not generated; see the workflow logs.';
+          const scannedSha = '${{ github.event.pull_request.head.sha }}';
           await publishSecurityComment({
             github,
             context,
             core,
-            body: boundSecurityComment(summary),
+            scannedSha,
+            body: boundSecurityComment(summary, scannedSha),
           });

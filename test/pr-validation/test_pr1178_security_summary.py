@@ -2,6 +2,7 @@
 """Exercise the Security Summary and the pip and npm audit validators."""
 import copy
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -267,6 +268,14 @@ const assert = require('assert');
   const short = boundSecurityComment('hello summary\n');
   assert.ok(short.includes('hello summary'));
   assert.ok(!short.includes('truncated to fit'));
+  const scannedForBound = 'a'.repeat(40);
+  const withSha = boundSecurityComment('hello summary\n', scannedForBound);
+  assert.ok(withSha.includes('Scanned commit: `' + scannedForBound + '`'));
+  assert.ok(withSha.includes('hello summary'));
+  const truncatedSha = boundSecurityComment(huge, scannedForBound);
+  assert.ok(truncatedSha.length <= 65000, truncatedSha.length);
+  assert.ok(truncatedSha.includes('Scanned commit: `' + scannedForBound + '`'));
+  assert.ok(truncatedSha.startsWith('<!-- security-scan-summary -->'));
 
   const marker = '<!-- security-scan-summary -->';
   const actionsPoster = { login: 'github-actions[bot]', id: 41898282, type: 'Bot' };
@@ -283,8 +292,20 @@ const assert = require('assert');
     return owned(id, login, 'User', text);
   }
   const context = { issue: { number: 1 }, repo: { owner: 'o', repo: 'r' } };
+  const scannedSha = 'a'.repeat(40);
 
-  async function runComment(name, github, body) {
+  async function runComment(name, github, body, options) {
+    const opts = options || {};
+    const scanned = Object.prototype.hasOwnProperty.call(opts, 'scannedSha')
+      ? opts.scannedSha
+      : scannedSha;
+    const head = Object.prototype.hasOwnProperty.call(opts, 'headSha') ? opts.headSha : scanned;
+    if (!github.rest) github.rest = {};
+    if (!github.rest.pulls) {
+      github.rest.pulls = {
+        get: async () => ({ data: { head: { sha: head } } }),
+      };
+    }
     let failed = '';
     const warnings = [];
     const core = {
@@ -293,7 +314,7 @@ const assert = require('assert');
     };
     let caught = null;
     try {
-      await publishSecurityComment({ github, context, core, body });
+      await publishSecurityComment({ github, context, core, body, scannedSha: scanned });
     } catch (err) {
       caught = err;
     }
@@ -324,6 +345,7 @@ const assert = require('assert');
   assert.ok(!calls[0].body.includes('old result'));
   assert.ok(!calls[0].body.includes('user copy'));
   assert.ok(replaced.failed.includes('replaced with a short notice'));
+  assert.ok(calls[0].body.includes('Scanned commit: `' + scannedSha + '`'));
 
   const skipped = [];
   const created = [];
@@ -412,29 +434,86 @@ const assert = require('assert');
   assert.deepEqual(actionsIds, [9]);
 
   const lookupUpdates = [];
-  const lookupCreates = [];
-  const lookupFailed = await runComment('authenticated lookup failure does not update another comment', {
+  const lookupFailed = await runComment('workflow token falls back to the actions bot', {
     paginate: async () => [
       userComment(4, 'alice', 'user copy of the marker'),
       owned(3, 'other[bot]', 'Bot', 'foreign result'),
       owned(9, 'github-actions[bot]', 'Bot', 'old result'),
     ],
     rest: {
-      users: { getAuthenticated: async () => { throw new Error('unauthorized'); } },
+      users: { getAuthenticated: async () => { throw new Error('Resource not accessible by integration'); } },
       issues: {
         updateComment: async (args) => { lookupUpdates.push(args.comment_id); },
-        createComment: async (args) => { lookupCreates.push(args); },
+        createComment: async () => { throw new Error('should update the actions bot comment'); },
       },
     },
   }, 'after lookup failure');
   assert.equal(lookupFailed.caught, null);
-  assert.deepEqual(lookupUpdates, []);
-  assert.equal(lookupCreates.length, 1);
-  assert.ok(lookupCreates[0].body.includes('after lookup failure'));
-  assert.ok(!lookupCreates[0].body.includes('foreign result'));
-  assert.ok(!lookupCreates[0].body.includes('old result'));
-  assert.ok(lookupFailed.warnings.some(message => message.includes('Could not resolve')));
+  assert.deepEqual(lookupUpdates, [9]);
+  assert.ok(lookupFailed.warnings.some(message => message.includes('github-actions[bot]')));
   assert.equal(lookupFailed.failed, '');
+
+  const foreignOnlyUpdates = [];
+  const foreignOnlyCreates = [];
+  const foreignOnly = await runComment('fallback does not update another bot', {
+    paginate: async () => [
+      owned(3, 'other[bot]', 'Bot', 'foreign result'),
+    ],
+    rest: {
+      users: { getAuthenticated: async () => { throw new Error('Resource not accessible by integration'); } },
+      issues: {
+        updateComment: async () => { foreignOnlyUpdates.push('update'); },
+        createComment: async (args) => { foreignOnlyCreates.push(args); },
+      },
+    },
+  }, 'new summary');
+  assert.equal(foreignOnly.caught, null);
+  assert.deepEqual(foreignOnlyUpdates, []);
+  assert.equal(foreignOnlyCreates.length, 1);
+  assert.ok(foreignOnlyCreates[0].body.includes('new summary'));
+  assert.ok(!foreignOnlyCreates[0].body.includes('foreign result'));
+
+  const staleCalls = [];
+  const stale = await runComment('stale run does not publish', {
+    paginate: async () => [owned(9, 'github-actions[bot]', 'Bot', 'old result')],
+    rest: asActions({
+      updateComment: async () => { staleCalls.push('update'); },
+      createComment: async () => { staleCalls.push('create'); },
+    }),
+  }, 'stale summary', { headSha: 'b'.repeat(40) });
+  assert.equal(stale.caught, null);
+  assert.equal(stale.failed, '');
+  assert.deepEqual(staleCalls, []);
+  assert.ok(stale.warnings.some(message => message.includes('not published')));
+  assert.ok(stale.warnings.some(message => message.includes(scannedSha)));
+
+  const headCalls = [];
+  const headDown = await runComment('unreadable pull request head fails closed', {
+    paginate: async () => { throw new Error('should not list comments'); },
+    rest: {
+      users: { getAuthenticated: async () => ({ data: actionsPoster }) },
+      pulls: { get: async () => { throw new Error('api down'); } },
+      issues: {
+        updateComment: async () => { headCalls.push('update'); },
+        createComment: async () => { headCalls.push('create'); },
+      },
+    },
+  }, 'will not post');
+  assert.ok(headDown.caught);
+  assert.match(String(headDown.caught), /pull request head/);
+  assert.ok(headDown.failed.includes('pull request head'));
+  assert.deepEqual(headCalls, []);
+
+  const missingSha = await runComment('missing scanned sha fails closed', {
+    paginate: async () => { throw new Error('should not list comments'); },
+    rest: asActions({
+      updateComment: async () => { throw new Error('should not update'); },
+      createComment: async () => { throw new Error('should not create'); },
+    }),
+  }, 'no sha', { scannedSha: '' });
+  assert.ok(missingSha.caught);
+  assert.match(String(missingSha.caught), /scanned commit SHA is missing/);
+  assert.ok(missingSha.failed.includes('scanned commit SHA is missing'));
 
   const replacedIds = [];
   const cannotReplace = await runComment('unreplaceable owned comment fails closed', {
@@ -467,6 +546,75 @@ assert comment_passes, proc.stdout
 for line in comment_passes:
     passed += 1
     print(line)
+
+call_site = comment_script[lib_end:]
+assert "github.event.pull_request.head.sha" in call_site
+assert "boundSecurityComment(summary, scannedSha)" in call_site
+assert "scannedSha," in call_site
+generate_summary = next(step for step in workflow["jobs"]["security-summary"]["steps"]
+                        if step["name"] == "Generate Security Summary")
+assert generate_summary.get("if") == "always()"
+passed += 1
+print("PASS summary step runs when earlier steps fail")
+
+def run_npm_audit(name, npm_body, npm_exit, timeout_body=None):
+    global passed
+    script = next(step["run"] for step in workflow["jobs"]["dependency-scan"]["steps"]
+                  if step["name"] == "Node.js Audit")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        bindir = root / "bin"
+        bindir.mkdir()
+        (root / "frontend").mkdir()
+        npm_bin = bindir / "npm"
+        npm_bin.write_text(npm_body, encoding="utf-8")
+        npm_bin.chmod(0o755)
+        if timeout_body is not None:
+            timeout_bin = bindir / "timeout"
+            timeout_bin.write_text(timeout_body, encoding="utf-8")
+            timeout_bin.chmod(0o755)
+        python_bin = bindir / "python"
+        python_bin.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+        python_bin.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env["PATH"]
+        proc = subprocess.run(["bash", "-c", script], cwd=root, text=True,
+                              capture_output=True, env=env)
+        assert proc.returncode == npm_exit, (name, proc.returncode, proc.stdout, proc.stderr)
+        passed += 1
+        print(f"PASS npm audit {name}: exit={proc.returncode}")
+        return proc
+
+assert "timeout 300 npm audit --audit-level moderate --json" in node_step
+assert "|| true" not in node_step
+assert '"$audit_status" -gt 1' in node_step
+passthrough_timeout = "#!/bin/sh\nshift\nexec \"$@\"\n"
+valid_npm = json.dumps(npm)
+timeout_result = run_npm_audit(
+    "timeout is a scanner failure",
+    "#!/bin/sh\nexit 0\n",
+    1,
+    "#!/bin/sh\nexit 124\n",
+)
+assert "::error::npm audit failed (exit 124)" in timeout_result.stdout
+run_npm_audit(
+    "scanner error exit",
+    "#!/bin/sh\nexit 2\n",
+    1,
+    passthrough_timeout,
+)
+run_npm_audit(
+    "missing report",
+    "#!/bin/sh\nexit 0\n",
+    1,
+    passthrough_timeout,
+)
+run_npm_audit(
+    "advisories still validate",
+    "#!/bin/sh\ncat <<'EOF'\n" + valid_npm + "\nEOF\nexit 1\n",
+    0,
+    passthrough_timeout,
+)
 
 raw_workflow = (ROOT / ".github/workflows/security.yml").read_text()
 sha = re.compile(r"^[0-9a-f]{40}$")
