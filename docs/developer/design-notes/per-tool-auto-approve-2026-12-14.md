@@ -42,6 +42,15 @@ input to the same decision the switch already feeds, not a new path:
   from another server, does not match and still asks. Failing toward a prompt
   is the safe direction.
 
+## Observability
+
+A call the server approves logs `source=switch` or `source=always_allow`, sets
+the same value as the `auto_approval_source` attribute on the `tool.call` span,
+and emits a `tool_auto_approved` metric with `tool_name` and `source`. When
+both choices cover a call the switch is reported, since it would have answered
+alone. A call the browser answers is not tagged this way: the response frame
+does not say which choice sent it.
+
 ## Storage
 
 The list lives in the user's browser settings (`autoApproveToolNames`, next to

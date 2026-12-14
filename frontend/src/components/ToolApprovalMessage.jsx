@@ -36,7 +36,7 @@ function resultPatch(message, patch) {
 }
 
 const ToolApprovalMessage = ({ message, compact = true }) => {
-  const { sendApprovalResponse, settings, updateSettings, updateToolResult } = useChat()
+  const { sendApprovalResponse, settings, updateSettings, readLatestSettings, updateToolResult } = useChat()
   const toast = useToast()
   // Keep a stable handle for the effect: the no-provider useToast fallback
   // returns a fresh object every call, and putting `toast` in the effect deps
@@ -61,7 +61,9 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
   // changes identity (it is `sendMessage` from WSContext and is not memoized).
   // After a successful send, status stays `pending` until tool_start overwrites
   // it, so deps can re-fire; this ref + the `auto_approved` gate stop a second
-  // `tool_approval_response` for the same call.
+  // `tool_approval_response` for the same call. The manual buttons set it too:
+  // once any answer for this call is on the wire, the effect must not send
+  // another (Always allow flips `mayAutoApprove` on in the same click).
   const autoApprovalSentRef = useRef(false)
   // A server-settled outcome (tool_approval_settled) is the decision that won,
   // so it overrides a local click that lost, e.g. an approval after the
@@ -166,6 +168,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
       toastRef.current.error('Could not send approval (not connected). Try again when reconnected.')
       return
     }
+    autoApprovalSentRef.current = true
     setDecision('approved')
     updateToolResult?.(message.tool_call_id, resultPatch(message, { status: 'approved', auto_approved: false }))
   }
@@ -176,7 +179,8 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
   // so later calls of this tool run unattended within the same exclusions
   // as the switch. Undone from Tools and Settings > General.
   const handleAlwaysAllow = () => {
-    if (resolvedStatus !== 'pending' || !canOfferAlwaysAllow(message, settings)) return
+    if (resolvedStatus !== 'pending' || autoApprovalSentRef.current) return
+    if (!canOfferAlwaysAllow(message, settings)) return
     const sent = sendApprovalResponse({
       type: 'tool_approval_response',
       tool_call_id: message.tool_call_id,
@@ -188,9 +192,15 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
       toastRef.current.error('Could not send approval (not connected). Try again when reconnected.')
       return
     }
+    autoApprovalSentRef.current = true
     setDecision('approved')
     updateToolResult?.(message.tool_call_id, resultPatch(message, { status: 'approved', auto_approved: false }))
-    updateSettings?.({ autoApproveToolNames: withToolAlwaysAllowed(settings, message.tool_name) })
+    // Build the new list from the settings as they stand now, not as they
+    // stood at render: another tab may have removed a tool since, and a
+    // list built from render state would quietly put it back.
+    const latest = readLatestSettings?.() || settings
+    if (userChoiceCovers(message, latest)) return
+    updateSettings?.({ autoApproveToolNames: withToolAlwaysAllowed(latest, message.tool_name) })
   }
 
   const alwaysAllowButton = offerAlwaysAllow ? (
@@ -218,6 +228,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
       toastRef.current.error('Could not send rejection (not connected). Try again when reconnected.')
       return
     }
+    autoApprovalSentRef.current = true
     setDecision('rejected')
     updateToolResult?.(message.tool_call_id, resultPatch(message, { status: 'rejected', rejection_reason: rejectionReason, auto_approved: false }))
   }

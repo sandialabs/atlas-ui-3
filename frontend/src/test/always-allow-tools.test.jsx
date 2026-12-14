@@ -54,6 +54,7 @@ const setChat = (overrides = {}) => {
     sendApprovalResponse,
     updateSettings,
     updateToolResult,
+    readLatestSettings: overrides.readLatestSettings,
     settings: overrides.settings || { autoApproveTools: false, autoApproveToolNames: [] },
   })
   return { sendApprovalResponse, updateSettings, updateToolResult }
@@ -174,6 +175,52 @@ describe('Always allow on the approval prompt', () => {
     setChat()
     render(<ToolApprovalMessage message={{ ...pending, auto_approvable: false }} compact={true} />)
     expect(screen.queryByRole('button', { name: 'Always allow' })).not.toBeInTheDocument()
+  })
+
+  it('builds the saved list from the latest settings, not render state', () => {
+    // This tab rendered with old_tool on the list; another tab removed it
+    // since. Allowing docs_search must not put old_tool back.
+    localStorage.setItem('chatui-settings', JSON.stringify({ autoApproveTools: false, autoApproveToolNames: [] }))
+    const { updateSettings } = setChat({
+      settings: { autoApproveTools: false, autoApproveToolNames: ['old_tool'] },
+      readLatestSettings: () => JSON.parse(localStorage.getItem('chatui-settings')),
+    })
+    render(<ToolApprovalMessage message={pending} compact={true} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow' }))
+
+    expect(updateSettings).toHaveBeenCalledWith({ autoApproveToolNames: ['docs_search'] })
+  })
+
+  it('saves nothing new when another tab already covers the tool', () => {
+    localStorage.setItem('chatui-settings', JSON.stringify({ autoApproveTools: false, autoApproveToolNames: ['docs_search'] }))
+    const { sendApprovalResponse, updateSettings } = setChat({
+      readLatestSettings: () => JSON.parse(localStorage.getItem('chatui-settings')),
+    })
+    render(<ToolApprovalMessage message={pending} compact={true} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow' }))
+
+    expect(sendApprovalResponse).toHaveBeenCalledTimes(1)
+    expect(updateSettings).not.toHaveBeenCalled()
+  })
+
+  it('sends one answer even when the saved choice re-arms auto-approval', async () => {
+    vi.useFakeTimers()
+    // The store update for the row has not landed yet (status still
+    // pending, no auto_approved), but the new setting has.
+    const { sendApprovalResponse } = setChat({ updateToolResult: vi.fn() })
+    const { rerender } = render(<ToolApprovalMessage message={pending} compact={true} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow' }))
+    setChat({
+      sendApprovalResponse,
+      settings: { autoApproveTools: false, autoApproveToolNames: ['docs_search'] },
+    })
+    rerender(<ToolApprovalMessage message={{ ...pending }} compact={true} />)
+    await vi.advanceTimersByTimeAsync(500)
+
+    expect(sendApprovalResponse).toHaveBeenCalledTimes(1)
   })
 
   it('is not offered while the arguments are being edited', () => {

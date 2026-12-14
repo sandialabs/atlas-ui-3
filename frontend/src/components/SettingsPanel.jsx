@@ -103,7 +103,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   }, [])
 
   // Also get live settings from ChatContext for always-in-sync fields
-  const { settings: ctxSettings, updateSettings: updateCtxSettings, features, agentModeAvailable, isInAdminGroup, agentMaxStepsLimit, agentCeilingConfirmed } = useChat()
+  const { settings: ctxSettings, updateSettings: updateCtxSettings, readLatestSettings, features, agentModeAvailable, isInAdminGroup, agentMaxStepsLimit, agentCeilingConfirmed } = useChat()
   // Optional explanatory copy and hover hints can be turned off by people who
   // already know the interface. Labels, state, and warnings always stay.
   const reduceHelpText = !!ctxSettings?.reduceHelpText
@@ -837,7 +837,9 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
                       <ToolNameLabel toolName={name} className="truncate font-mono text-xs" />
                       <button
                         type="button"
-                        onClick={() => updateCtxSettings({ autoApproveToolNames: withoutToolAlwaysAllowed(ctxSettings, name) })}
+                        // From the latest settings, not render state, so a
+                        // tool another tab just removed is not put back.
+                        onClick={() => updateCtxSettings({ autoApproveToolNames: withoutToolAlwaysAllowed(readLatestSettings?.() || ctxSettings, name) })}
                         aria-label={`Stop always allowing ${name}`}
                         className={`px-2 py-0.5 text-xs bg-gray-600 hover:bg-gray-500 text-gray-100 rounded shrink-0 ${FOCUS_RING}`}
                       >

@@ -12,10 +12,13 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from atlas.core.capabilities import create_download_url
 from atlas.core.log_sanitizer import sanitize_for_logging
+from atlas.core.metrics_logger import log_metric
 from atlas.domain.chat.citation_register import CITATION_REGISTER_KEY
 from atlas.domain.errors import ToolError
 from atlas.domain.messages.models import ToolCall, ToolResult
 from atlas.domain.tool_auto_approval import (
+    AUTO_APPROVED_BY_SWITCH,
+    AUTO_APPROVED_BY_TOOL,
     TOOL_NAMES_FIELD,
     allowlist_covers,
     normalize_tool_allowlist,
@@ -296,6 +299,20 @@ def server_auto_approves_user_tool(
 ) -> bool:
     """Whether this call can skip the browser approval gate.
 
+    See ``server_auto_approval_source``, which also says which choice did.
+    """
+    return server_auto_approval_source(session_context, tool_name) is not None
+
+
+def server_auto_approval_source(
+    session_context: Optional[Dict[str, Any]],
+    tool_name: Optional[str] = None,
+) -> Optional[str]:
+    """Which user choice lets this call skip the browser approval gate, if any.
+
+    ``AUTO_APPROVED_BY_SWITCH``, ``AUTO_APPROVED_BY_TOOL`` or None, so logs
+    and metrics can tell a per-tool approval from a switch approval.
+
     Either the user's switch is on, or ``tool_name`` is one the user marked
     "Always allow" (issue #1310). The list is read from the same place as the
     switch and is subject to the same exclusions below; the caller has
@@ -320,19 +337,23 @@ def server_auto_approves_user_tool(
         if record is None:
             # Bound to a run this process has no record of: not the user's
             # switch to answer.
-            return False
+            return None
         if not record.follows_user_auto_approve():
-            return False
+            return None
         if record.auto_approve_user_tools is True:
-            return True
-        return allowlist_covers(record.auto_approve_tool_names, tool_name)
+            return AUTO_APPROVED_BY_SWITCH
+        if allowlist_covers(record.auto_approve_tool_names, tool_name):
+            return AUTO_APPROVED_BY_TOOL
+        return None
     if not session_context:
-        return False
+        return None
     if session_context.get("auto_approve_tools") is True:
-        return True
-    return allowlist_covers(
+        return AUTO_APPROVED_BY_SWITCH
+    if allowlist_covers(
         normalize_tool_allowlist(session_context.get(TOOL_NAMES_FIELD)), tool_name
-    )
+    ):
+        return AUTO_APPROVED_BY_TOOL
+    return None
 
 
 def tool_accepts_mcp_data(tool_name: str, tool_manager) -> bool:
@@ -790,18 +811,29 @@ async def execute_single_tool(
                 and not _hook_forced_approval
                 and user_switch_covers_turn()
             )
-            if (
-                needs_approval
-                and user_auto_approvable
-                and server_auto_approves_user_tool(session_context, tool_call.function.name)
-            ):
+            auto_approval_source = (
+                server_auto_approval_source(session_context, tool_call.function.name)
+                if needs_approval and user_auto_approvable
+                else None
+            )
+            if auto_approval_source is not None:
+                # `source` says which choice answered: the switch, or this
+                # tool set to Always allow (#1310).
                 logger.info(
                     "Tool %s auto-approved on the server for user %s "
-                    "(run_id=%s, conversation_id=%s); no client is required",
+                    "(source=%s, run_id=%s, conversation_id=%s); no client is required",
                     sanitize_for_logging(tool_call.function.name),
                     sanitize_for_logging(session_context.get("user_email") or ""),
+                    auto_approval_source,
                     sanitize_for_logging(identity.get("run_id") or ""),
                     sanitize_for_logging(session_context.get("conversation_id") or ""),
+                )
+                set_attrs(span, {"auto_approval_source": auto_approval_source})
+                log_metric(
+                    "tool_auto_approved",
+                    session_context.get("user_email"),
+                    tool_name=tool_call.function.name,
+                    source=auto_approval_source,
                 )
                 needs_approval = False
 

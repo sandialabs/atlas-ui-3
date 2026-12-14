@@ -15,9 +15,12 @@ from atlas.application.chat.runs.context import clear_current_run, set_current_r
 from atlas.application.chat.runs.registry import get_run_registry, reset_run_registry
 from atlas.application.chat.utilities.tool_executor import (
     execute_single_tool,
+    server_auto_approval_source,
     server_auto_approves_user_tool,
 )
 from atlas.domain.tool_auto_approval import (
+    AUTO_APPROVED_BY_SWITCH,
+    AUTO_APPROVED_BY_TOOL,
     MAX_ALWAYS_ALLOWED_TOOLS,
     MAX_TOOL_NAME_LENGTH,
     TOOL_NAMES_FIELD,
@@ -269,6 +272,56 @@ def test_gate_without_a_tool_name_falls_back_to_the_switch(registry):
     assert server_auto_approves_user_tool({TOOL_NAMES_FIELD: [ALLOWED]}) is False
     assert server_auto_approves_user_tool({TOOL_NAMES_FIELD: [ALLOWED]}, ALLOWED) is True
     assert server_auto_approves_user_tool({"auto_approve_tools": True}) is True
+
+
+def test_gate_says_which_choice_answered(registry):
+    clear_current_run()
+    listed = {TOOL_NAMES_FIELD: [ALLOWED]}
+    assert server_auto_approval_source(listed, ALLOWED) == AUTO_APPROVED_BY_TOOL
+    assert server_auto_approval_source(listed, OTHER_TOOL) is None
+    assert server_auto_approval_source({"auto_approve_tools": True}, OTHER_TOOL) == AUTO_APPROVED_BY_SWITCH
+    # The switch would have answered alone, so it is the one reported.
+    both = {"auto_approve_tools": True, TOOL_NAMES_FIELD: [ALLOWED]}
+    assert server_auto_approval_source(both, ALLOWED) == AUTO_APPROVED_BY_SWITCH
+
+    record = registry.start(conversation_id="conv-source", user_email=USER)
+    record.note_auto_approve({"auto_approve_tools": False, TOOL_NAMES_FIELD: [ALLOWED]})
+    set_current_run(record.run_id, record.conversation_id)
+    assert server_auto_approval_source({}, ALLOWED) == AUTO_APPROVED_BY_TOOL
+    assert server_auto_approval_source({}, OTHER_TOOL) is None
+    record.note_auto_approve({"auto_approve_tools": True})
+    assert server_auto_approval_source({}, ALLOWED) == AUTO_APPROVED_BY_SWITCH
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_extra, expected",
+    [
+        ({TOOL_NAMES_FIELD: [ALLOWED]}, AUTO_APPROVED_BY_TOOL),
+        ({"auto_approve_tools": True}, AUTO_APPROVED_BY_SWITCH),
+    ],
+)
+async def test_server_auto_approval_logs_its_source(
+    approval_manager, monkeypatch, caplog, session_extra, expected
+):
+    _patch_gate(monkeypatch)
+    clear_current_run()
+    metrics = []
+    monkeypatch.setattr(
+        "atlas.application.chat.utilities.tool_executor.log_metric",
+        lambda event, user, **kw: metrics.append((event, user, kw)),
+    )
+    frames = []
+
+    with caplog.at_level("INFO", logger="atlas.application.chat.utilities.tool_executor"):
+        result = await _run(
+            "call_source", ALLOWED, {"user_email": USER, "session_id": "s1", **session_extra}, frames
+        )
+
+    assert result.success is True
+    assert not _asked(frames)
+    assert any(f"source={expected}" in r.getMessage() for r in caplog.records)
+    assert metrics == [("tool_auto_approved", USER, {"tool_name": ALLOWED, "source": expected})]
 
 
 # ---- recording and live updates ----------------------------------------------

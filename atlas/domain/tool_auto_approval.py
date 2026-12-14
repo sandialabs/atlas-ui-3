@@ -27,6 +27,12 @@ MAX_TOOL_NAME_LENGTH = 256
 
 EMPTY: FrozenSet[str] = frozenset()
 
+# Which of the user's choices let the server skip the gate, for logs, span
+# attributes and metrics: the all-tools switch, or this tool on the list.
+# The switch wins when both cover a call, since it would have answered alone.
+AUTO_APPROVED_BY_SWITCH = "switch"
+AUTO_APPROVED_BY_TOOL = "always_allow"
+
 
 def normalize_tool_allowlist(value: Any) -> Optional[FrozenSet[str]]:
     """The always-allowed tool names a frame carries, or None if it says nothing.

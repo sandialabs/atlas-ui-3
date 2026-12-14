@@ -11,9 +11,12 @@
 #   an absent field leaves the stored list unchanged.
 # - A change reaches runs owned by another replica, and the owner validates
 #   the routed list again.
+# - A server auto-approval logs and meters which choice answered it
+#   (source=switch or source=always_allow).
 # - Existing server-side auto-approve tests still pass.
 # - Frontend: the Always allow button, its exclusions, cross-tab revoke, and
-#   publication of the list with the switch.
+#   publication of the list with the switch; the Always allowed tools list
+#   in General settings (Remove, Remove all, Reset).
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -94,6 +97,7 @@ if [ "$status" -eq 0 ] && [ -d "$PROJECT_ROOT/frontend/node_modules" ]; then
     fi
     (cd "$PROJECT_ROOT/frontend" && npx vitest run \
         src/test/always-allow-tools.test.jsx \
+        src/test/settings-always-allowed-tools.test.jsx \
         src/test/agent-mode-allows-no-tools.test.jsx \
         src/test/tool-approval-message.test.jsx \
         src/test/background-auto-approve.test.jsx)
