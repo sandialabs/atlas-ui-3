@@ -84,7 +84,10 @@ Failures are never reported as success:
   explicit `null` clears a saved value.
 - In the browser, a failed settings save shows an error toast and keeps the
   change cached locally until the next save succeeds; a failed load uses the
-  browser's selections and writes nothing until loading succeeds.
+  browser's selections and writes nothing until loading succeeds. A failed
+  load is retried automatically with backoff (and at once on the next
+  selection change), and a workspace list that failed to load is flagged on
+  the closed workspace switcher, not only inside its menu.
 - An edit still waiting to be saved when the tab is closed or hidden is sent
   at once (a `keepalive` request), so it is not lost.
 - Signing out stops all pending saves and retries for that account, and the
@@ -100,6 +103,9 @@ Failures are never reported as success:
   the browser keeps only what the current config offers this user (already
   filtered by group and compliance level) and tells the user what it could
   not restore; the server re-checks authorization on every chat turn anyway.
+- Each user can own at most 200 workspaces (a storage-growth guard); creating
+  another answers 409 until one is deleted. The check is per request, so
+  simultaneous creates on different replicas can exceed it by a few.
 - Two accounts on one browser profile do not inherit each other's
   selections: the cache records which account it belongs to and resets to
   defaults for a different account as soon as that account is known, before

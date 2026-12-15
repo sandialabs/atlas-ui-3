@@ -189,11 +189,11 @@ no longer exists is simply inert.
 | Method | Path | Notes |
 | --- | --- | --- |
 | `GET` | `/api/workspaces` | List your workspaces, most recently updated first; 503 (never an empty list) when storage is unavailable |
-| `POST` | `/api/workspaces` | `{name, description?, config?}` |
+| `POST` | `/api/workspaces` | `{name, description?, config?}`; 409 once you own 200 workspaces (delete one first) |
 | `PUT` | `/api/workspaces/{id}` | Any of `name`, `description`, `config`; `config` is replaced wholesale, never merged |
 | `DELETE` | `/api/workspaces/{id}` | |
 
-Every query is scoped to the authenticated user, so another user's id returns
+Each user can own at most 200 workspaces. Every query is scoped to the authenticated user, so another user's id returns
 404 rather than their data. A database failure returns 503 with a message that
 says what failed: the list could not be loaded, or the change was not saved.
 If the database could not confirm a save, the message says it may have been

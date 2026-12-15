@@ -15,7 +15,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import desc
+from sqlalchemy import desc, func
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 # are far above any realistic selection count.
 MAX_SELECTION_ITEMS = 500
 MAX_SELECTION_KEY_LEN = 300
+# Storage-growth guard: workspaces per user. The check in ``create_workspace``
+# is per-request (count, then insert), so simultaneous creates on other
+# replicas can exceed it by a few; that is acceptable for this purpose.
+MAX_WORKSPACES_PER_USER = 200
 
 # The stored config is a closed shape: unknown keys are dropped rather than
 # persisted, so the blob the UI reads back is always the schema below. Adding a
@@ -51,6 +55,14 @@ class StorageCommitUncertain(Exception):
 
     Deliberately not a ``SQLAlchemyError``: callers that treat database errors
     as "not saved" must not catch it by accident.
+    """
+
+
+class WorkspaceLimitReached(Exception):
+    """The user already owns ``MAX_WORKSPACES_PER_USER`` workspaces.
+
+    Deliberately not a ``SQLAlchemyError``: it is a policy refusal, not a
+    storage failure.
     """
 
 
@@ -197,6 +209,13 @@ class WorkspaceRepository:
         """Create a workspace for the user and return it."""
         user_email = normalize_user_email(user_email)
         with self._get_session() as session:
+            existing = (
+                session.query(func.count(UserWorkspaceRecord.id))
+                .filter(UserWorkspaceRecord.user_email == user_email)
+                .scalar()
+            )
+            if existing >= MAX_WORKSPACES_PER_USER:
+                raise WorkspaceLimitReached()
             record = UserWorkspaceRecord(
                 user_email=user_email,
                 name=name.strip(),

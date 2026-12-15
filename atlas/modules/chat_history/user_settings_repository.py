@@ -9,7 +9,7 @@ Writes use optimistic concurrency, enforced by the database rather than by
 in-process locks so they are safe across replicas: the first write is a
 primary-key INSERT (a concurrent insert loses with ``IntegrityError``), every
 later write is ``UPDATE ... WHERE user_email = ? AND version = ?`` and a
-rowcount of 0 means someone else wrote first. Both surface as
+zero returned rows mean someone else wrote first. Both surface as
 ``SettingsVersionConflict`` carrying the current state.
 """
 
@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from atlas.core.user_identity import normalize_user_email
 
 from .models import UserSettingsRecord
+from .prompt_library_storage import is_transient_conflict
 from .workspace_repository import MAX_SELECTION_KEY_LEN, _normalize_key_list
 
 logger = logging.getLogger(__name__)
@@ -73,16 +74,21 @@ def normalize_settings(changes: Any) -> Dict[str, Any]:
     keeps its own default for settings the user never saved. For the optional
     string keys an explicit ``None`` is kept (it clears the value), while a
     present but invalid value (wrong type, blank, over the length cap) is
-    dropped rather than coerced to ``None``.
+    dropped rather than coerced to ``None``. An explicit ``None`` for a list or
+    bool key is dropped (those have no "cleared" state).
     """
     if not isinstance(changes, dict):
         return {}
     out: Dict[str, Any] = {}
     for key, value in changes.items():
         if key in _LIST_KEYS:
-            out[key] = _normalize_key_list(value)
+            # An explicit None is not a clear for list/bool keys: drop it so
+            # it can never wipe a saved selection.
+            if value is not None:
+                out[key] = _normalize_key_list(value)
         elif key in _BOOL_KEYS:
-            out[key] = bool(value)
+            if value is not None:
+                out[key] = bool(value)
         elif key in _STRING_KEYS:
             normalized = _normalize_optional_string(value, _STRING_KEYS[key])
             # An explicit None is a deliberate clear. A present-but-invalid
@@ -139,6 +145,14 @@ class UserSettingsRepository:
 
         with self._get_session() as session:
             if expected_version == 0:
+                if not normalized:
+                    # Every change normalized away: do not create a row (and
+                    # burn version 1) for nothing. A stale client that thinks
+                    # nothing is saved adopts the row that exists.
+                    current = _state(session.get(UserSettingsRecord, user_email))
+                    if current["version"] == 0:
+                        return current
+                    raise SettingsVersionConflict(current)
                 record = UserSettingsRecord(
                     user_email=user_email,
                     settings_json=json.dumps(normalized),
@@ -170,22 +184,35 @@ class UserSettingsRepository:
                 # Nothing changes: keep the version, so other devices are not
                 # pushed into a needless 409.
                 return _state(record)
-            result = session.execute(
-                update(UserSettingsRecord)
-                .where(
-                    UserSettingsRecord.user_email == user_email,
-                    UserSettingsRecord.version == expected_version,
+            try:
+                result = session.execute(
+                    update(UserSettingsRecord)
+                    .where(
+                        UserSettingsRecord.user_email == user_email,
+                        UserSettingsRecord.version == expected_version,
+                    )
+                    .values(
+                        settings_json=json.dumps(merged),
+                        version=expected_version + 1,
+                        updated_at=now,
+                    )
+                    # RETURNING, not rowcount: DuckDB's driver reports rowcount
+                    # -1 for UPDATE, so only returned rows say the
+                    # compare-and-set matched.
+                    .returning(UserSettingsRecord.version)
+                    .execution_options(synchronize_session=False)
                 )
-                .values(
-                    settings_json=json.dumps(merged),
-                    version=expected_version + 1,
-                    updated_at=now,
-                )
-            )
-            if result.rowcount == 0:
+                if len(result.fetchall()) != 1:
+                    session.rollback()
+                    raise SettingsVersionConflict(self.get_settings(user_email))
+                session.commit()
+            except SQLAlchemyError as exc:
+                if not is_transient_conflict(exc):
+                    raise
+                # Concurrent write-write conflict (DuckDB TransactionException,
+                # PostgreSQL serialization failure): someone else wrote first.
                 session.rollback()
-                raise SettingsVersionConflict(self.get_settings(user_email))
-            session.commit()
+                raise SettingsVersionConflict(self.get_settings(user_email)) from None
             return {
                 "settings": merged,
                 "version": expected_version + 1,

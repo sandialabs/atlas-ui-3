@@ -709,4 +709,23 @@ describe('useWorkingContextSync', () => {
     await new Promise(r => setTimeout(r, 900))
     expect(patches()).toHaveLength(1)
   })
+
+  it('retries a failed load on its own, with backoff, without waiting for a selection change', async () => {
+    let gets = 0
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return json(200, { settings: {}, version: 3 })
+      gets += 1
+      return gets === 1 ? json(503, { detail: 'down' }) : json(200, { settings: { selected_tools: ['server_tool'] }, version: 2 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalled())
+    expect(gets).toBe(1)
+    // Not hammered: no immediate second request.
+    await new Promise(r => setTimeout(r, 500))
+    expect(gets).toBe(1)
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['server_tool']), { timeout: 6000 })
+    expect(result.current.sync.status).toBe('ready')
+    expect(gets).toBe(2)
+  })
 })

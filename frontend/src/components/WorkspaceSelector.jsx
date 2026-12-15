@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { Layers, ChevronDown, Plus, Save, Trash2, Pencil } from 'lucide-react'
+import { Layers, ChevronDown, Plus, Save, Trash2, Pencil, AlertTriangle } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
 import { isUserPromptKey, userPromptIdFromKey, isPersonaKey, personaIdFromKey, isLibraryPromptKey } from '../hooks/chat/useSelections'
 import { libraryPromptLabel } from '../utils/libraryPromptSelection'
@@ -175,10 +175,18 @@ const WorkspaceSelector = ({ placement = 'down', showName = true }) => {
             ? 'bg-purple-600 hover:bg-purple-700 text-white'
             : 'bg-gray-700 hover:bg-gray-600 text-gray-200 hover:text-gray-50'
         }`}
-        title={active ? `Workspace: ${active.name}` : 'Workspaces -- saved prompt, source, and tool bundles'}
-        aria-label={active ? `Workspaces: ${active.name}` : 'Workspaces'}
+        title={loadFailed
+          ? `Workspaces could not be loaded: ${workspacesError}`
+          : (active ? `Workspace: ${active.name}` : 'Workspaces -- saved prompt, source, and tool bundles')}
+        aria-label={loadFailed
+          ? `Workspaces could not be loaded: ${workspacesError}`
+          : (active ? `Workspaces: ${active.name}` : 'Workspaces')}
       >
-        <Layers className="w-4 h-4 sm:w-5 sm:h-5" />
+        {/* A list that failed to load is flagged on the closed control too,
+            not only inside the menu, so the user does not take it for "none". */}
+        {loadFailed
+          ? <AlertTriangle className="w-4 h-4 sm:w-5 sm:h-5 atlas-fg-warning" aria-hidden="true" />
+          : <Layers className="w-4 h-4 sm:w-5 sm:h-5" />}
         <span className={`text-sm font-medium max-w-[8rem] truncate ${showName ? 'inline' : 'hidden'}`}>
           {active ? active.name : 'Workspace'}
         </span>

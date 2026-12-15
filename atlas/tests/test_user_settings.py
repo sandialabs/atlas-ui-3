@@ -4,6 +4,7 @@
 import threading
 
 import pytest
+from sqlalchemy import Update
 from sqlalchemy.exc import OperationalError
 from user_data_api_fixtures import api, as_user, build_client  # noqa: F401
 
@@ -331,3 +332,155 @@ def test_no_op_change_keeps_the_version(api):
     same = api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 1})
     assert same.status_code == 200
     assert same.json()["version"] == 1
+
+
+# --- explicit null on list/bool keys ----------------------------------------
+
+
+def test_normalize_drops_explicit_null_for_list_and_bool_keys():
+    assert normalize_settings(
+        {"selected_tools": None, "selected_prompts": None, "selected_data_sources": None,
+         "rag_enabled": None, "agent_mode_enabled": None}
+    ) == {}
+    assert normalize_settings({"selected_model": None}) == {"selected_model": None}
+
+
+def test_null_list_and_bool_do_not_change_or_bump(api):
+    api.patch(
+        "/api/user-settings",
+        json={"changes": {"selected_tools": ["a"], "rag_enabled": True}, "expected_version": 0},
+    )
+    resp = api.patch(
+        "/api/user-settings",
+        json={"changes": {"selected_tools": None, "rag_enabled": None}, "expected_version": 1},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["version"] == 1
+    assert resp.json()["settings"] == {"selected_tools": ["a"], "rag_enabled": True}
+
+
+# --- empty first write -------------------------------------------------------
+
+
+def test_first_write_that_normalizes_away_creates_no_row(api):
+    resp = api.patch(
+        "/api/user-settings", json={"changes": {"selected_model": "   "}, "expected_version": 0}
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"settings": {}, "version": 0, "updated_at": None}
+    assert api.user_settings.get_settings("alice@test.com")["version"] == 0
+    # A real first write from another device still gets version 1.
+    real = api.patch(
+        "/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 0}
+    )
+    assert real.status_code == 200
+    assert real.json()["version"] == 1
+
+
+def test_empty_first_write_against_existing_row_conflicts(repo):
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+    with pytest.raises(SettingsVersionConflict) as exc:
+        repo.update_settings("a@x.com", {"selected_model": "  "}, 0)
+    assert exc.value.current_state["version"] == 1
+    assert repo.get_settings("a@x.com")["version"] == 1
+
+
+# --- versioned-path concurrency (DuckDB) -------------------------------------
+
+
+def test_two_clients_second_gets_409_with_current_version_2(api):
+    api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 0})
+    first = api.patch(
+        "/api/user-settings", json={"changes": {"selected_model": "m1"}, "expected_version": 1}
+    )
+    assert first.status_code == 200
+    assert first.json()["version"] == 2
+    second = api.patch(
+        "/api/user-settings", json={"changes": {"selected_model": "m2"}, "expected_version": 1}
+    )
+    assert second.status_code == 409
+    assert second.json()["detail"]["current"]["version"] == 2
+    assert second.json()["detail"]["current"]["settings"]["selected_model"] == "m1"
+
+
+def test_update_that_matches_no_row_is_a_conflict_not_a_silent_success(repo, monkeypatch):
+    """The pre-read sees version 1, but another writer bumps it before the UPDATE."""
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+    from sqlalchemy.orm import Session
+
+    real_get = Session.get
+    state = {"bumped": False}
+
+    def get_then_bump(self, *args, **kwargs):
+        record = real_get(self, *args, **kwargs)
+        if not state["bumped"]:
+            state["bumped"] = True
+            # A separate session/connection wins the race after our read.
+            other = UserSettingsRepository(repo._session_factory)
+            other.update_settings("a@x.com", {"selected_model": "winner"}, 1)
+        return record
+
+    monkeypatch.setattr(Session, "get", get_then_bump)
+    with pytest.raises(SettingsVersionConflict) as exc:
+        repo.update_settings("a@x.com", {"selected_model": "loser"}, 1)
+    monkeypatch.undo()
+    assert state["bumped"]
+    assert exc.value.current_state["version"] == 2
+    assert repo.get_settings("a@x.com")["settings"]["selected_model"] == "winner"
+
+
+def _transient_error():
+    class TransactionException(Exception):
+        pass
+
+    return OperationalError("UPDATE", {}, TransactionException("Conflict on update!"))
+
+
+def test_transient_conflict_at_execute_maps_to_version_conflict(repo, monkeypatch):
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+    from sqlalchemy.orm import Session
+
+    real_execute = Session.execute
+    calls = {"n": 0}
+
+    def flaky(self, statement, *args, **kwargs):
+        if isinstance(statement, Update) and calls["n"] == 0:
+            calls["n"] += 1
+            raise _transient_error()
+        return real_execute(self, statement, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "execute", flaky)
+    with pytest.raises(SettingsVersionConflict) as exc:
+        repo.update_settings("a@x.com", {"selected_model": "m"}, 1)
+    assert exc.value.current_state["version"] == 1
+
+
+def test_transient_conflict_at_commit_maps_to_version_conflict(repo, monkeypatch):
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+    from sqlalchemy.orm import Session
+
+    real_commit = Session.commit
+    calls = {"n": 0}
+
+    def flaky(self):
+        if calls["n"] == 0:
+            calls["n"] += 1
+            raise _transient_error()
+        return real_commit(self)
+
+    monkeypatch.setattr(Session, "commit", flaky)
+    with pytest.raises(SettingsVersionConflict) as exc:
+        repo.update_settings("a@x.com", {"selected_model": "m"}, 1)
+    assert exc.value.current_state["version"] == 1
+
+
+def test_non_transient_database_error_still_propagates(repo, monkeypatch):
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+    from sqlalchemy.orm import Session
+
+    def boom(self, *args, **kwargs):
+        raise OperationalError("UPDATE", {}, Exception("connection lost"))
+
+    monkeypatch.setattr(Session, "execute", boom)
+    with pytest.raises(OperationalError):
+        repo.update_settings("a@x.com", {"selected_model": "m"}, 1)

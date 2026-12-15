@@ -75,6 +75,11 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   const timerRef = useRef(null)
   const retryTimerRef = useRef(null)
   const failuresRef = useRef(0)
+  // A failed load is retried on its own backoff schedule (and at once on the
+  // next local change), so an outage that clears up is noticed without the
+  // user having to touch a selection.
+  const loadRetryTimerRef = useRef(null)
+  const loadFailuresRef = useRef(0)
   // The first write to an empty account copies this browser's cache. Those
   // values are a migration, not choices the user just made: if another
   // browser seeded first, the cache must yield to the saved values.
@@ -107,6 +112,15 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
 
   const hydrate = useCallback(async (forUser, epoch) => {
     const stale = () => epochRef.current !== epoch
+    if (loadRetryTimerRef.current) { clearTimeout(loadRetryTimerRef.current); loadRetryTimerRef.current = null }
+    const retryLater = () => {
+      loadFailuresRef.current += 1
+      const delay = calculateBackoffDelay(loadFailuresRef.current, RETRY_BASE_MS, RETRY_MAX_MS)
+      loadRetryTimerRef.current = setTimeout(() => {
+        loadRetryTimerRef.current = null
+        if (epochRef.current === epoch && baselineRef.current === null) hydrateRef.current(forUser, epoch)
+      }, delay)
+    }
     setStatus('loading')
     // What the tab showed before the request, to tell later edits apart.
     const atStart = { ...latest.current.current }
@@ -118,12 +132,12 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       if (res.status === 404) { setStatus('disabled'); return }
       if (!res.ok) {
         const message = await errorMessage(res)
-        if (!stale()) reportError(message, { loading: true })
+        if (!stale()) { reportError(message, { loading: true }); retryLater() }
         return
       }
       state = await res.json()
     } catch (e) {
-      if (!stale()) reportError(e?.message || 'network error', { loading: true })
+      if (!stale()) { reportError(e?.message || 'network error', { loading: true }); retryLater() }
       return
     }
     if (stale()) return
@@ -165,11 +179,14 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       if (note) latest.current.toast?.info?.(note)
     }
     writeOwner(forUser)
+    loadFailuresRef.current = 0
     foreignCacheRef.current = false
     errorShownRef.current = false
     setStatus('ready')
     setWriteTick(t => t + 1)
   }, [reportError])
+  const hydrateRef = useRef(hydrate)
+  hydrateRef.current = hydrate
 
   // Bind all sync state to the signed-in account as soon as it is known --
   // before the full config is in, so the user never edits on top of another
@@ -187,6 +204,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     errorShownRef.current = false
     if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null }
     if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+    if (loadRetryTimerRef.current) { clearTimeout(loadRetryTimerRef.current); loadRetryTimerRef.current = null }
+    loadFailuresRef.current = 0
     if (switched) {
       // A different account in the same tab starts clean: nothing the
       // previous one did counts as this account's edit.
@@ -235,6 +254,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     foreignCacheRef.current = false
     if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null }
     if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+    if (loadRetryTimerRef.current) { clearTimeout(loadRetryTimerRef.current); loadRetryTimerRef.current = null }
+    loadFailuresRef.current = 0
     setStatus('idle')
   }, [active])
 
@@ -374,6 +395,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
 
   useEffect(() => () => {
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+    if (loadRetryTimerRef.current) clearTimeout(loadRetryTimerRef.current)
   }, [])
 
   // An edit still inside the debounce window when the tab is closed or
@@ -398,8 +420,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     }
   }, [active])
 
-  // A load that failed is retried on the next local change rather than in a
-  // loop; until it succeeds nothing is written (the server may be newer).
+  // A load that failed is retried with backoff, and at once on the next local
+  // change; until it succeeds nothing is written (the server may be newer).
   const noteLocalChange = useCallback(() => {
     if (baselineRef.current === null) {
       // Called before the change is applied, so this is the pre-edit state.

@@ -20,7 +20,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from atlas.core.log_sanitizer import get_current_user
-from atlas.modules.chat_history.workspace_repository import StorageCommitUncertain
+from atlas.modules.chat_history import workspace_repository
+from atlas.modules.chat_history.workspace_repository import (
+    StorageCommitUncertain,
+    WorkspaceLimitReached,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -156,13 +160,22 @@ def create_workspace(
     repo = _require_repo()
     if not body.name.strip():
         raise HTTPException(status_code=400, detail="Name cannot be empty")
-    with _storage_guard():
-        workspace = repo.create_workspace(
-            user_email=current_user,
-            name=body.name,
-            config=_config_payload(body.config),
-            description=body.description,
-        )
+    try:
+        with _storage_guard():
+            workspace = repo.create_workspace(
+                user_email=current_user,
+                name=body.name,
+                config=_config_payload(body.config),
+                description=body.description,
+            )
+    except WorkspaceLimitReached:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"You have reached the limit of {workspace_repository.MAX_WORKSPACES_PER_USER} workspaces; "
+                "delete one before creating another."
+            ),
+        ) from None
     return {"workspace": workspace}
 
 

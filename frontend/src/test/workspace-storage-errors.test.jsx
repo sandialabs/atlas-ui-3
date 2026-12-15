@@ -120,7 +120,10 @@ describe('WorkspaceSelector storage errors', () => {
       refreshWorkspaces,
     })
     render(<WorkspaceSelector />)
-    fireEvent.click(screen.getByRole('button', { name: /workspaces/i }))
+    // Flagged on the closed control too, not only inside the menu.
+    const trigger = screen.getByRole('button', { name: /workspaces could not be loaded: .*failed to initialize/i })
+    expect(trigger).toHaveAttribute('title', expect.stringMatching(/could not be loaded/))
+    fireEvent.click(trigger)
     expect(screen.getByRole('alert')).toHaveTextContent('failed to initialize')
     expect(screen.queryByText(/No workspaces yet/)).toBeNull()
     fireEvent.click(screen.getByText('Try again'))
