@@ -122,6 +122,88 @@ def test_database_error_is_actionable_503_not_200(api, monkeypatch, method, path
     resp = api.request(method.upper(), path, json=body)
     assert resp.status_code == 503
     detail = resp.json()["detail"]
-    assert detail.startswith("Workspace storage is unavailable; your change was not saved.")
+    if method == "get":
+        assert detail.startswith("Workspace storage is unavailable; your workspaces could not be loaded.")
+    else:
+        assert detail.startswith("Workspace storage is unavailable; your change was not saved.")
+    assert "X-Atlas-Commit-Uncertain" not in resp.headers
     # The raw database error never reaches the client.
     assert "hunter2" not in resp.text and "secret_table" not in resp.text
+
+
+# --- commit-uncertain handling --------------------------------------------
+
+
+def _fail_commit(monkeypatch):
+    from sqlalchemy.orm import Session
+
+    def boom(self):
+        raise OperationalError("COMMIT", {}, Exception("password=hunter2"))
+
+    monkeypatch.setattr(Session, "commit", boom)
+
+
+@pytest.mark.parametrize(
+    "method,path,body",
+    [
+        ("post", "/api/workspaces", {"name": "x"}),
+        ("put", "/api/workspaces/{id}", {"name": "renamed"}),
+        ("delete", "/api/workspaces/{id}", None),
+    ],
+)
+def test_commit_failure_is_uncertain_503_with_header(api, monkeypatch, method, path, body):
+    ws = api.workspaces.create_workspace("alice@test.com", "seed")
+    _fail_commit(monkeypatch)
+    resp = api.request(method.upper(), path.format(id=ws["id"]), json=body)
+    assert resp.status_code == 503
+    assert resp.headers["X-Atlas-Commit-Uncertain"] == "true"
+    assert resp.json()["detail"].startswith("Workspace storage did not confirm your change")
+    assert "may have been saved" in resp.json()["detail"]
+    assert "hunter2" not in resp.text
+
+
+def test_flush_failure_is_definite_not_saved(api, monkeypatch):
+    from sqlalchemy.orm import Session
+
+    def boom(self, *args, **kwargs):
+        raise OperationalError("INSERT", {}, Exception("db down"))
+
+    monkeypatch.setattr(Session, "flush", boom)
+    resp = api.post("/api/workspaces", json={"name": "x"})
+    assert resp.status_code == 503
+    assert "X-Atlas-Commit-Uncertain" not in resp.headers
+    assert resp.json()["detail"].startswith("Workspace storage is unavailable; your change was not saved.")
+
+
+def test_commit_uncertain_is_not_a_sqlalchemy_error():
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from atlas.modules.chat_history.workspace_repository import StorageCommitUncertain
+
+    assert not issubclass(StorageCommitUncertain, SQLAlchemyError)
+
+
+def test_create_returns_complete_dict_built_before_commit(api, monkeypatch):
+    from sqlalchemy.orm import Session
+
+    def no_refresh(self, *args, **kwargs):
+        raise AssertionError("no refresh after commit")
+
+    monkeypatch.setattr(Session, "refresh", no_refresh)
+    resp = api.post("/api/workspaces", json={"name": " W ", "description": "d"})
+    assert resp.status_code == 200
+    ws = resp.json()["workspace"]
+    assert ws["name"] == "W" and ws["description"] == "d"
+    assert ws["id"] and ws["created_at"] and ws["updated_at"]
+    stored = api.workspaces.get_workspace(ws["id"], "alice@test.com")
+    assert stored is not None and stored["id"] == ws["id"]
+
+
+def test_commit_failure_leaves_no_row_in_repository(api, monkeypatch):
+    from atlas.modules.chat_history.workspace_repository import StorageCommitUncertain
+
+    _fail_commit(monkeypatch)
+    with pytest.raises(StorageCommitUncertain):
+        api.workspaces.create_workspace("alice@test.com", "ghost")
+    monkeypatch.undo()
+    assert api.workspaces.list_workspaces("alice@test.com") == []

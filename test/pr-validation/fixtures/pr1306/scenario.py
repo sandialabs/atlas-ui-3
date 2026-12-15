@@ -71,6 +71,11 @@ def write_phase():
           "stale PATCH -> 409 carrying the current state", stale.text)
     check(call("PATCH", "/api/user-settings", json={"expected_version": 1, "changes": {"nope": 1}}).status_code == 422,
           "unknown settings key -> 422")
+    for bad in ("   ", "m" * 301):
+        kept = call("PATCH", "/api/user-settings", json={"expected_version": 1, "changes": {"selected_model": bad}})
+        check(kept.status_code == 200 and kept.json()["version"] == 1
+              and kept.json()["settings"]["selected_model"] == "gpt-test",
+              "an invalid model value is ignored, never stored as a clear", kept.text)
     check(call("GET", "/api/user-settings", headers=BOB).json()["version"] == 0, "settings are per user")
 
     with open(state_file, "w") as fh:

@@ -195,7 +195,10 @@ no longer exists is simply inert.
 
 Every query is scoped to the authenticated user, so another user's id returns
 404 rather than their data. A database failure returns 503 with a message that
-the change was not saved.
+says what failed: the list could not be loaded, or the change was not saved.
+If the database could not confirm a save, the message says it may have been
+saved, and the workspace list is reloaded so you can check before trying
+again.
 
 The working context has its own endpoint:
 

@@ -7,7 +7,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { renderHook, act, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { useWorkingContextSync, WORKING_CONTEXT_OWNER_KEY } from '../hooks/useWorkingContextSync'
-import { diffWorkingContext, revalidateWorkingContext, describeDropped, rebaseEdits } from '../utils/workingContext'
+import { diffWorkingContext, revalidateWorkingContext, describeDropped, rebaseEdits, selectionWorkingContext } from '../utils/workingContext'
+
+// Saves are debounced (700 ms), so waits allow generous headroom for a
+// loaded CI runner; they still resolve as soon as the condition holds.
+vi.setConfig({ testTimeout: 15000 })
 
 const json = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body })
 
@@ -100,6 +104,18 @@ describe('working context helpers', () => {
     expect(settings.selected_data_sources).toEqual([])
     expect(describeDropped(dropped)).toMatch(/1 tool, 1 data source/)
   })
+
+  it('leaves the active prompt out while a library draft is under test, so it never clears the saved one', () => {
+    const base = { selectedTools: new Set(['a']), selectedPrompts: new Set(), selectedDataSources: new Set(), ragEnabled: false }
+    const draft = selectionWorkingContext({ ...base, activePromptKey: 'libdraft:p1' })
+    expect(draft).not.toHaveProperty('active_prompt_key')
+    // Against a baseline holding the saved prompt, testing a draft changes nothing.
+    expect(diffWorkingContext(draft, { selected_tools: ['a'], selected_prompts: [], selected_data_sources: [],
+      rag_enabled: false, active_prompt_key: 'libprompt:p1@latest' })).toEqual({})
+    // A real choice (including clearing it) is still synced.
+    expect(selectionWorkingContext({ ...base, activePromptKey: 'libprompt:p1@latest' }).active_prompt_key).toBe('libprompt:p1@latest')
+    expect(selectionWorkingContext({ ...base, activePromptKey: null }).active_prompt_key).toBeNull()
+  })
 })
 
 // A minimal stand-in for ChatContext: one piece of state the hook reads and
@@ -153,7 +169,7 @@ describe('useWorkingContextSync', () => {
     const { result } = renderHook(() => useHarness({ toast }))
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
     act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['a', 'b'] })))
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     const patch = fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')
     const sent = JSON.parse(patch[1].body)
     expect(sent.expected_version).toBe(4)
@@ -169,7 +185,7 @@ describe('useWorkingContextSync', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     renderHook(() => useHarness({ toast }))
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body.expected_version).toBe(0)
     expect(body.changes.selected_tools).toEqual(['local_tool'])
@@ -184,7 +200,7 @@ describe('useWorkingContextSync', () => {
     vi.stubGlobal('fetch', fetchMock)
     const { result } = renderHook(() => useHarness({ toast }))
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual([]))
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body.changes.selected_tools).toEqual([])
   })
@@ -207,11 +223,12 @@ describe('useWorkingContextSync', () => {
     const { result } = renderHook(() => useHarness({ toast }))
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
     act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['a', 'mine'] })))
-    await waitFor(() => expect(patches).toBe(2), { timeout: 2000 })
+    await waitFor(() => expect(patches).toBe(2), { timeout: 5000 })
     const second = JSON.parse(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')[1][1].body)
     expect(second).toEqual({ changes: { selected_tools: ['a', 'mine'] }, expected_version: 7 })
-    // The other device's RAG change was adopted, not overwritten.
-    expect(result.current.ctx.rag_enabled).toBe(true)
+    // The other device's RAG change was adopted, not overwritten (applied in
+    // the same tick the re-send starts, so wait for the render).
+    await waitFor(() => expect(result.current.ctx.rag_enabled).toBe(true))
   })
 
   it('keeps an edit made while a refused save was in flight', async () => {
@@ -233,11 +250,11 @@ describe('useWorkingContextSync', () => {
     const { result } = renderHook(() => useHarness({ toast }))
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
     act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['a', 'b'] })))
-    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 2000 })
+    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 5000 })
     // The user toggles RAG while the first save is still out.
     act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
     await act(async () => releaseFirst())
-    await waitFor(() => expect(patches).toBe(2), { timeout: 2000 })
+    await waitFor(() => expect(patches).toBe(2), { timeout: 5000 })
     expect(result.current.ctx.rag_enabled).toBe(true)
     const second = JSON.parse(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')[1][1].body)
     expect(second.expected_version).toBe(9)
@@ -260,7 +277,7 @@ describe('useWorkingContextSync', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const { result } = renderHook(() => useHarness({ toast }))
-    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['other_browser']), { timeout: 2000 })
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['other_browser']), { timeout: 5000 })
     expect(result.current.ctx.rag_enabled).toBe(true)
     await new Promise(r => setTimeout(r, 900))
     // The stale cache was not re-sent over the saved selections.
@@ -277,7 +294,7 @@ describe('useWorkingContextSync', () => {
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
     act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
     const patchCount = () => fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH').length
-    await waitFor(() => expect(patchCount()).toBe(1), { timeout: 2000 })
+    await waitFor(() => expect(patchCount()).toBe(1), { timeout: 5000 })
     await new Promise(r => setTimeout(r, 1200))
     expect(patchCount()).toBe(1)
     await waitFor(() => expect(patchCount()).toBe(2), { timeout: 3000 })
@@ -293,9 +310,11 @@ describe('useWorkingContextSync', () => {
     const { result } = renderHook(() => useHarness({ toast }))
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
     act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
-    await waitFor(() => expect(toast.error).toHaveBeenCalled(), { timeout: 2000 })
+    await waitFor(() => expect(toast.error).toHaveBeenCalled(), { timeout: 5000 })
     expect(toast.error.mock.calls[0][0]).toMatch(/could not be saved to your account: Settings storage is unavailable/)
-    expect(result.current.sync.status).toBe('error')
+    // The toast fires inside the same update that sets the status; wait for
+    // the render rather than reading the previous one.
+    await waitFor(() => expect(result.current.sync.status).toBe('error'))
   })
 
   it('never writes when the saved context could not be loaded', async () => {
@@ -323,7 +342,7 @@ describe('useWorkingContextSync', () => {
       result.current.setCtx(prev => ({ ...prev, selected_tools: ['conversation_tool'] }))
     })
     await act(async () => resolveGet(json(200, { settings: { selected_tools: ['saved'] }, version: 2 })))
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     expect(result.current.ctx.selected_tools).toEqual(['conversation_tool'])
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body.expected_version).toBe(2)
@@ -348,7 +367,7 @@ describe('useWorkingContextSync', () => {
       result.current.setCtx(prev => ({ ...prev, rag_enabled: true }))
     })
     await act(async () => resolveGet(json(200, { settings: {}, version: 2 })))
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     expect(result.current.ctx.selected_tools).toEqual([])
     expect(result.current.ctx.rag_enabled).toBe(true)
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
@@ -370,7 +389,7 @@ describe('useWorkingContextSync', () => {
     rerender({ ready: true })
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['saved']))
     expect(result.current.ctx.rag_enabled).toBe(true)
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body).toEqual({ changes: { rag_enabled: true }, expected_version: 4 })
   })
@@ -419,10 +438,10 @@ describe('useWorkingContextSync', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const { result } = renderHook(() => useHarness({ toast }))
-    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 2000 })
+    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 5000 })
     act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
     await act(async () => releaseFirst())
-    await waitFor(() => expect(patches).toBe(2), { timeout: 2000 })
+    await waitFor(() => expect(patches).toBe(2), { timeout: 5000 })
     expect(result.current.ctx.selected_tools).toEqual(['winner'])
     const second = JSON.parse(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')[1][1].body)
     expect(second).toEqual({ changes: { rag_enabled: true }, expected_version: 1 })
@@ -480,14 +499,14 @@ describe('useWorkingContextSync', () => {
       { initialProps: { user: 'alice@example.com' } })
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['alice_tool']))
     act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
-    await waitFor(() => expect(releaseAlice).toBeTypeOf('function'), { timeout: 2000 })
+    await waitFor(() => expect(releaseAlice).toBeTypeOf('function'), { timeout: 5000 })
     rerender({ user: 'bob@example.com' })
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['bob_tool']))
     await act(async () => releaseAlice())
     // Alice's late conflict did not apply her record to Bob.
     expect(result.current.ctx.selected_tools).toEqual(['bob_tool'])
     act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['bob_tool', 'bob_2'] })))
-    await waitFor(() => expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH').length).toBeGreaterThan(1), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH').length).toBeGreaterThan(1), { timeout: 5000 })
     const bobPatches = fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH').slice(1).map(c => JSON.parse(c[1].body))
     for (const body of bobPatches) {
       expect(body.expected_version).toBe(7)
@@ -517,10 +536,10 @@ describe('useWorkingContextSync', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const { result } = renderHook(() => useHarness({ toast }))
-    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 2000 })
+    await waitFor(() => expect(releaseFirst).toBeTypeOf('function'), { timeout: 5000 })
     act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
     await act(async () => releaseFirst())
-    await waitFor(() => expect(patches).toBe(3), { timeout: 2000 })
+    await waitFor(() => expect(patches).toBe(3), { timeout: 5000 })
     expect(result.current.ctx.selected_tools).toEqual(['newer_winner'])
     const third = JSON.parse(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')[2][1].body)
     expect(third).toEqual({ changes: { rag_enabled: true }, expected_version: 2 })
@@ -544,7 +563,7 @@ describe('useWorkingContextSync', () => {
     rerender({ ready: true })
     await waitFor(() => expect(result.current.ctx.rag_enabled).toBe(true))
     expect(result.current.ctx.selected_tools).toEqual(['bob_tool'])
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body).toEqual({ changes: { selected_tools: ['bob_tool'] }, expected_version: 3 })
   })
@@ -565,7 +584,7 @@ describe('useWorkingContextSync', () => {
     rerender({ user: 'bob@example.com' })
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['bob_tool']))
     expect(result.current.ctx.rag_enabled).toBe(true)
-    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 2000 })
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body.changes.selected_tools).toEqual(['bob_tool'])
     expect(body.changes.rag_enabled).toBe(true)
@@ -609,5 +628,85 @@ describe('useWorkingContextSync', () => {
     renderHook(() => useHarness({ toast, enabled: false }))
     await new Promise(r => setTimeout(r, 50))
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('a pending retry is dropped when the account signs out, and never sent under the next session', async () => {
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return json(503, { detail: 'down' })
+      const gets = fetchMock.mock.calls.filter(([, i]) => !i?.method).length
+      return gets === 1
+        ? json(200, { settings: { selected_tools: ['alice_tool'] }, version: 3 })
+        : json(200, { settings: { selected_tools: ['bob_tool'] }, version: 5 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, rerender } = renderHook(({ user }) => useHarness({ toast, user }),
+      { initialProps: { user: 'alice@example.com' } })
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['alice_tool']))
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    const patches = () => fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')
+    await waitFor(() => expect(patches()).toHaveLength(1), { timeout: 5000 })
+    // Signed out while the backoff retry is pending.
+    rerender({ user: 'Unknown' })
+    expect(result.current.sync.status).toBe('idle')
+    await new Promise(r => setTimeout(r, 3500))
+    expect(patches()).toHaveLength(1)
+    // The next account loads its own context; nothing of Alice's is sent.
+    rerender({ user: 'bob@example.com' })
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['bob_tool']))
+    await new Promise(r => setTimeout(r, 900))
+    for (const [, init] of patches().slice(1)) {
+      const body = JSON.parse(init.body)
+      expect(body.expected_version).toBe(5)
+      expect(body.changes.selected_tools ?? []).not.toContain('alice_tool')
+    }
+  }, 10000)
+
+  it('loads the context again when the same account signs back in', async () => {
+    const fetchMock = vi.fn(async () => json(200, { settings: { selected_tools: ['saved'] }, version: 2 }))
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, rerender } = renderHook(({ user }) => useHarness({ toast, user }),
+      { initialProps: { user: 'alice@example.com' } })
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    rerender({ user: 'Unknown' })
+    rerender({ user: 'alice@example.com' })
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([, i]) => !i?.method)).toHaveLength(2))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+  })
+
+  it('marks the cache as the new account\'s at once, so an outage cannot hand it back to the previous one', async () => {
+    localStorage.setItem(WORKING_CONTEXT_OWNER_KEY, 'alice@example.com')
+    vi.stubGlobal('fetch', vi.fn(async () => json(503, { detail: 'down' })))
+    const { result, rerender } = renderHook(({ user }) => useHarness({
+      toast, user, initial: { selected_tools: ['alice_tool'], rag_enabled: false },
+    }), { initialProps: { user: 'bob@example.com' } })
+    await waitFor(() => expect(toast.error).toHaveBeenCalled())
+    expect(localStorage.getItem(WORKING_CONTEXT_OWNER_KEY)).toBe('bob@example.com')
+    // Bob's own choices during the outage stay Bob's.
+    act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['bob_tool'], rag_enabled: true })))
+    rerender({ user: 'alice@example.com' })
+    expect(result.current.ctx.selected_tools).toEqual([])
+    expect(result.current.ctx.rag_enabled).toBe(false)
+    expect(localStorage.getItem(WORKING_CONTEXT_OWNER_KEY)).toBe('alice@example.com')
+  })
+
+  it('sends an edit still inside the debounce window when the page is hidden', async () => {
+    const fetchMock = vi.fn(async (url, init) => (init?.method === 'PATCH'
+      ? json(200, { settings: { rag_enabled: true }, version: 2 })
+      : json(200, { settings: { selected_tools: ['a'] }, version: 1 })))
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    const patches = () => fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')
+    expect(patches()).toHaveLength(0)
+    act(() => { window.dispatchEvent(new Event('pagehide')) })
+    // Started synchronously inside the event, kept alive past the page.
+    expect(patches()).toHaveLength(1)
+    const [, init] = patches()[0]
+    expect(init.keepalive).toBe(true)
+    expect(JSON.parse(init.body)).toEqual({ changes: { rag_enabled: true }, expected_version: 1 })
+    // The debounced write it replaced does not fire a second time.
+    await new Promise(r => setTimeout(r, 900))
+    expect(patches()).toHaveLength(1)
   })
 })

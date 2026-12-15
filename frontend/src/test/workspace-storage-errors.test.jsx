@@ -42,6 +42,55 @@ describe('useWorkspaces error reporting', () => {
   })
 })
 
+describe('useWorkspaces account scoping', () => {
+  afterEach(() => vi.unstubAllGlobals())
+  const list = workspaces => ({ ok: true, status: 200, json: async () => ({ workspaces }) })
+
+  it('drops the previous account\'s workspaces at once and loads the new account\'s', async () => {
+    let releaseAlice
+    const fetchMock = vi.fn(() => {
+      const n = fetchMock.mock.calls.length
+      if (n === 1) return Promise.resolve(list([{ id: 'a1', name: 'Alice WS', config: {} }]))
+      if (n === 2) return new Promise(r => { releaseAlice = () => r(list([{ id: 'a2', name: 'Late Alice', config: {} }])) })
+      return Promise.resolve(list([{ id: 'b1', name: 'Bob WS', config: {} }]))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result, rerender } = renderHook(({ user }) => useWorkspaces(true, user), { initialProps: { user: 'alice@example.com' } })
+    await waitFor(() => expect(result.current.workspaces.map(w => w.id)).toEqual(['a1']))
+    // A refresh for Alice is still out when Bob signs in.
+    result.current.fetchWorkspaces()
+    await waitFor(() => expect(releaseAlice).toBeTypeOf('function'))
+    rerender({ user: 'bob@example.com' })
+    expect(result.current.workspaces).toEqual([])
+    expect(result.current.loaded).toBe(false)
+    await waitFor(() => expect(result.current.workspaces.map(w => w.id)).toEqual(['b1']))
+    releaseAlice()
+    await new Promise(r => setTimeout(r, 20))
+    expect(result.current.workspaces.map(w => w.id)).toEqual(['b1'])
+  })
+
+  it('re-reads the list when the server could not confirm a create, instead of inviting a duplicate', async () => {
+    const UNCERTAIN = 'Workspace storage did not confirm your change; it may have been saved. Reload your workspaces before trying again.'
+    let gets = 0
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      if (init?.method === 'POST') {
+        return { ok: false, status: 503, headers: new Headers({ 'X-Atlas-Commit-Uncertain': 'true' }), json: async () => ({ detail: UNCERTAIN }) }
+      }
+      gets += 1
+      return list(gets === 1 ? [] : [{ id: 'w1', name: 'W', config: {} }])
+    }))
+    const { result } = renderHook(() => useWorkspaces(true, 'alice@example.com'))
+    await waitFor(() => expect(result.current.loaded).toBe(true))
+    let created
+    await waitFor(async () => { created = await result.current.createWorkspace('W', {}) })
+    expect(created).toBeNull()
+    expect(result.current.getLastError()).toContain('it may have been saved')
+    // The quiet refresh shows the row that was in fact stored, and keeps the message.
+    await waitFor(() => expect(result.current.workspaces.map(w => w.id)).toEqual(['w1']))
+    expect(result.current.error).toContain('it may have been saved')
+  })
+})
+
 describe('WorkspaceSelector storage errors', () => {
   const toast = { success: vi.fn(), error: vi.fn(), info: vi.fn() }
   const base = {

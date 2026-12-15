@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from atlas.core.log_sanitizer import get_current_user
+from atlas.modules.chat_history.workspace_repository import StorageCommitUncertain
 
 logger = logging.getLogger(__name__)
 
@@ -100,16 +101,36 @@ STORAGE_UNAVAILABLE_DETAIL = (
     "Workspace storage is unavailable; your change was not saved. "
     "Try again, or contact your administrator if this persists."
 )
+STORAGE_READ_UNAVAILABLE_DETAIL = (
+    "Workspace storage is unavailable; your workspaces could not be loaded. "
+    "Try again, or contact your administrator if this persists."
+)
+COMMIT_UNCERTAIN_DETAIL = (
+    "Workspace storage did not confirm your change; it may have been saved. "
+    "Reload your workspaces before trying again."
+)
+COMMIT_UNCERTAIN_HEADER = "X-Atlas-Commit-Uncertain"
 
 
 @contextmanager
-def _storage_guard():
-    """Turn a database failure into an actionable 503 (never a 200 or a raw error)."""
+def _storage_guard(detail: str = STORAGE_UNAVAILABLE_DETAIL):
+    """Turn a database failure into an actionable 503 (never a 200 or a raw error).
+
+    ``detail`` is the message for a definite failure: reads and writes word it
+    differently. An unconfirmed commit gets its own message and header.
+    """
     try:
         yield
+    except StorageCommitUncertain:
+        logger.exception("Workspace storage commit outcome unknown")
+        raise HTTPException(
+            status_code=503,
+            detail=COMMIT_UNCERTAIN_DETAIL,
+            headers={COMMIT_UNCERTAIN_HEADER: "true"},
+        ) from None
     except SQLAlchemyError:
         logger.exception("Workspace storage operation failed")
-        raise HTTPException(status_code=503, detail=STORAGE_UNAVAILABLE_DETAIL) from None
+        raise HTTPException(status_code=503, detail=detail) from None
 
 
 def _config_payload(config: Optional[WorkspaceConfig]) -> Optional[Any]:
@@ -121,7 +142,7 @@ def list_workspaces(current_user: str = Depends(get_current_user)):
     """List all workspaces for the authenticated user."""
     _require_enabled()
     repo = _require_repo()
-    with _storage_guard():
+    with _storage_guard(STORAGE_READ_UNAVAILABLE_DETAIL):
         return {"workspaces": repo.list_workspaces(user_email=current_user)}
 
 

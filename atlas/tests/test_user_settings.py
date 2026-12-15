@@ -37,14 +37,12 @@ def test_normalize_drops_unknown_keys_and_coerces_types():
         "selected_prompts": [],
         "rag_enabled": True,
         "agent_mode_enabled": False,
-        "selected_model": None,
-        "active_prompt_key": None,
         "active_workspace_id": "ws-1",
     }
 
 
 def test_normalize_caps_workspace_id_and_ignores_absent_keys():
-    assert normalize_settings({"active_workspace_id": "w" * 65}) == {"active_workspace_id": None}
+    assert normalize_settings({"active_workspace_id": "w" * 65}) == {}
     assert normalize_settings({}) == {}
     assert normalize_settings("junk") == {}
 
@@ -188,6 +186,30 @@ def test_explicit_null_clears_a_value(api):
     assert cleared.json()["settings"] == {"selected_model": None}
 
 
+@pytest.mark.parametrize("key", ["selected_model", "active_workspace_id"])
+@pytest.mark.parametrize("bad", ["   ", "x" * 301])
+def test_invalid_string_never_clears_stored_value(api, key, bad):
+    saved = api.patch("/api/user-settings", json={"changes": {key: "keep"}, "expected_version": 0})
+    assert saved.json()["version"] == 1
+    resp = api.patch("/api/user-settings", json={"changes": {key: bad}, "expected_version": 1})
+    assert resp.status_code == 200
+    # Nothing valid changed: stored value kept and the version not bumped.
+    assert resp.json()["settings"] == {key: "keep"}
+    assert resp.json()["version"] == 1
+    assert api.get("/api/user-settings").json()["settings"] == {key: "keep"}
+
+
+@pytest.mark.parametrize("key", ["selected_model", "active_workspace_id"])
+def test_invalid_string_alongside_valid_change_only_applies_valid(api, key):
+    api.patch("/api/user-settings", json={"changes": {key: "keep"}, "expected_version": 0})
+    resp = api.patch(
+        "/api/user-settings",
+        json={"changes": {key: "  ", "rag_enabled": True}, "expected_version": 1},
+    )
+    assert resp.json()["settings"] == {key: "keep", "rag_enabled": True}
+    assert resp.json()["version"] == 2
+
+
 def test_stale_version_is_409_with_current_state(api):
     api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 0})
     resp = api.patch(
@@ -276,7 +298,8 @@ def test_database_error_is_503_not_200(api, monkeypatch, method, body):
     monkeypatch.setattr(api.user_settings, "update_settings", boom)
     resp = api.request(method.upper(), "/api/user-settings", json=body)
     assert resp.status_code == 503
-    assert "not saved" in resp.json()["detail"]
+    expected = "not saved" if method == "patch" else "could not be loaded"
+    assert expected in resp.json()["detail"]
     assert "hunter2" not in resp.text
 
 

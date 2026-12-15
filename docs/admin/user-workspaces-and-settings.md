@@ -1,6 +1,6 @@
 # Workspaces and Roaming User Settings
 
-Last updated: 2026-12-12
+Last updated: 2026-12-14
 
 Saved workspaces and each user's current working context (active workspace,
 selected tools, prompts and data sources, the RAG toggle, the active prompt,
@@ -71,11 +71,25 @@ Failures are never reported as success:
 - If the database failed to initialize, `/api/workspaces` and
   `/api/user-settings` answer **503** with the reason (no more empty list
   with HTTP 200).
-- A database error during a request answers **503** ("Workspace storage is
-  unavailable; your change was not saved ..."), and the UI shows it.
+- A database error during a request answers **503**, worded for what failed:
+  a read says the workspaces or saved settings "could not be loaded", a write
+  says "your change was not saved". The UI shows the message.
+- A workspace write whose commit raised (for example, the connection dropped
+  during `COMMIT`) may or may not have been stored. It answers **503** with
+  "did not confirm your change; it may have been saved" and the header
+  `X-Atlas-Commit-Uncertain: true`; the UI re-reads the workspace list instead
+  of inviting a retry that could create a duplicate.
+- A settings value that is present but invalid (a blank or over-length model,
+  workspace or prompt key) is ignored rather than stored as a clear; only an
+  explicit `null` clears a saved value.
 - In the browser, a failed settings save shows an error toast and keeps the
   change cached locally until the next save succeeds; a failed load uses the
   browser's selections and writes nothing until loading succeeds.
+- An edit still waiting to be saved when the tab is closed or hidden is sent
+  at once (a `keepalive` request), so it is not lost.
+- Signing out stops all pending saves and retries for that account, and the
+  browser's cached selections are marked as the signed-in account's as soon as
+  it is known, so another account never inherits them, even during an outage.
 
 ## Security
 

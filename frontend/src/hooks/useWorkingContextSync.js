@@ -82,14 +82,18 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   // The context as it was before the first local edit of this sign-in, so
   // hydration can tell which keys the user changed (null: no edit yet).
   const pristineRef = useRef(null)
+  // Whether the cache belonged to someone else when this account was bound.
+  // The owner marker is moved to this account at once (see below), so
+  // hydration reads this instead of the marker.
+  const foreignCacheRef = useRef(false)
   const statusRef = useRef(status)
   statusRef.current = status
   const [writeTick, setWriteTick] = useState(0)
 
-  const latest = useRef({ current, apply, revalidate, defaults, toast })
-  latest.current = { current, apply, revalidate, defaults, toast }
-
   const active = !!enabled && isKnownUser(user)
+
+  const latest = useRef({ current, apply, revalidate, defaults, toast, active, user })
+  latest.current = { current, apply, revalidate, defaults, toast, active, user }
 
   const reportError = useCallback((message, { loading = false } = {}) => {
     setStatus('error')
@@ -129,7 +133,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     // A cache with no owner marker is not known to be this account's (it may
     // predate the marker, or another account may have used this browser), so
     // it is treated like another account's: it never seeds this one.
-    const foreignCache = readOwner() !== forUser
+    const foreignCache = foreignCacheRef.current || readOwner() !== forUser
     const { settings: usable, dropped } = latest.current.revalidate(server)
 
     const target = foreignCache ? { ...latest.current.defaults, ...usable } : usable
@@ -161,6 +165,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       if (note) latest.current.toast?.info?.(note)
     }
     writeOwner(forUser)
+    foreignCacheRef.current = false
     errorShownRef.current = false
     setStatus('ready')
     setWriteTick(t => t + 1)
@@ -192,7 +197,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     // so they are not shown, edited or used even if loading fails. An edit
     // already made (before the account was known) is moved onto the
     // defaults rather than reverted.
-    if (readOwner() !== user) {
+    foreignCacheRef.current = readOwner() !== user
+    if (foreignCacheRef.current) {
       const { current, defaults } = latest.current
       if (localChangeRef.current && pristineRef.current) {
         latest.current.apply({ ...defaults, ...rebaseEdits(current, pristineRef.current, defaults) })
@@ -201,8 +207,36 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       } else {
         latest.current.apply(defaults)
       }
+      // The cache now holds this account's context (the defaults plus its own
+      // edits), so it is marked as this account's right away. Waiting for a
+      // successful load would leave the previous owner's marker on this
+      // account's selections during an outage, and the previous account would
+      // inherit them at its next sign-in.
+      writeOwner(user)
     }
   }, [active, user])
+
+  // Signing out, or the feature turning off, ends this account's sync: every
+  // pending debounce, retry and in-flight result is invalidated, and the next
+  // account (or the same one signing back in) loads its context afresh.
+  useEffect(() => {
+    if (active || identityRef.current === null) return
+    identityRef.current = null
+    hydratedForRef.current = null
+    epochRef.current += 1
+    baselineRef.current = null
+    versionRef.current = 0
+    seedRef.current = null
+    failuresRef.current = 0
+    inFlightRef.current = null
+    errorShownRef.current = false
+    localChangeRef.current = false
+    pristineRef.current = null
+    foreignCacheRef.current = false
+    if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null }
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+    setStatus('idle')
+  }, [active])
 
   // Hydrate once per signed-in account, after the full config is in.
   useEffect(() => {
@@ -212,8 +246,11 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     hydrate(user, epochRef.current)
   }, [active, ready, user, hydrate])
 
-  const write = useCallback(async () => {
+  const write = useCallback(async ({ keepalive = false } = {}) => {
     if (inFlightRef.current !== null || baselineRef.current === null) return
+    // A debounced write or retry only ever runs for the account it was
+    // scheduled for, and only while that account is still signed in.
+    if (!latest.current.active || latest.current.user !== identityRef.current) return
     let changes = diffWorkingContext(latest.current.current, baselineRef.current)
     if (Object.keys(changes).length === 0) return
     const epoch = epochRef.current
@@ -225,6 +262,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ changes, expected_version: expected }),
+      // Lets a write started as the page is hidden outlive the page.
+      ...(keepalive ? { keepalive: true } : {}),
     })
     try {
       let res = await send(versionRef.current)
@@ -336,6 +375,28 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   useEffect(() => () => {
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
   }, [])
+
+  // An edit still inside the debounce window when the tab is closed or
+  // hidden is sent at once, so it is not lost and reverted on the next load.
+  // The request is started synchronously inside the event and kept alive past
+  // the page; if the page survives (bfcache, tab switch) its result is
+  // handled like any other write.
+  useEffect(() => {
+    if (!active) return undefined
+    const flush = () => {
+      if (!timerRef.current) return
+      clearTimeout(timerRef.current)
+      timerRef.current = null
+      writeRef.current({ keepalive: true })
+    }
+    const onVisibility = () => { if (document.visibilityState === 'hidden') flush() }
+    window.addEventListener('pagehide', flush)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('pagehide', flush)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [active])
 
   // A load that failed is retried on the next local change rather than in a
   // loop; until it succeeds nothing is written (the server may be newer).

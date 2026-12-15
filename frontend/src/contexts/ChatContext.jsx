@@ -13,7 +13,7 @@ import { resolveLibrarySelection } from '../utils/libraryPromptSelection'
 import { usePersonas } from '../hooks/usePersonas'
 import { useWorkspaces, isStaleWorkspacePointer } from '../hooks/useWorkspaces'
 import { useWorkingContextSync } from '../hooks/useWorkingContextSync'
-import { revalidateWorkingContext } from '../utils/workingContext'
+import { revalidateWorkingContext, selectionWorkingContext } from '../utils/workingContext'
 import { useAgentMode } from '../hooks/chat/useAgentMode'
 import { useMessages } from '../hooks/chat/useMessages'
 import { useFiles } from '../hooks/chat/useFiles'
@@ -197,7 +197,8 @@ export const ChatProvider = ({ children }) => {
 	const personas = usePersonas()
 	// Workspaces: saved bundles of prompt + RAG source + tool selections
 	const workspacesEnabled = !!config.features?.workspaces
-	const workspaces = useWorkspaces(workspacesEnabled)
+	// Scoped to the signed-in account: a switch drops the previous list.
+	const workspaces = useWorkspaces(workspacesEnabled, config.user)
 	// Pass through dynamic availability from backend config
 		const agent = useAgentMode(config.agentModeAvailable)
 	const files = useFiles()
@@ -818,16 +819,14 @@ export const ChatProvider = ({ children }) => {
 	// the precedence between defaults, the saved context and local choices.
 	const workingContextSyncEnabled = !!config.features?.user_settings_sync
 	const workingContext = useMemo(() => {
-		const ctx = {
-			selected_tools: [...selections.selectedTools],
-			selected_prompts: [...selections.selectedPrompts],
-			selected_data_sources: [...selections.selectedDataSources],
-			rag_enabled: !!selections.ragEnabled,
-			// A library draft under test is transient and never roams.
-			active_prompt_key: selections.activePromptKey && !isLibraryDraftKey(selections.activePromptKey)
-				? selections.activePromptKey
-				: null,
-		}
+		// A library draft under test is left out (see selectionWorkingContext).
+		const ctx = selectionWorkingContext({
+			selectedTools: selections.selectedTools,
+			selectedPrompts: selections.selectedPrompts,
+			selectedDataSources: selections.selectedDataSources,
+			ragEnabled: selections.ragEnabled,
+			activePromptKey: selections.activePromptKey,
+		})
 		// Only what this deployment lets the user choose here is synced from
 		// it: a hidden control must not overwrite another device's choice.
 		if (workspacesEnabled) ctx.active_workspace_id = activeWorkspaceId || null
@@ -840,7 +839,11 @@ export const ChatProvider = ({ children }) => {
 	const { applyWorkingContext } = selections
 	const { setCurrentModel: setConfigModel, resetCurrentModelToDefault, currentModelAuto } = config
 	const { setAgentModeEnabled, agentModeAvailable } = agent
-	const applyServerWorkingContext = useCallback(ctx => {
+	const applyServerWorkingContext = useCallback(incoming => {
+		// A draft under test is not part of the synced context, so a saved or
+		// adopted active prompt must not end the test from under the user.
+		const ctx = { ...incoming }
+		if (isLibraryDraftKey(selectionsRef.current.activePromptKey)) delete ctx.active_prompt_key
 		applyWorkingContext(ctx)
 		if (workspacesEnabled && 'active_workspace_id' in ctx) setActiveWorkspaceId(ctx.active_workspace_id || null)
 		// Applied even when it equals the shown model: a saved model is an

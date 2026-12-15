@@ -9,7 +9,7 @@
  * rules are unit-testable.
  */
 import { parseGatewayModelKey } from './gatewayModels'
-import { isNonMcpPromptKey } from '../hooks/chat/useSelections'
+import { isNonMcpPromptKey, isLibraryDraftKey } from '../hooks/chat/useSelections'
 import { CANVAS_TOOL } from '../constants/atlasTools'
 
 // Every key the server stores. Adding a user setting that should roam means
@@ -55,6 +55,25 @@ export function diffWorkingContext(current, baseline) {
     }
   }
   return changes
+}
+
+/**
+ * The selection part of the working context, as it is synced.
+ *
+ * A library draft under test is transient and never roams. While one is
+ * active `active_prompt_key` is left out entirely rather than sent as null:
+ * a null would be diffed as an explicit clear and erase the account's saved
+ * active prompt on every device merely because a draft was being tested.
+ */
+export function selectionWorkingContext({ selectedTools, selectedPrompts, selectedDataSources, ragEnabled, activePromptKey }) {
+  const ctx = {
+    selected_tools: [...(selectedTools || [])],
+    selected_prompts: [...(selectedPrompts || [])],
+    selected_data_sources: [...(selectedDataSources || [])],
+    rag_enabled: !!ragEnabled,
+  }
+  if (!isLibraryDraftKey(activePromptKey)) ctx.active_prompt_key = activePromptKey || null
+  return ctx
 }
 
 function modelNames(models) {

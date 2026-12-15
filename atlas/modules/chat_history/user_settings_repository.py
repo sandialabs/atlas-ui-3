@@ -51,12 +51,18 @@ class SettingsVersionConflict(Exception):
         self.current_state = current_state
 
 
-def _normalize_optional_string(value: Any, max_len: int) -> Optional[str]:
-    if not isinstance(value, str):
+_INVALID = object()
+
+
+def _normalize_optional_string(value: Any, max_len: int) -> Any:
+    """Return the stripped string, ``None`` for an explicit clear, or ``_INVALID``."""
+    if value is None:
         return None
+    if not isinstance(value, str):
+        return _INVALID
     value = value.strip()
     if not value or len(value) > max_len:
-        return None
+        return _INVALID
     return value
 
 
@@ -64,7 +70,10 @@ def normalize_settings(changes: Any) -> Dict[str, Any]:
     """Return only the recognized keys present in ``changes``, normalized.
 
     Unknown keys are dropped. A key that is absent stays absent so the client
-    keeps its own default for settings the user never saved.
+    keeps its own default for settings the user never saved. For the optional
+    string keys an explicit ``None`` is kept (it clears the value), while a
+    present but invalid value (wrong type, blank, over the length cap) is
+    dropped rather than coerced to ``None``.
     """
     if not isinstance(changes, dict):
         return {}
@@ -75,7 +84,11 @@ def normalize_settings(changes: Any) -> Dict[str, Any]:
         elif key in _BOOL_KEYS:
             out[key] = bool(value)
         elif key in _STRING_KEYS:
-            out[key] = _normalize_optional_string(value, _STRING_KEYS[key])
+            normalized = _normalize_optional_string(value, _STRING_KEYS[key])
+            # An explicit None is a deliberate clear. A present-but-invalid
+            # value is dropped so it can never clear the stored value.
+            if normalized is not _INVALID:
+                out[key] = normalized
     return out
 
 

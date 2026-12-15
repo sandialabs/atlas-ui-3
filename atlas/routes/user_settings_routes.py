@@ -28,6 +28,10 @@ STORAGE_UNAVAILABLE_DETAIL = (
     "Settings storage is unavailable; your change was not saved. "
     "Try again, or contact your administrator if this persists."
 )
+STORAGE_READ_UNAVAILABLE_DETAIL = (
+    "Settings storage is unavailable; your saved settings could not be loaded. "
+    "Try again, or contact your administrator if this persists."
+)
 CONFLICT_MESSAGE = "Settings were changed elsewhere; reload them before saving."
 
 
@@ -73,7 +77,7 @@ def get_user_settings(current_user: str = Depends(get_current_user)):
         return repo.get_settings(current_user)
     except SQLAlchemyError:
         logger.exception("User settings read failed")
-        raise HTTPException(status_code=503, detail=STORAGE_UNAVAILABLE_DETAIL) from None
+        raise HTTPException(status_code=503, detail=STORAGE_READ_UNAVAILABLE_DETAIL) from None
 
 
 @router.patch("")
