@@ -904,6 +904,12 @@ export const ChatProvider = ({ children }) => {
 		noteLocalContextChangeRef.current()
 		setConfigModel(model)
 	}, [setConfigModel])
+	// The header's security-level picker is a local choice too; restoring the
+	// saved context uses the raw setter (storeComplianceFilter).
+	const userSetComplianceLevelFilter = useCallback(level => {
+		noteLocalContextChangeRef.current()
+		storeComplianceFilter(level)
+	}, [storeComplianceFilter])
 	const userSetAgentModeEnabled = useCallback(value => {
 		noteLocalContextChangeRef.current()
 		setAgentModeEnabled(value)
@@ -2124,6 +2130,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// level would show the conversation's level but keep refusing every
 			// continuation under the stale one.
 			if (complianceEnabled && recordedBound) {
+				// A conversation restore outranks a late load of the saved context.
+				noteLocalContextChangeRef.current()
 				selections.setComplianceLevelFilter(recorded.level)
 			}
 			// The exact team-library version this conversation ran with (issue
@@ -2768,6 +2776,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			: { recorded: false, invalid: recovered.state === 'invalid' }
 		setActiveConversationClassification(recovered)
 		if (complianceEnabled && (recovered.state === 'classified' || recovered.state === 'unclassified')) {
+			noteLocalContextChangeRef.current()
 			selections.setComplianceLevelFilter(recovered.level)
 		}
 		// Message.jsx renders an unrecognised system subtype from `content`, not
@@ -3441,7 +3450,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		toggleRagEnabled: guarded.toggleRagEnabled,
 		clearToolsAndPrompts: guarded.clearToolsAndPrompts,
 		complianceLevelFilter: selections.complianceLevelFilter,
-		setComplianceLevelFilter: selections.setComplianceLevelFilter,
+		setComplianceLevelFilter: userSetComplianceLevelFilter,
 		// The level that actually applies (null when the feature is off), and
 		// whether levels are enforced -- for conversation classification checks.
 		activeComplianceFilter,

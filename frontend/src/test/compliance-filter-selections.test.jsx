@@ -50,6 +50,7 @@ const h = vi.hoisted(() => ({
   personas: [],
   features: { compliance_levels: true },
   defaultLevel: null,
+  noteLocalChange: vi.fn(),
 }))
 
 vi.mock('../contexts/WSContext', () => ({
@@ -181,6 +182,12 @@ vi.mock('../hooks/useSettings', () => ({
 
 vi.mock('../hooks/chat/usePersistentState', () => ({
   usePersistentState: (_key, initial) => [initial, vi.fn()],
+}))
+
+// The account sync is off in this deployment (no user_settings_sync); the
+// stub only records which actions count as local choices.
+vi.mock('../hooks/useWorkingContextSync', () => ({
+  useWorkingContextSync: () => ({ status: 'idle', noteLocalChange: h.noteLocalChange }),
 }))
 
 import { ChatProvider, useChat } from '../contexts/ChatContext'
@@ -465,5 +472,18 @@ describe('required compliance level (FEATURE_COMPLIANCE_LEVEL_REQUIRED)', () => 
     h.defaultLevel = 'HIPAA'
     renderChat()
     expect(h.setComplianceLevelFilter).not.toHaveBeenCalled()
+  })
+})
+
+describe('security-level choices and the account working context', () => {
+  it('counts the header level picker as a local choice, so a late load cannot replace it', () => {
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    act(() => result.current.setComplianceLevelFilter('SOC2'))
+    expect(h.setComplianceLevelFilter).toHaveBeenCalledWith('SOC2')
+    expect(h.noteLocalChange).toHaveBeenCalled()
+    // Noted before the level changes, so the pre-edit context is captured.
+    expect(h.noteLocalChange.mock.invocationCallOrder[0])
+      .toBeLessThan(h.setComplianceLevelFilter.mock.invocationCallOrder.at(-1))
   })
 })
