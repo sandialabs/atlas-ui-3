@@ -901,17 +901,17 @@ export const ChatProvider = ({ children }) => {
 	// a slow load of the saved context cannot undo them; applying the server
 	// copy above uses the raw setters.
 	const userSetCurrentModel = useCallback(model => {
-		noteLocalContextChangeRef.current()
+		noteLocalContextChangeRef.current(['selected_model'])
 		setConfigModel(model)
 	}, [setConfigModel])
 	// The header's security-level picker is a local choice too; restoring the
 	// saved context uses the raw setter (storeComplianceFilter).
 	const userSetComplianceLevelFilter = useCallback(level => {
-		noteLocalContextChangeRef.current()
+		noteLocalContextChangeRef.current(['compliance_level_filter'])
 		storeComplianceFilter(level)
 	}, [storeComplianceFilter])
 	const userSetAgentModeEnabled = useCallback(value => {
-		noteLocalContextChangeRef.current()
+		noteLocalContextChangeRef.current(['agent_mode_enabled'])
 		setAgentModeEnabled(value)
 	}, [setAgentModeEnabled])
 

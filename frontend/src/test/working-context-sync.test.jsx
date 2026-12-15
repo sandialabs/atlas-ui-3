@@ -137,7 +137,7 @@ describe('working context helpers', () => {
 
 // A minimal stand-in for ChatContext: one piece of state the hook reads and
 // writes, so the tests exercise the real hydrate/write cycle.
-function useHarness({ user = 'alice@example.com', enabled = true, ready = true, initial, toast } = {}) {
+function useHarness({ user = 'alice@example.com', enabled = true, ready = true, initial, toast, revalidate } = {}) {
   const [ctx, setCtx] = useState(initial || { selected_tools: ['local_tool'], rag_enabled: false })
   const sync = useWorkingContextSync({
     enabled,
@@ -145,7 +145,7 @@ function useHarness({ user = 'alice@example.com', enabled = true, ready = true, 
     ready,
     current: ctx,
     apply: next => setCtx(prev => ({ ...prev, ...next })),
-    revalidate: s => ({ settings: s, dropped: { tools: 0, prompts: 0, sources: 0, model: false } }),
+    revalidate: revalidate || (s => ({ settings: s, dropped: { tools: 0, prompts: 0, sources: 0, model: false } })),
     defaults: { selected_tools: [], rag_enabled: false },
     toast,
   })
@@ -744,5 +744,53 @@ describe('useWorkingContextSync', () => {
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['server_tool']), { timeout: 6000 })
     expect(result.current.sync.status).toBe('ready')
     expect(gets).toBe(2)
+  })
+
+  it('does not write this browser\'s value over a saved setting this deployment cannot use', async () => {
+    const fetchMock = vi.fn(async (url, init) => (init?.method === 'PATCH'
+      ? json(200, { settings: {}, version: 5 })
+      : json(200, { settings: { compliance_level_filter: 'SECRET', selected_tools: ['a'] }, version: 4 })))
+    vi.stubGlobal('fetch', fetchMock)
+    // This deployment does not define SECRET: revalidation removes it.
+    const revalidate = s => {
+      const { compliance_level_filter: level, ...rest } = s
+      return { settings: level === 'SECRET' ? rest : s, dropped: { tools: 0, prompts: 0, sources: 0, model: false } }
+    }
+    const { result } = renderHook(() => useHarness({
+      toast, revalidate, initial: { selected_tools: ['x'], compliance_level_filter: 'UUR' },
+    }))
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
+    expect(result.current.ctx.compliance_level_filter).toBe('UUR')
+    await new Promise(r => setTimeout(r, 900))
+    // Nothing unsolicited: the account keeps SECRET for devices that define it.
+    expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')).toHaveLength(0)
+    // A level the user actually picks here is saved.
+    act(() => result.current.setCtx(prev => ({ ...prev, compliance_level_filter: 'CUI' })))
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')).toHaveLength(1), { timeout: 5000 })
+    const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
+    expect(body.changes).toEqual({ compliance_level_filter: 'CUI' })
+  })
+
+  it('keeps an explicit pre-hydration choice even when it equals the value already shown', async () => {
+    let resolveGet
+    const fetchMock = vi.fn((url, init) => {
+      if (init?.method === 'PATCH') return Promise.resolve(json(200, { settings: {}, version: 4 }))
+      return new Promise(r => { resolveGet = r })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({
+      toast, initial: { selected_model: 'model-a', rag_enabled: false },
+    }))
+    await waitFor(() => expect(resolveGet).toBeTypeOf('function'))
+    // The user re-picks the model already shown: no value changes.
+    act(() => result.current.sync.noteLocalChange(['selected_model']))
+    await act(async () => resolveGet(json(200, { settings: { selected_model: 'model-b', rag_enabled: true }, version: 3 })))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    // Their model stays; the setting they did not touch is restored.
+    expect(result.current.ctx.selected_model).toBe('model-a')
+    await waitFor(() => expect(result.current.ctx.rag_enabled).toBe(true))
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
+    const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
+    expect(body).toEqual({ changes: { selected_model: 'model-a' }, expected_version: 3 })
   })
 })

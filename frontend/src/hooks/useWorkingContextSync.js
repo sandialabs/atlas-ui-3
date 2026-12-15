@@ -24,6 +24,18 @@ function writeOwner(user) {
   try { localStorage.setItem(WORKING_CONTEXT_OWNER_KEY, user) } catch { /* ignore */ }
 }
 
+/**
+ * Saved keys this device could not use at all (revalidation removed them, e.g.
+ * a security level this deployment does not define). The device keeps its own
+ * value for them, and that value is recorded as already saved, so it is not
+ * written over the account's until the user actually picks a replacement.
+ */
+function heldBackKeys(server, applied, current) {
+  return Object.fromEntries(Object.keys(server)
+    .filter(k => !(k in applied) && k in current)
+    .map(k => [k, current[k]]))
+}
+
 async function errorMessage(res) {
   try {
     const body = await res.json()
@@ -87,6 +99,10 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   // The context as it was before the first local edit of this sign-in, so
   // hydration can tell which keys the user changed (null: no edit yet).
   const pristineRef = useRef(null)
+  // Keys the user explicitly chose before hydration, even if the value they
+  // chose is the one already shown: re-picking the displayed model is still
+  // a choice, which a value comparison alone cannot see.
+  const explicitKeysRef = useRef(new Set())
   // Whether the cache belonged to someone else when this account was bound.
   // The owner marker is moved to this account at once (see below), so
   // hydration reads this instead of the marker.
@@ -158,14 +174,18 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // when the cache belongs to another account), so one early toggle
       // cannot promote a previous account's cache into this one.
       const before = pristineRef.current || atStart
-      const edited = diffWorkingContext(latest.current.current, before)
+      const live = latest.current.current
+      const edited = diffWorkingContext(live, before)
+      for (const k of explicitKeysRef.current) if (k in live) edited[k] = live[k]
       const untouched = Object.fromEntries(Object.entries(target).filter(([k]) => !(k in edited)))
       if (Object.keys(untouched).length) latest.current.apply(untouched)
-      baselineRef.current = { ...server, ...untouched }
+      const held = heldBackKeys(server, target, Object.fromEntries(Object.entries(live).filter(([k]) => !(k in edited))))
+      baselineRef.current = { ...server, ...untouched, ...held }
       // Nothing saved yet: the untouched rest of the cache is a migration,
       // which yields if another browser saves first.
       seedRef.current = versionRef.current > 0 ? null : { ...before, ...untouched }
     } else {
+      const held = heldBackKeys(server, target, latest.current.current)
       latest.current.apply(target)
       // What was applied is what the server holds for those keys, so it is
       // not written back -- a selection this device could not restore stays
@@ -173,12 +193,13 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // baseline is empty, so the first write seeds the account from this
       // browser (a one-time, non-overwriting migration of the local cache:
       // it is sent with version 0 and loses to a concurrent first save).
-      baselineRef.current = versionRef.current > 0 ? { ...server, ...target } : {}
+      baselineRef.current = versionRef.current > 0 ? { ...server, ...target, ...held } : {}
       seedRef.current = versionRef.current > 0 ? null : { ...latest.current.current, ...target }
       const note = describeDropped(dropped)
       if (note) latest.current.toast?.info?.(note)
     }
     writeOwner(forUser)
+    explicitKeysRef.current = new Set()
     loadFailuresRef.current = 0
     foreignCacheRef.current = false
     errorShownRef.current = false
@@ -211,6 +232,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // previous one did counts as this account's edit.
       localChangeRef.current = false
       pristineRef.current = null
+      explicitKeysRef.current = new Set()
     }
     // The cache is not known to be this account's: drop its selections now,
     // so they are not shown, edited or used even if loading fails. An edit
@@ -251,6 +273,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     errorShownRef.current = false
     localChangeRef.current = false
     pristineRef.current = null
+    explicitKeysRef.current = new Set()
     foreignCacheRef.current = false
     if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null }
     if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
@@ -312,8 +335,9 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
           const local = diffWorkingContext(latest.current.current, since)
           const others = Object.fromEntries(Object.entries(server).filter(([k]) => !(k in local)))
           const { settings: usable } = latest.current.revalidate(others)
+          const held = heldBackKeys(others, usable, latest.current.current)
           if (Object.keys(usable).length) latest.current.apply(usable)
-          baselineRef.current = { ...server, ...usable }
+          baselineRef.current = { ...server, ...usable, ...held }
           // The migration is settled: the cache has yielded to the saved
           // record, and what is left to send is the user's own edits. Any
           // later conflict compares against the adopted record, never the
@@ -422,11 +446,14 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
 
   // A load that failed is retried with backoff, and at once on the next local
   // change; until it succeeds nothing is written (the server may be newer).
-  const noteLocalChange = useCallback(() => {
+  // `keys` names the settings the user explicitly chose, for a choice that
+  // may leave the shown value unchanged (re-picking the current model).
+  const noteLocalChange = useCallback((keys) => {
     if (baselineRef.current === null) {
       // Called before the change is applied, so this is the pre-edit state.
       if (!localChangeRef.current) pristineRef.current = { ...latest.current.current }
       localChangeRef.current = true
+      if (Array.isArray(keys)) for (const k of keys) explicitKeysRef.current.add(k)
     }
     if (status === 'error' && baselineRef.current === null && active && ready
         && identityRef.current === user) hydrate(user, epochRef.current)
