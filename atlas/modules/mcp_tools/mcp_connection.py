@@ -474,8 +474,7 @@ class ConnectionMixin:
                     reconnected.append(server_name)
                     logger.info(f"Successfully reconnected to MCP server: {server_name}")
 
-                    # Per-user catalogues cached before the outage may list
-                    # tools the server no longer has; refresh_server clears them too.
+                    # Per-user catalogues cached before the outage may still list removed tools.
                     self.clear_user_tool_cache(server_name=server_name)
                     await self._discover_and_register_server(server_name, client)
                 else:
@@ -739,8 +738,7 @@ class ConnectionMixin:
             tool_data = await self._discover_tools_for_server(server_name, client)
             self.available_tools[server_name] = tool_data
 
-            # Replace, not merge: no await between the drop and the re-add, so
-            # neither a concurrent turn nor an index rebuild sees the gap.
+            # No await between drop and re-add, so no turn or index rebuild sees the gap.
             self._drop_server_tool_index_entries(server_name)
             if hasattr(self, "_tool_index"):
                 for tool in tool_data.get('tools', []):
