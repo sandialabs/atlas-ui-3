@@ -689,6 +689,52 @@ class TestMCPReconnection:
         assert "test-server" in result["attempted"]
         manager._initialize_single_client.assert_called_once()
 
+    @patch('atlas.modules.mcp_tools.client.config_manager')
+    async def test_reconnect_drops_tools_the_server_no_longer_offers(self, mock_config_manager):
+        """Tools gone from a reconnected server leave the routing index and per-user caches."""
+        mock_settings = MagicMock()
+        mock_settings.mcp_reconnect_interval = 60
+        mock_settings.mcp_reconnect_max_interval = 300
+        mock_settings.mcp_reconnect_backoff_multiplier = 2.0
+        mock_config_manager.app_settings = mock_settings
+
+        def tool(name):
+            t = MagicMock()
+            t.name = name
+            return t
+
+        manager = MCPToolManager.__new__(MCPToolManager)
+        manager.servers_config = {"srv": {"description": "Test"}}
+        manager.clients = {}
+        manager.available_tools = {"srv": {"tools": [tool("kept"), tool("removed")], "config": {}}}
+        manager.available_prompts = {}
+        manager._tool_index = {
+            "srv_kept": {"server": "srv", "tool": tool("kept")},
+            "srv_removed": {"server": "srv", "tool": tool("removed")},
+            "other_tool": {"server": "other", "tool": tool("tool")},
+        }
+        manager._failed_servers = {
+            "srv": {"last_attempt": time.time() - 120, "attempt_count": 1, "error": "timed out"}
+        }
+        manager._initialize_single_client = AsyncMock(return_value=AsyncMock())
+        routable_during_discovery = []
+
+        async def discover(server_name, client):
+            routable_during_discovery.append("srv_kept" in manager._tool_index)
+            return {"tools": [tool("kept")], "config": {}}
+
+        manager._discover_tools_for_server = discover
+        manager._discover_prompts_for_server = AsyncMock(return_value={"prompts": [], "config": {}})
+        manager.clear_user_tool_cache = MagicMock()
+
+        result = await manager.reconnect_failed_servers(force=True)
+
+        assert result["reconnected"] == ["srv"]
+        assert routable_during_discovery == [True], "tools must stay routable while discovery is awaited"
+        assert set(manager._tool_index) == {"srv_kept", "other_tool"}
+        assert manager.get_server_for_tool("srv_removed") is None
+        manager.clear_user_tool_cache.assert_called_once_with(server_name="srv")
+
 
 @pytest.mark.asyncio
 class TestMCPServerRefresh:
