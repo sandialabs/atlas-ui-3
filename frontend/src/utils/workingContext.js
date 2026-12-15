@@ -24,6 +24,10 @@ export const WORKING_CONTEXT_KEYS = [
   'active_prompt_key',
   'selected_model',
   'agent_mode_enabled',
+  // The security-level filter governs which of the selections above may be
+  // used, so it roams with them: a browser pruning restored selections by
+  // its own remembered level would otherwise save the pruned set back.
+  'compliance_level_filter',
 ]
 
 const LIST_KEYS = new Set(['selected_tools', 'selected_prompts', 'selected_data_sources'])
@@ -180,6 +184,19 @@ export function revalidateWorkingContext(settings, cfg) {
   } else if ('selected_model' in out) {
     // A malformed value is not a choice.
     delete out.selected_model
+  }
+
+  // A security level this deployment does not define cannot be applied here;
+  // this browser keeps its own level (the account's stays saved). Without a
+  // loaded list of levels there is nothing to check against.
+  const level = out.compliance_level_filter
+  if ('compliance_level_filter' in out) {
+    if (level === '' || (level !== null && typeof level !== 'string')) {
+      delete out.compliance_level_filter
+    } else if (typeof level === 'string' && Array.isArray(cfg?.complianceLevels) && cfg.complianceLevels.length
+        && !cfg.complianceLevels.some(l => l?.name === level)) {
+      delete out.compliance_level_filter
+    }
   }
 
   return { settings: out, dropped }

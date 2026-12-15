@@ -116,6 +116,23 @@ describe('working context helpers', () => {
     expect(selectionWorkingContext({ ...base, activePromptKey: 'libprompt:p1@latest' }).active_prompt_key).toBe('libprompt:p1@latest')
     expect(selectionWorkingContext({ ...base, activePromptKey: null }).active_prompt_key).toBeNull()
   })
+
+  it('restores the security-level filter only when this deployment defines it', () => {
+    const complianceLevels = [{ name: 'UUR' }, { name: 'CUI' }]
+    expect(revalidateWorkingContext({ compliance_level_filter: 'CUI' }, { complianceLevels }).settings)
+      .toEqual({ compliance_level_filter: 'CUI' })
+    // "All levels" is a choice too.
+    expect(revalidateWorkingContext({ compliance_level_filter: null }, { complianceLevels }).settings)
+      .toEqual({ compliance_level_filter: null })
+    // Unknown here: this browser keeps its own level; nothing is overwritten.
+    expect(revalidateWorkingContext({ compliance_level_filter: 'SECRET' }, { complianceLevels }).settings)
+      .not.toHaveProperty('compliance_level_filter')
+    // Levels not loaded yet: nothing to check against.
+    expect(revalidateWorkingContext({ compliance_level_filter: 'CUI' }, {}).settings.compliance_level_filter).toBe('CUI')
+    // It is synced like any other key.
+    expect(diffWorkingContext({ compliance_level_filter: 'UUR' }, { compliance_level_filter: 'CUI' }))
+      .toEqual({ compliance_level_filter: 'UUR' })
+  })
 })
 
 // A minimal stand-in for ChatContext: one piece of state the hook reads and

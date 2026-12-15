@@ -834,8 +834,11 @@ export const ChatProvider = ({ children }) => {
 		// default or fallback) keeps following the deployment's default.
 		if (config.currentModel && !config.currentModelAuto) ctx.selected_model = config.currentModel
 		if (agent.agentModeAvailable) ctx.agent_mode_enabled = !!agent.agentModeEnabled
+		// The level that decides which of these selections may be used roams
+		// with them (only where the deployment offers levels).
+		if (complianceEnabled) ctx.compliance_level_filter = selections.complianceLevelFilter || null
 		return ctx
-	}, [selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
+	}, [selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
 	const { applyWorkingContext } = selections
 	const { setCurrentModel: setConfigModel, resetCurrentModelToDefault, currentModelAuto } = config
 	const { setAgentModeEnabled, agentModeAvailable } = agent
@@ -856,14 +859,23 @@ export const ChatProvider = ({ children }) => {
 			resetCurrentModelToDefault?.()
 		}
 		if (agentModeAvailable && typeof ctx.agent_mode_enabled === 'boolean') setAgentModeEnabled(ctx.agent_mode_enabled)
-	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled])
+		// Applied in the same update as the selections, so the compliance
+		// pruning effect sees the account's level, not this browser's old one.
+		// A required level has no "all levels" state to restore.
+		if (complianceEnabled && 'compliance_level_filter' in ctx) {
+			const level = ctx.compliance_level_filter
+			if (typeof level === 'string' && level) storeComplianceFilter(level)
+			else if (level === null && !complianceRequired) storeComplianceFilter(null)
+		}
+	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter])
 	const revalidateServerWorkingContext = useCallback(ctx => revalidateWorkingContext(ctx, {
 		tools: config.tools,
 		prompts: config.prompts,
 		ragServers: config.ragServers,
 		models: config.models,
 		llmGateways: config.llmGateways,
-	}), [config.tools, config.prompts, config.ragServers, config.models, config.llmGateways])
+		complianceLevels,
+	}), [config.tools, config.prompts, config.ragServers, config.models, config.llmGateways, complianceLevels])
 	const workingContextDefaults = useMemo(() => ({
 		active_workspace_id: null,
 		selected_tools: [CANVAS_TOOL],
@@ -872,6 +884,7 @@ export const ChatProvider = ({ children }) => {
 		rag_enabled: false,
 		active_prompt_key: null,
 		agent_mode_enabled: true,
+		compliance_level_filter: null,
 	}), [])
 	const workingContextSync = useWorkingContextSync({
 		enabled: workingContextSyncEnabled,

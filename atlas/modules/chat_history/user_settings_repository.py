@@ -2,7 +2,7 @@
 
 One row per user holds a small, closed JSON document (active workspace,
 selected tools/prompts/data sources, RAG toggle, active prompt, selected
-model, agent mode) so a user's working context follows them across browsers
+model, agent mode, security-level filter) so a user's working context follows them across browsers
 and devices.
 
 Writes use optimistic concurrency, enforced by the database rather than by
@@ -39,6 +39,10 @@ _STRING_KEYS = {
     "active_workspace_id": MAX_WORKSPACE_ID_LEN,
     "active_prompt_key": MAX_SELECTION_KEY_LEN,
     "selected_model": MAX_SELECTION_KEY_LEN,
+    # The security-level filter roams with the selections it governs: a
+    # browser applying its own remembered level would prune restored
+    # selections and save the pruned set over the account's.
+    "compliance_level_filter": MAX_SELECTION_KEY_LEN,
 }
 
 ALLOWED_KEYS = frozenset(_LIST_KEYS) | frozenset(_BOOL_KEYS) | frozenset(_STRING_KEYS)

@@ -4,7 +4,7 @@ Last updated: 2026-12-14
 
 Saved workspaces and each user's current working context (active workspace,
 selected tools, prompts and data sources, the RAG toggle, the active prompt,
-the selected model and agent mode) are stored per user in ATLAS's persistent
+the selected model, agent mode and the security-level filter) are stored per user in ATLAS's persistent
 database, so they follow the user across browsers, devices, logins and server
 restarts. Browser storage is only a cache of them. Issue #1306.
 
@@ -90,6 +90,10 @@ Failures are never reported as success:
   the closed workspace switcher, not only inside its menu.
 - An edit still waiting to be saved when the tab is closed or hidden is sent
   at once (a `keepalive` request), so it is not lost.
+- The security-level filter roams with the selections it governs, so a
+  browser that remembers a different level does not prune restored
+  selections and save the pruned set over the account. A level this
+  deployment does not define is not applied; the browser keeps its own.
 - Signing out stops all pending saves and retries for that account, and the
   browser's cached selections are marked as the signed-in account's as soon as
   it is known, so another account never inherits them, even during an outage.

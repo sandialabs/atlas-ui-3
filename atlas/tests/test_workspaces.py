@@ -328,7 +328,8 @@ def test_route_maps_the_cap_to_409_and_other_users_are_unaffected(api, monkeypat
 
     monkeypatch.setattr(wr, "MAX_WORKSPACES_PER_USER", 2)
     for name in ("one", "two"):
-        assert api.post("/api/workspaces", json={"name": name}).status_code == 200
+        resp = api.post("/api/workspaces", json={"name": name})
+        assert resp.status_code == 200
     resp = api.post("/api/workspaces", json={"name": "three"})
     assert resp.status_code == 409
     assert resp.json()["detail"] == (
@@ -340,8 +341,10 @@ def test_route_maps_the_cap_to_409_and_other_users_are_unaffected(api, monkeypat
     assert other.status_code == 200
     # Deleting one frees a slot.
     first = api.get("/api/workspaces").json()["workspaces"][0]["id"]
-    assert api.delete(f"/api/workspaces/{first}").status_code == 200
-    assert api.post("/api/workspaces", json={"name": "four"}).status_code == 200
+    deleted = api.delete(f"/api/workspaces/{first}")
+    assert deleted.status_code == 200
+    created = api.post("/api/workspaces", json={"name": "four"})
+    assert created.status_code == 200
 
 
 def test_default_cap_is_200():

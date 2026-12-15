@@ -47,6 +47,7 @@ class UserSettingsChanges(BaseModel):
     rag_enabled: Optional[bool] = None
     active_prompt_key: Optional[str] = None
     selected_model: Optional[str] = None
+    compliance_level_filter: Optional[str] = None
     agent_mode_enabled: Optional[bool] = None
 
 

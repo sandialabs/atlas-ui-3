@@ -31,8 +31,9 @@ switcher is hidden and `/api/workspaces` returns 404. Operators: see
 
 Separately from named workspaces, ATLAS remembers your **current** working
 context on your account: the active workspace, the selected tools, prompts
-and data sources, the RAG toggle, the active prompt, the model and agent
-mode. Choose a workspace and tools on one computer, sign in on another, and
+and data sources, the RAG toggle, the active prompt, the model, agent
+mode and (where security levels are offered) the security-level filter.
+Choose a workspace and tools on one computer, sign in on another, and
 the same context is there (as long as the same tools and sources are
 available to you there). Change it on the second computer, reload the first,
 and it picks up the change.

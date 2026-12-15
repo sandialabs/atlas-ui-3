@@ -484,3 +484,23 @@ def test_non_transient_database_error_still_propagates(repo, monkeypatch):
     monkeypatch.setattr(Session, "execute", boom)
     with pytest.raises(OperationalError):
         repo.update_settings("a@x.com", {"selected_model": "m"}, 1)
+
+
+def test_compliance_level_filter_roams_and_clears(api):
+    saved = api.patch(
+        "/api/user-settings",
+        json={"changes": {"compliance_level_filter": " CUI ", "selected_tools": ["a"]}, "expected_version": 0},
+    )
+    assert saved.status_code == 200
+    assert saved.json()["settings"]["compliance_level_filter"] == "CUI"
+    # Blank is invalid and ignored; null is "All levels" and clears it.
+    kept = api.patch(
+        "/api/user-settings", json={"changes": {"compliance_level_filter": "  "}, "expected_version": 1}
+    )
+    assert kept.json()["version"] == 1
+    assert kept.json()["settings"]["compliance_level_filter"] == "CUI"
+    cleared = api.patch(
+        "/api/user-settings", json={"changes": {"compliance_level_filter": None}, "expected_version": 1}
+    )
+    assert cleared.json()["version"] == 2
+    assert cleared.json()["settings"]["compliance_level_filter"] is None
