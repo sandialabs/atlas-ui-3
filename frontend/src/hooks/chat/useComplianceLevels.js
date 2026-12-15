@@ -13,6 +13,10 @@ export function useComplianceLevels(enabled) {
   // The level a session starts on when the deployment requires one
   // (features.compliance_level_required); null otherwise.
   const [defaultComplianceLevel, setDefaultComplianceLevel] = useState(null)
+  // True once the definitions request has settled (either way). Restoring a
+  // saved level must wait for it: before then an undefined level cannot be
+  // told apart from a defined one.
+  const [loaded, setLoaded] = useState(false)
 
   useEffect(() => {
     if (!enabled) return
@@ -29,8 +33,9 @@ export function useComplianceLevels(enabled) {
         setDefaultComplianceLevel(data?.default_level || null)
       })
       .catch(err => console.error('Failed to load compliance levels:', err))
+      .finally(() => { if (!cancelled) setLoaded(true) })
     return () => { cancelled = true }
   }, [enabled])
 
-  return { complianceLevels, complianceMode, defaultComplianceLevel }
+  return { complianceLevels, complianceMode, defaultComplianceLevel, loaded }
 }

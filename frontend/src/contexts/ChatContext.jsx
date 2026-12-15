@@ -180,7 +180,7 @@ export const ChatProvider = ({ children }) => {
 	const selectionsRef = useRef(selections)
 	selectionsRef.current = selections
 	const complianceEnabled = !!config.features?.compliance_levels
-	const { complianceLevels, complianceMode, defaultComplianceLevel } = useComplianceLevels(complianceEnabled)
+	const { complianceLevels, complianceMode, defaultComplianceLevel, loaded: complianceLevelsLoaded = true } = useComplianceLevels(complianceEnabled)
 	// Required-level mode: there is no "All Levels" state; a session always
 	// carries a defined level and the server refuses a turn without one.
 	const complianceRequired = complianceEnabled && !!config.features?.compliance_level_required
@@ -889,7 +889,10 @@ export const ChatProvider = ({ children }) => {
 	const workingContextSync = useWorkingContextSync({
 		enabled: workingContextSyncEnabled,
 		user: config.user,
-		ready: config.fullConfigLoaded,
+		// The saved security level is checked against the deployment's level
+		// definitions, which load separately: wait for them, or an undefined
+		// saved level would be applied, normalized away, and written back.
+		ready: config.fullConfigLoaded && (!complianceEnabled || complianceLevelsLoaded),
 		current: workingContext,
 		apply: applyServerWorkingContext,
 		revalidate: revalidateServerWorkingContext,

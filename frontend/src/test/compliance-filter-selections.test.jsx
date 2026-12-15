@@ -51,6 +51,9 @@ const h = vi.hoisted(() => ({
   features: { compliance_levels: true },
   defaultLevel: null,
   noteLocalChange: vi.fn(),
+  syncArgs: null,
+  levelsLoaded: true,
+  fullConfigLoaded: false,
 }))
 
 vi.mock('../contexts/WSContext', () => ({
@@ -70,6 +73,7 @@ vi.mock('../hooks/chat/useComplianceLevels', () => ({
     complianceLevels: h.levels,
     complianceMode: 'explicit_allowlist',
     defaultComplianceLevel: h.defaultLevel,
+    loaded: h.levelsLoaded,
   }),
 }))
 
@@ -124,6 +128,7 @@ vi.mock('../hooks/chat/useChatConfig', () => ({
     setIsCanvasOpen: vi.fn(),
     agentMaxStepsLimit: 10,
     agentCeilingConfirmed: true,
+    fullConfigLoaded: h.fullConfigLoaded,
   }),
 }))
 
@@ -187,7 +192,7 @@ vi.mock('../hooks/chat/usePersistentState', () => ({
 // The account sync is off in this deployment (no user_settings_sync); the
 // stub only records which actions count as local choices.
 vi.mock('../hooks/useWorkingContextSync', () => ({
-  useWorkingContextSync: () => ({ status: 'idle', noteLocalChange: h.noteLocalChange }),
+  useWorkingContextSync: (args) => { h.syncArgs = args; return { status: 'idle', noteLocalChange: h.noteLocalChange } },
 }))
 
 import { ChatProvider, useChat } from '../contexts/ChatContext'
@@ -485,5 +490,16 @@ describe('security-level choices and the account working context', () => {
     // Noted before the level changes, so the pre-edit context is captured.
     expect(h.noteLocalChange.mock.invocationCallOrder[0])
       .toBeLessThan(h.setComplianceLevelFilter.mock.invocationCallOrder.at(-1))
+  })
+
+  it('does not restore the saved context until the level definitions have loaded', () => {
+    h.fullConfigLoaded = true
+    h.levelsLoaded = false
+    const { rerender } = renderChat()
+    expect(h.syncArgs.ready).toBe(false)
+    h.levelsLoaded = true
+    rerender()
+    expect(h.syncArgs.ready).toBe(true)
+    h.fullConfigLoaded = false
   })
 })
