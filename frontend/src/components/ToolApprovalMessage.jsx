@@ -2,8 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useToast } from './ui/toastContext'
 import {
-  MAX_ALWAYS_ALLOWED_TOOLS,
-  alwaysAllowedTools,
+  AUTO_APPROVE_SETTINGS_LOCATION,
   approvalReason,
   canOfferAlwaysAllow,
   clientMayAutoApprove,
@@ -201,24 +200,29 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     // Build the new list from the settings as they stand now, not as they
     // stood at render: another tab may have removed a tool since, and a
     // list built from render state would quietly put it back.
-    // Only the per-tool entry counts here: the all-tools switch is a separate
-    // choice another tab can turn off later, and the user asked for this tool.
+    // The button is offered only while the switch is off (canOfferAlwaysAllow),
+    // so the switch matters here only if another tab turned it on after this
+    // card rendered. The save still checks just the per-tool entry: the user
+    // asked for this tool, and that tab may turn the switch off again.
     const latest = readLatestSettings?.() || settings
     if (toolAlwaysAllowed(latest, message.tool_name)) return
-    if (alwaysAllowedTools(latest).length >= MAX_ALWAYS_ALLOWED_TOOLS) {
+    // withToolAlwaysAllowed owns the cap: if it leaves the tool out, the list
+    // is full, so the toast and the save follow one rule.
+    const next = withToolAlwaysAllowed(latest, message.tool_name)
+    if (!next.includes(message.tool_name)) {
       toastRef.current.info(
-        `Approved this call, but ${message.tool_name} was not saved: the Always allowed tools list is full. Remove a tool in Settings > General to make room.`
+        `Approved this call, but ${message.tool_name} was not saved: the Always allowed tools list is full. Remove a tool in ${AUTO_APPROVE_SETTINGS_LOCATION} to make room.`
       )
       return
     }
-    updateSettings?.({ autoApproveToolNames: withToolAlwaysAllowed(latest, message.tool_name) })
+    updateSettings?.({ autoApproveToolNames: next })
   }
 
   const alwaysAllowButton = offerAlwaysAllow ? (
     <button
       type="button"
       onClick={handleAlwaysAllow}
-      title="Approve this call and stop asking about this tool. Other tools still ask. Undo in Tools and Settings > General."
+      title={`Approve this call and stop asking about this tool. Other tools still ask. Undo in ${AUTO_APPROVE_SETTINGS_LOCATION}.`}
       className={`px-3 py-1.5 text-sm bg-gray-700 hover:bg-gray-600 text-gray-200 rounded border border-gray-600 transition-colors whitespace-nowrap shrink-0 ${FOCUS_RING}`}
     >
       Always allow

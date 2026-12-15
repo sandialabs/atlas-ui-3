@@ -17,6 +17,10 @@ export const resolveAutoApproved = (message, settings) => {
 // approval request carries (`server_tool`). Same bounds as the server, which
 // validates the list again: these only keep the stored value sane.
 export const MAX_ALWAYS_ALLOWED_TOOLS = 500
+
+// Where the switch and the Always allowed tools list live, named the same way
+// in the approval reason, the button tooltip and the list-full toast.
+export const AUTO_APPROVE_SETTINGS_LOCATION = 'Tools and Settings > General'
 const MAX_TOOL_NAME_LENGTH = 256
 
 const isToolName = (name) => typeof name === 'string' && name.length > 0 && name.length <= MAX_TOOL_NAME_LENGTH
@@ -123,7 +127,7 @@ export const approvalReason = (message, settings) => {
   // Points only at Settings: the Active Tools bar is hidden when no tools
   // are selected, which is exactly when an agent launch can still ask.
   if (canOfferAlwaysAllow(message, settings)) {
-    return 'Asking because Auto-Approve Tool Calls is off. Choose Always allow to stop being asked about this tool only, or turn auto-approve on in Tools and Settings > General.'
+    return `Asking because Auto-Approve Tool Calls is off. Choose Always allow to stop being asked about this tool only, or turn auto-approve on in ${AUTO_APPROVE_SETTINGS_LOCATION}.`
   }
-  return 'Asking because Auto-Approve Tool Calls is off. You can turn it on in Tools and Settings > General.'
+  return `Asking because Auto-Approve Tool Calls is off. You can turn it on in ${AUTO_APPROVE_SETTINGS_LOCATION}.`
 }
