@@ -168,6 +168,25 @@ describe('useChatConfig starting model from llmconfig.yml', () => {
     expect(result.current.currentModelAuto).toBe(true)
   })
 
+  it('a cleared preference in a gateway-only deployment follows the server default, never the cached pick', async () => {
+    localStorage.setItem(`chatui-current-model:${USER}`, ALPHA_KEY)
+    let release
+    defaultModelResponse = () => new Promise(r => { release = () => r({ ok: true, json: async () => (
+      { model: 'enterprise::team-alpha::gpt-4.1', source: 'configured' }) }) })
+    mockFetch(config({ models: [] }))
+    const { result } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(result.current.currentModel).toBe(ALPHA_KEY))
+    expect(result.current.currentModelAuto).toBe(false)
+    act(() => result.current.resetCurrentModelToDefault())
+    // Until the lookup answers, the shown model is no longer the user's pick.
+    expect(result.current.currentModelAuto).toBe(true)
+    expect(localStorage.getItem(`chatui-current-model-auto:${USER}`)).toBe('1')
+    await waitFor(() => expect(release).toBeTypeOf('function'))
+    await act(async () => release())
+    await waitFor(() => expect(result.current.currentModel).toBe('enterprise::team-alpha::gpt-4.1'))
+    expect(result.current.currentModelAuto).toBe(true)
+  })
+
   it('starts a fresh session on the default LiteLLM team model the server confirms', async () => {
     defaultModelResponse = () => ({ ok: true, json: async () => (
       { model: ALPHA_KEY, source: 'configured', team_label: 'Project Alpha' }) })

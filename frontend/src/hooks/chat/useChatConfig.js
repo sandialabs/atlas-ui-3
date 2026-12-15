@@ -592,7 +592,18 @@ export function useChatConfig() {
       writeSavedModel(forUser, model, { auto: true })
     }
     const fallback = defaultModelOf(cfg)
-    if (fallback) applyDefault(fallback)
+    if (fallback) {
+      applyDefault(fallback)
+    } else {
+      // No static model to fall back to (a gateway-only deployment): the
+      // shown model stays until the lookup below answers, but it is no longer
+      // the user's pick. Marking it automatic now keeps it from being saved
+      // over the cleared preference and lets the lookup replace it.
+      modelOwnerRef.current = forUser
+      autoSelectedRef.current = true
+      setCurrentModelAuto(true)
+      if (currentModelRef.current) writeSavedModel(forUser, currentModelRef.current, { auto: true })
+    }
     if (!hasGatewayDefault(cfg)) return
     ;(async () => {
       const serverModel = await fetchServerDefaultModel(forUser)
