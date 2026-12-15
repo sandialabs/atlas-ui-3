@@ -475,7 +475,16 @@ class ConnectionMixin:
                     logger.info(f"Successfully reconnected to MCP server: {server_name}")
 
                     # Per-user catalogues cached before the outage may still list removed tools.
-                    self.clear_user_tool_cache(server_name=server_name)
+                    clear_user_cache = getattr(self, "clear_user_tool_cache", None)
+                    if clear_user_cache is not None:
+                        try:
+                            clear_user_cache(server_name=server_name)
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning(
+                                "Could not clear per-user tool cache for server '%s': %s",
+                                sanitize_for_logging(server_name),
+                                sanitize_for_logging(str(e)),
+                            )
                     await self._discover_and_register_server(server_name, client)
                 else:
                     self._record_server_failure(server_name, "Reconnection returned None")
@@ -736,17 +745,19 @@ class ConnectionMixin:
         try:
             # Discover tools
             tool_data = await self._discover_tools_for_server(server_name, client)
-            self.available_tools[server_name] = tool_data
-
-            # No await between drop and re-add, so no turn or index rebuild sees the gap.
-            self._drop_server_tool_index_entries(server_name)
-            if hasattr(self, "_tool_index"):
-                for tool in tool_data.get('tools', []):
-                    full_name = f"{server_name}_{tool.name}"
-                    self._tool_index[full_name] = {
-                        'server': server_name,
-                        'tool': tool
-                    }
+            current = self.available_tools.get(server_name) or {}
+            # An empty sweep must not erase a user's catalogue promoted while it ran.
+            if tool_data.get("tools") or not current.get("user_scoped"):
+                self.available_tools[server_name] = tool_data
+                # No await between drop and re-add, so no turn or index rebuild sees the gap.
+                self._drop_server_tool_index_entries(server_name)
+                if hasattr(self, "_tool_index"):
+                    for tool in tool_data.get('tools', []):
+                        full_name = f"{server_name}_{tool.name}"
+                        self._tool_index[full_name] = {
+                            'server': server_name,
+                            'tool': tool
+                        }
 
             # Discover prompts
             prompt_data = await self._discover_prompts_for_server(server_name, client)
