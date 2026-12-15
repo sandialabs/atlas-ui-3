@@ -1,6 +1,6 @@
 # MCP Server Configuration
 
-Last updated: 2026-11-25
+Last updated: 2026-12-13
 
 The `mcp.json` file defines the MCP (Model Context Protocol) servers that the application can connect to. These servers provide the tools and capabilities available to the LLM.
 
@@ -98,6 +98,22 @@ After editing `config/mcp.json`, you do **not** need to restart the backend. Adm
 - Use `GET /admin/mcp/status` to see which servers are connected or failing.
 - Use `POST /admin/mcp/reconnect` (plus the auto-reconnect feature flag) to retry failed servers with exponential backoff.
 - Use `POST /admin/mcp/refresh` with `{"server_name": "<name>"}` to refresh just one server (re-read its config, reconnect, re-discover its tools) without disturbing every other server's connections. The admin panel's server chips each carry a refresh button for this.
+
+## Tools With an Unusable Input Schema
+
+An LLM provider that validates function schemas rejects a whole request when one of its functions has parameters that are not an object schema, so one such tool fails every turn that selects it (issue #727). Atlas therefore leaves a tool out of the inventory when discovery finds that its `inputSchema` cannot describe an object of arguments. Each of these is checked on its own, and a key that is absent or `null` is not judged:
+
+- `type` is set and does not name `object` (for example `{"type": "string"}`),
+- `properties` is set and is not an object (for example a list), or
+- `required` is set and is not a list of names.
+
+The server's other tools are unaffected. Each skipped tool is logged at WARNING with its server and the reason:
+
+```
+Skipping tool 'lookup' from MCP server 'docs': inputSchema type is 'string', not 'object'. The tool is left out of the inventory until the server advertises a usable schema for it.
+```
+
+The tool does not appear in the tool list, and a conversation that had it selected runs without it; the log line is the only place the reason is recorded. Fix the schema on the server and refresh it (`POST /admin/mcp/refresh`) to bring the tool back. Only the top level of the schema is checked, so a provider can still reject a tool for other reasons, such as a missing `type` or a problem inside `properties`. That request fails with the provider's error, which names the tool when the provider's message does and otherwise lists the tools that were in the request.
 
 ## MCP Server Authentication
 
