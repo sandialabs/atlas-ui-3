@@ -238,13 +238,14 @@ def build_provider(
 
 
 class DelegationManager:
-    """Caches delegated tokens per (user, audience, scope) and serialises misses."""
+    """Caches delegated tokens per (user, audience, scope); misses are serialised per key."""
 
     def __init__(self, provider: DelegationProvider, min_ttl_seconds: float = 60.0) -> None:
         self.provider = provider
         self.min_ttl_seconds = min_ttl_seconds
         self._cache: Dict[Tuple[str, str, str, str], DelegatedToken] = {}
-        self._lock = asyncio.Lock()
+        # cache key -> [lock, callers holding or waiting for it]; dropped at zero.
+        self._locks: Dict[Tuple[str, str, str, str], list] = {}
         self._pending: Dict[str, set[asyncio.Event]] = {}
 
     async def get_token(self, request: DelegationRequest) -> DelegatedToken:
@@ -259,8 +260,10 @@ class DelegationManager:
         revoked = asyncio.Event()
         pending = self._pending.setdefault(key[0], set())
         pending.add(revoked)
+        slot = self._locks.setdefault(key, [asyncio.Lock(), 0])
+        slot[1] += 1
         try:
-            async with self._lock:
+            async with slot[0]:
                 if revoked.is_set():
                     raise DelegationError("Delegated credentials were revoked during exchange")
                 cached = self._cache.get(key)
@@ -281,6 +284,9 @@ class DelegationManager:
                 )
                 return token
         finally:
+            slot[1] -= 1
+            if slot[1] == 0:
+                self._locks.pop(key, None)
             pending.discard(revoked)
             if not pending:
                 self._pending.pop(key[0], None)
