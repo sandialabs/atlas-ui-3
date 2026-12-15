@@ -9,7 +9,7 @@ type: application
 version: 0.1.0
 # The ATLAS release this chart was written against (atlas/version.py).
 # image.tag defaults to this value.
-appVersion: "0.16.0"
+appVersion: "0.17.0"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/sandialabs/atlas-ui-3
 sources:
