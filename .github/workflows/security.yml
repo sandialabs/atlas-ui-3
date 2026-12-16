@@ -4,9 +4,7 @@ on:
   push:
     branches: [ main, develop ]
   pull_request:
-    # The follow-up PRs target the security-audit branch. Include it so the
-    # summary-fixtures job runs on those heads, not only on pull requests to main.
-    branches: [ main, fix/security-audit-reporting-20261107 ]
+    branches: [ main ]
   schedule:
     # Run security checks daily at 2 AM UTC
     - cron: '0 2 * * *'
