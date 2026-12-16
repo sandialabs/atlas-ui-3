@@ -26,6 +26,7 @@ import { usePollingWithBackoff } from '../hooks/usePollingWithBackoff'
 import { saveConversation as saveLocalConv } from '../utils/localConversationDB'
 import { alignTranscript, isLiveOnlyRow } from '../utils/transcriptAlignment'
 import { canvasSeen, createSeenCanvas, isCanvasArtifactMessage, latestCanvasArtifactContent, messagesForRestore, noteCanvasSeen } from '../utils/canvasArtifacts'
+import { canvasDocumentEntries } from '../utils/canvasHistory'
 import { isTerminalRun, liveInvocationCount, reconcileExecution } from '../utils/executionState'
 import { buildPromptInfoByKey, resolvePromptInfo, buildExportConversation, buildPersistedMessage, isReplayPlaceholder, formatToolCallForText, openBlobInNewTab } from '../utils/chatExport'
 import { findServerConfigForMcpKey } from '../utils/mcpKeys'
@@ -36,6 +37,13 @@ import { SEARCH_TOOL, ATLAS_SERVER, migrateToolName } from '../constants/atlasTo
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
+import {
+	enqueueElicitation as enqueueElicitationRequest,
+	settleElicitation as settleElicitationRequest,
+	reconcileElicitations,
+	scopeElicitations,
+	unplacedElicitations,
+} from '../utils/elicitationQueue'
 import { authRecovery, PROBE_OK } from '../utils/authRecovery'
 import { discardReauthSnapshot, hasReauthSnapshot, peekReauthSnapshot, saveReauthSnapshot, serverRecordCoversSnapshot } from '../utils/reauthConversationSnapshot'
 
@@ -292,7 +300,20 @@ export const ChatProvider = ({ children }) => {
 	const [sessionId, setSessionId] = useState(null)
 	const [attachments, setAttachments] = useState(new Set())
 	const [, setPendingFileEvents] = useState(new Map())
-	const [pendingElicitation, setPendingElicitation] = useState(null)
+	// Elicitation requests waiting for an answer, oldest first. One dialog is
+	// shown at a time (the head); see utils/elicitationQueue.js.
+	const [elicitationQueue, setElicitationQueue] = useState([])
+	const elicitationQueueRef = useRef(elicitationQueue)
+	elicitationQueueRef.current = elicitationQueue
+	const pendingElicitation = elicitationQueue[0] || null
+	const enqueueElicitation = useCallback(
+		request => setElicitationQueue(queue => enqueueElicitationRequest(queue, request)),
+		[]
+	)
+	const settleElicitation = useCallback(
+		elicitationId => setElicitationQueue(queue => settleElicitationRequest(queue, elicitationId)),
+		[]
+	)
 	const [followUpSuggestions, setFollowUpSuggestions] = useState([])
 
 	// Chat history: 3-state save mode persists across refreshes via localStorage
@@ -818,13 +839,15 @@ export const ChatProvider = ({ children }) => {
 			setCanvasFiles: files.setCanvasFiles,
 			setCurrentCanvasFileIndex: files.setCurrentCanvasFileIndex,
 			setCustomUIContent: files.setCustomUIContent,
+			settleCanvasDocument: files.settleCanvasDocument,
 			setIsCanvasOpen: config.setIsCanvasOpen,
 			setSessionFiles: files.setSessionFiles,
 			getFileType: files.getFileType,
 			triggerFileDownload,
 			addAttachment,
 			resolvePendingFileEvent,
-			setPendingElicitation,
+			enqueueElicitation,
+			settleElicitation,
 			setActiveConversationId: adoptConversationId,
 			streamToken,
 			streamEnd,
@@ -966,6 +989,22 @@ export const ChatProvider = ({ children }) => {
 	settingsRef.current = settings
 	const sendMessageRef = useRef(sendMessage)
 	sendMessageRef.current = sendMessage
+	// Leaving a conversation takes its questions off screen (the server asks
+	// them again when it is reopened). A question tied to no conversation
+	// cannot come back that way, so it is cancelled now: its tool resumes
+	// instead of waiting out the elicitation timeout behind a hidden prompt.
+	const scopeElicitationsTo = useCallback((conversationId) => {
+		for (const request of unplacedElicitations(elicitationQueueRef.current)) {
+			try {
+				sendMessageRef.current?.({
+					type: 'elicitation_response',
+					elicitation_id: request.elicitation_id,
+					action: 'cancel',
+				})
+			} catch { /* best effort: the server times the question out */ }
+		}
+		setElicitationQueue(queue => scopeElicitations(queue, conversationId))
+	}, [])
 	// A toggle that could not be sent (socket down) is retried on reconnect.
 	// The UI already shows the new value; dropping the frame would leave a
 	// run on this replica approving tools the user just turned off. The
@@ -1654,6 +1693,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		const hasBackgroundRun = isRunActive(currentRun) && !currentRun?.connection_bound
 		const mustStopCurrentTurn = isGenerating && !hasBackgroundRun
 		const hasContent = messages.length > 0
+		// The conversation being left; its canvas history is kept for this tab.
+		const leavingConversationId = activeConversationIdRef.current
 		// Snapshot what the view is about to lose. Held
 		// in a ref rather than state: nothing renders from it, and it must not
 		// retrigger the autosave effect.
@@ -1663,8 +1704,12 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// for conversation ... not found"), so a made-up id produces an error
 		// frame and no re-seed while the UI happily shows the transcript back.
 		// With no id we skip the backend round-trip entirely and say so.
+		// The canvas history rides along in memory only (issue #1297): an
+		// unsaved chat has no cache entry to come back to, and files and
+		// custom UI have no stored row. Not part of the shared view snapshot,
+		// which the sign-in round trip writes to storage.
 		const undoSnapshot = (!skipConfirm && hasContent && !mustStopCurrentTurn)
-			? buildViewSnapshotRef.current()
+			? { ...buildViewSnapshotRef.current(), canvasHistory: files.canvasHistory || null }
 			: null
 
 		// A second New Chat supersedes any offer still on screen.
@@ -1706,6 +1751,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// Through the adopt helper so frames from the abandoned conversation
 		// that land before the next render are not routed to the fresh chat.
 		adoptConversationId(null)
+		// A question of the conversation left behind is asked again when it
+		// is reopened; it must not sit over the new chat.
+		scopeElicitationsTo(null)
 		setFollowUpSuggestions([])
 		// A deferred workspace restore queued by a previous load must not
 		// fire into the fresh chat once the workspace list finishes loading.
@@ -1720,6 +1768,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		files.setCanvasContent('')
 		seenCanvasRef.current = createSeenCanvas()
 		files.setCustomUIContent(null)
+		files.switchCanvasConversation?.(leavingConversationId, null, [])
 		files.setSessionFiles({ total_files: 0, files: [], categories: { code: [], image: [], data: [], document: [], other: [] } })
 
 		// Notify backend to create a new session
@@ -1746,6 +1795,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 						if (!restore) return
 						Promise.resolve(restore(undoSnapshot)).then(() => {
 							if (undoSnapshot.canvasContent) files.setCanvasContent(undoSnapshot.canvasContent)
+							// Put the canvas history back exactly as New Chat left it.
+							if (undoSnapshot.canvasHistory) files.restoreCanvasHistory?.(undoSnapshot.canvasHistory)
 						})
 					},
 				},
@@ -1753,7 +1804,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			undoOfferRef.current = { token, toastId }
 		}
 		return true
-	}, [resetMessages, files, sendMessage, isThinking, isSynthesizing, isStreaming, messages.length, agent, streamEnd, runs, activeConversationId, toast, invalidateUndoOffer, adoptConversationId, setConversationTeamPin])
+	}, [resetMessages, files, sendMessage, isThinking, isSynthesizing, isStreaming, messages.length, agent, streamEnd, runs, activeConversationId, toast, invalidateUndoOffer, adoptConversationId, setConversationTeamPin, scopeElicitationsTo])
 
 	// Load a saved conversation from history into the chat view
 	const loadSavedConversation = useCallback(async (conversationData, { origin = 'open' } = {}) => {
@@ -1851,6 +1902,14 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// copy of the document after a reload (issue #1157).
 			const restored = latestCanvasArtifactContent(conversationData.messages)
 			seenCanvasRef.current = createSeenCanvas(conversationData.id, restored)
+			// Every stored canvas document, not only the newest, plus what
+			// this tab kept of the conversation when it last left it (#1297).
+			// Before the panel write below, so that text is already an entry.
+			files.switchCanvasConversation?.(
+				activeConversationIdRef.current,
+				conversationData.id,
+				canvasDocumentEntries(conversationData.messages),
+			)
 			files.setCanvasContent(restored)
 			files.setCustomUIContent(null)
 			files.setSessionFiles({ total_files: 0, files: [], categories: { code: [], image: [], data: [], document: [], other: [] } })
@@ -1862,6 +1921,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// written to history yet, and this reload must not put the older
 			// one back. A document this tab already showed is not news either:
 			// the user may have moved on to a file view since.
+			// Documents saved while the socket was down join the history; ones
+			// it already holds keep their place (issue #1297).
+			files.mergeCanvasDocuments?.(canvasDocumentEntries(conversationData.messages))
 			const restored = latestCanvasArtifactContent(conversationData.messages)
 			if (restored && !canvasSeen(seenCanvasRef.current, conversationData.id, restored)) {
 				noteCanvasSeen(seenCanvasRef.current, conversationData.id, restored, { applied: true })
@@ -1876,6 +1938,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// otherwise the replay is filed as background activity and dropped.
 		activeConversationIdRef.current = conversationData.id
 		setActiveConversationId(conversationData.id)
+		// Questions of another conversation leave the screen; the restore
+		// below has the server send this conversation's own again.
+		scopeElicitationsTo(conversationData.id)
 		setIsWelcomeVisible(false)
 
 		// Load messages into the chat view
@@ -1893,6 +1958,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			)
 			if (reconciled) {
 				loadedMessages = reconciled
+				setElicitationQueue(queue => reconcileElicitations(queue, loadedExecution))
 				executionRevisionRef.current[conversationData.id] = {
 					revision: loadedExecution.revision,
 					run_id: loadedExecution.run_id || null,
@@ -2013,7 +2079,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// callback down -- and re-subscribe everything that depends on it -- on
 		// every streaming frame.
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [resetMessages, files, sendMessage, bulkAdd, restoreWorkspace, invalidateUndoOffer, streamEnd, streamToken, agent.setCurrentAgentStep, agent.setAgentPendingQuestion, runs.getRun, finishJoinedRun, activeComplianceFilter])
+	}, [resetMessages, files, sendMessage, bulkAdd, restoreWorkspace, invalidateUndoOffer, streamEnd, streamToken, agent.setCurrentAgentStep, agent.setAgentPendingQuestion, runs.getRun, finishJoinedRun, activeComplianceFilter, scopeElicitationsTo])
 
 	// A new socket cannot receive the old run's stream. Reuse the reopen path
 	// to replace missed rows and arm the joined view's polling/final refresh --
@@ -2030,6 +2096,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	setCanvasContentRef.current = files.setCanvasContent
 	const canvasContentRef = useRef(files.canvasContent)
 	canvasContentRef.current = files.canvasContent
+	const mergeCanvasDocumentsRef = useRef(files.mergeCanvasDocuments)
+	mergeCanvasDocumentsRef.current = files.mergeCanvasDocuments
 	// `hasConnectedRef` separates the first connection from a reconnect:
 	// `wasConnectedRef` alone starts `false`, so a conversation opened before
 	// the first connect would be treated as a reconnect and reloaded at once.
@@ -2409,6 +2477,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 				mapMessages(() => reconciled)
 				viewMessages = reconciled
 			}
+			// A question answered in another tab never settles here by frame.
+			setElicitationQueue(queue => reconcileElicitations(queue, execution))
 			executionRevisionRef.current[conversationData.id] = {
 				revision: execution.revision,
 				run_id: execution.run_id || null,
@@ -2426,6 +2496,11 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// than what this tab is showing. An empty panel still takes the
 		// stored document. A document this tab already showed is left alone,
 		// so a file view that cleared the panel is not replaced by it.
+		// Every stored document the joined tab has not seen joins the canvas
+		// history; one it already holds is left alone (issue #1297). An
+		// in-flight snapshot is behind the live stream, so what it adds is
+		// filed as older and does not take the view from newer live output.
+		mergeCanvasDocumentsRef.current?.(canvasDocumentEntries(conversationData.messages), { older: stillInFlight })
 		const restoredCanvas = latestCanvasArtifactContent(conversationData.messages)
 		const panelNow = canvasContentRef.current || ''
 		if (restoredCanvas && restoredCanvas !== panelNow && !canvasSeen(seenCanvasRef.current, conversationData.id, restoredCanvas) && !(stillInFlight && panelNow)) {
@@ -3355,6 +3430,12 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		currentCanvasFileIndex: files.currentCanvasFileIndex,
 		setCurrentCanvasFileIndex: files.setCurrentCanvasFileIndex,
 		customUIContent: files.customUIContent,
+		// Conversation-wide canvas history (issue #1297).
+		canvasHistory: files.canvasHistory,
+		selectCanvasEntry: files.selectCanvasEntry,
+		stepCanvasEntry: files.stepCanvasEntry,
+		followLatestCanvas: files.followLatestCanvas,
+		setCanvasEntryFileIndex: files.setCanvasEntryFileIndex,
 		setCustomUIContent: files.setCustomUIContent,
 		sessionFiles: files.sessionFiles,
 		downloadFile,
@@ -3374,7 +3455,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		sendMessage,
 		sendApprovalResponse: sendMessage,
 		pendingElicitation,
-		setPendingElicitation,
+		settleElicitation,
 		refreshConfig: config.refreshConfig,
 		configReady: config.configReady,
 		saveMode,

@@ -1,0 +1,25 @@
+{
+  "version": "2.0",
+  "description": "Example data classification levels. Used when FEATURE_COMPLIANCE_LEVELS_ENABLED=true. Models, MCP servers and RAG sources declare allowed_data_classifications from these names.",
+  "levels": [
+    {
+      "name": "Public",
+      "description": "Information approved for public release.",
+      "aliases": [],
+      "allowed_with": ["Public"]
+    },
+    {
+      "name": "Internal",
+      "description": "Information for internal use only.",
+      "aliases": [],
+      "allowed_with": ["Internal"]
+    },
+    {
+      "name": "Restricted",
+      "description": "Sensitive information that requires explicit access controls.",
+      "aliases": [],
+      "allowed_with": ["Restricted"]
+    }
+  ],
+  "mode": "explicit_allowlist"
+}

@@ -1,6 +1,6 @@
 # OIDC Login, Confidential-Client Authentication, and Delegated Credentials
 
-Last updated: 2026-12-04
+Last updated: 2026-12-09
 
 Atlas can authenticate users itself as an OpenID Connect relying party, instead
 of trusting an identity header set by a reverse proxy. This is an **opt-in
@@ -92,8 +92,9 @@ and MCP servers never see them.
 | --- | --- |
 | `GET /auth/oidc/login` | Start the flow. Optional `?next=/path` returns the user to a same-site path afterwards. |
 | `GET /auth/oidc/callback` | Complete the flow and establish the session. |
-| `GET /auth/oidc/logout` | Drop the Atlas session, and the IdP session where the provider advertises `end_session_endpoint`. |
-| `GET /api/auth/oidc/status` | Whether OIDC is enabled and whether this browser is logged in. Never returns token material. |
+| `GET /auth/oidc/logout` | A *Sign out?* confirmation page. Changes nothing. |
+| `POST /auth/oidc/logout` | Drop the Atlas session, and the IdP session where the provider advertises `end_session_endpoint`. Requires the session's CSRF token (form field `csrf_token`, or header `X-CSRF-Token`). |
+| `GET /api/auth/oidc/status` | Whether OIDC is enabled and whether this browser is logged in, plus `logout_csrf_token` for a same-origin script that signs out. Never returns token material. |
 | `DELETE /api/auth/oidc/delegated-tokens` | Discard the current user's cached delegated credentials. |
 
 ### Configuration
@@ -146,12 +147,120 @@ header-based auth rather than starting a half-configured login flow. In
 OIDC-only mode (`FEATURE_HEADER_AUTH_ENABLED=false`) there is nothing to fall
 back to, so startup fails instead.
 
+### Running more than one replica
+
+Each login is a server-side session: the browser's cookie holds only an opaque
+session id, signed with `OIDC_SESSION_SECRET`. Where that session lives decides
+whether more than one Atlas replica can serve it (issue #1292):
+
+```bash
+SESSION_REPOSITORY_TYPE=redis      # the shared Redis pool (see session-store.md)
+REDIS_URL=rediss://user:pass@redis.example.gov:6380/0
+OIDC_SESSION_STORE=auto            # auto | redis | memory
+OIDC_SESSION_ENCRYPTION_KEY=       # optional; see "Encryption" below
+```
+
+| `OIDC_SESSION_STORE` | Behavior |
+| --- | --- |
+| `auto` (default) | Shared through Redis when `SESSION_REPOSITORY_TYPE=redis`, otherwise in-process. |
+| `redis` | Shared through Redis. Startup fails if the Redis pool is not configured, so a deployment that needs shared sessions can never boot into per-replica ones. |
+| `memory` | In-process. Correct for exactly one replica (and one uvicorn worker); a restart signs every user in again silently. |
+
+Requirements for a multi-replica deployment:
+
+- **Shared store.** `SESSION_REPOSITORY_TYPE=redis` and `REDIS_URL` on every
+  replica, with `OIDC_SESSION_STORE` left at `auto` or set to `redis`.
+- **Identical secrets.** `OIDC_SESSION_SECRET` (and
+  `OIDC_SESSION_ENCRYPTION_KEY`, if set) must be byte-for-byte the same on every
+  replica: the secret verifies the cookie and names the stored sessions, the key
+  decrypts them. Distribute them from one Secret.
+- **One public callback.** `OIDC_REDIRECT_URI` is the load balancer's URL, the
+  same on every replica, and registered once at the IdP. The callback may land
+  on any replica; it does not have to be the one that started the login.
+- **No sticky sessions.** Not required, and not relied upon: login, callback,
+  API calls, WebSocket handshakes and logout may each reach a different
+  replica.
+
+What is shared, and how:
+
+- **Sessions.** Every replica can authenticate every session. Restarting or
+  replacing a replica signs nobody out. Sessions expire in Redis at
+  `OIDC_SESSION_MAX_AGE_SECONDS`, and one user holds at most 25 live sessions
+  (a newer login ends the oldest), so repeated logins cannot grow Redis
+  without bound.
+- **Refresh.** One replica at a time refreshes a session's access token, under
+  a lock held in Redis. Others keep using the still-valid token or wait briefly
+  for the new one, so a provider that rotates refresh tokens never sees the
+  same refresh token twice. Updates are compare-and-set, and an `invalid_grant`
+  for a refresh token that another replica had already rotated does not end
+  the session. The post-failure cooldown is shared too.
+- **Logout and revocation.** Logout on any replica deletes the shared session,
+  so the cookie stops working everywhere at once, and open chat sockets on
+  other replicas close with 4401 on their next message. Delegated credentials
+  are cached per replica; logout (and `DELETE /api/auth/oidc/delegated-tokens`)
+  writes a new per-user revocation generation (a random value, so it can never
+  repeat) that every replica checks before it next uses or mints a delegated
+  credential for that user, and again after a token exchange, so an exchange
+  in flight on another replica during the logout is discarded.
+
+**Encryption.** Stored sessions are encrypted with Fernet (AES-128-CBC with an
+HMAC-SHA256 tag). Redis keys name sessions and users by an HMAC-SHA256 of the
+session id and user id, so neither the cookie's session id, nor the user's
+email, nor any token is readable in Redis, its backups or its memory. By
+default the key is derived (HKDF-SHA256) from `OIDC_SESSION_SECRET` under a
+label of its own. Set `OIDC_SESSION_ENCRYPTION_KEY` to use a separate key: a
+comma-separated list of Fernet keys or long random strings (at least 32
+random bytes; a guessable passphrase is not stretched like a password), the
+first of which encrypts and all of which decrypt. To rotate it, put the new key first, keep
+the old one listed for `OIDC_SESSION_MAX_AGE_SECONDS`, then remove it.
+Rotating `OIDC_SESSION_SECRET` itself signs everyone out.
+
+**Fail closed.** When Redis cannot be reached, or a stored session does not
+decrypt (replicas with different secrets or keys), a request carrying a login
+cookie is refused with `503` and `Retry-After` -- not authenticated, not
+answered with 401, and not redirected to the IdP -- and the cookie is kept, so
+the same session works again as soon as the store answers. A page load gets a
+small self-contained page that reloads itself every 10 seconds (against
+Atlas, never the IdP); API calls get JSON. A stored record that is incomplete
+or malformed is treated the same way, never as "signed out". WebSocket
+handshakes and open sockets close with code 1013 ("try again later"), which
+the chat UI treats as a dropped connection and retries with backoff, not as a
+sign-out. The log line is `[AUTH] OIDC session store unavailable`.
+
+Logout ends the session and replaces the revocation generation in one atomic
+Redis step, so a delegated-token exchange on another replica can never see
+the logout while the session still exists. Logout is a `POST` that must
+carry a per-session CSRF token. The token is kept in the signed session
+cookie, so any replica can check it. A link, image or form on another site,
+including a sibling subdomain, cannot sign a user out, and neither can a
+request without Fetch Metadata headers. Opening `/auth/oidc/logout` shows a
+confirmation form. A session record that exists but cannot be read
+(incomplete, malformed, or not decryptable) still fails authentication closed,
+but logout deletes it and revokes the owner it names. Logout fails closed the
+other way: if the shared session cannot be removed,
+or the other replicas cannot be told to drop the user's delegated
+credentials, the browser keeps its cookie and gets a *Sign-out not completed*
+page (503) with a retry button, instead of a logout that other replicas never
+saw. `DELETE /api/auth/oidc/delegated-tokens` likewise answers 503. Revocation
+markers stay in Redis for at least seven days (or
+`OIDC_SESSION_MAX_AGE_SECONDS`, if longer), longer than delegated credentials
+live, so a replica that is idle through a logout still applies it before any
+delegated credential minted earlier can be reused.
+
+**Sign-in loop guard.** If a browser starts six sign-ins within two minutes
+without completing one (whatever keeps failing after the IdP), the next
+`/auth/oidc/login` answers with a *Sign-in paused* page (HTTP 429) instead of
+redirecting to the IdP again; its **Try signing in again** link starts a fresh
+count. The count lives in the signed cookie, so it holds whichever replica
+serves the browser, and a completed login clears it.
+
 ### Session lifetime and refresh-on-use
 
 With OIDC login enabled, authenticated HTTP requests, WebSocket handshakes, and
 incoming messages on OIDC-authenticated sockets refresh the access token when
 it is expired or within the existing 60-second refresh margin. Concurrent uses
-share a per-session refresh lock, including delegated calls. This is the default
+share a per-session refresh lock, including delegated calls -- held in Redis
+when sessions are shared, so it spans every replica. This is the default
 behavior, with no separate setting or background refresh task: a request needing
 refresh waits for the IdP. Static files and unauthenticated health checks do not
 refresh sessions.
@@ -181,7 +290,8 @@ cooldown (10 seconds), so an outage does not make every queued request wait
 behind its own serialized refresh timeout; an access token that has not
 actually expired yet keeps working during the cooldown. Refresh bookkeeping
 (cooldowns and per-session locks) is dropped whenever the session leaves the
-store. Configure the IdP to issue refresh tokens and report access-token expiry.
+store; with a shared store both are shared, so a cooldown started by one
+replica applies on all of them. Configure the IdP to issue refresh tokens and report access-token expiry.
 Without a refresh token or known expiry, Atlas cannot track the IdP session this
 way; the Atlas maximum age remains the limit. Refresh does not extend
 `OIDC_SESSION_MAX_AGE_SECONDS`.
@@ -332,7 +442,7 @@ A tool call never fails with a delegation stack trace.
   session skips the `PROXY_SECRET` gate. That gate exists to stop a caller who
   reaches the backend directly from spoofing an identity *header*; an Atlas
   session cannot be spoofed that way, since the cookie is signed and its id only
-  resolves against this process's session store. This is what lets OIDC mode run
+  resolves against Atlas's own session store. This is what lets OIDC mode run
   with no reverse proxy at all. Requests with no session still face the gate
   unchanged.
 - **The session cookie.** It is the login credential, so it carries `Secure`
@@ -341,8 +451,9 @@ A tool call never fails with a delegation stack trace.
   http listener -- an http-to-https redirect, typically -- would leak the cookie
   in plaintext before the redirect fires.
 - **Token lifetime.** The IdP's access token usually expires long before the
-  Atlas session does, so it is refreshed on demand, in-process, with one
-  in-flight refresh per session. The refresh token never leaves the server.
+  Atlas session does, so it is refreshed on demand, with one in-flight refresh
+  per session across all replicas. The refresh token never leaves Atlas's
+  server-side store and is never returned by any API.
 - **Revoking delegated credentials.** Logout and
   `DELETE /api/auth/oidc/delegated-tokens` clear all three places a delegated
   credential is held: the delegation cache, the encrypted token store, and any
@@ -350,10 +461,16 @@ A tool call never fails with a delegation stack trace.
   left alone. Session termination on `invalid_grant` uses the same cleanup.
   Pending delegated-token exchanges are invalidated too, so a late IdP response
   cannot restore a credential after revocation.
-- **Sessions are per-process.** The session store is in memory, so a restart or
-  a second uvicorn worker forces a fresh (silent) IdP round trip rather than
-  putting long-lived credentials into shared storage. Run a single worker, or
-  use the trusted-header mode behind a proxy that holds the session.
+- **Session storage.** With one replica, sessions stay in process memory; a
+  restart forces a fresh (silent) IdP round trip. With shared sessions they
+  are stored in Redis encrypted, under HMAC-derived key names (see
+  [Running more than one replica](#running-more-than-one-replica)). Restrict
+  Redis access as you would any credential store anyway: a reader cannot use
+  the encrypted sessions, but a writer could delete them (signing users out).
+  Token material is never written to logs, never returned by
+  `/api/auth/oidc/status` (it reports only `has_refresh_token`), and never
+  reaches agents, tools or MCP servers, which only ever receive delegated,
+  audience-bound tokens.
 - **WebSockets.** The chat socket honours the same login session, so no separate
   token is needed for the socket.
 - **Open redirect.** The `?next=` parameter is constrained to a same-site
@@ -368,9 +485,13 @@ A tool call never fails with a delegation stack trace.
 | --- | --- |
 | `/auth/oidc/login` returns 404 | `FEATURE_OIDC_AUTH_ENABLED` is false, or startup disabled it -- check the log for the reason. |
 | Redirect to `/?oidc_error=discovery_failed` | The issuer's discovery document is unreachable, its `issuer` claim does not match, `OIDC_ISSUER` is malformed or not `https://`, or the document advertises a non-`https://` endpoint under an `https://` issuer (check that the proxy in front of the IdP forwards `X-Forwarded-Proto`). The server log names the field and host. |
-| Redirect to `/?oidc_error=invalid_state` | The session cookie was lost between login and callback (secret changed, or the process restarted). Before issue #1266, an unauthenticated stylesheet or script request could also start a second login that overwrote the first one's state; sub-resources now get a 401 instead. |
+| Redirect to `/?oidc_error=invalid_state` | The session cookie was lost between login and callback, or could not be verified: `OIDC_SESSION_SECRET` changed, or differs between the replica that started the login and the one that received the callback. Before issue #1266, an unauthenticated stylesheet or script request could also start a second login that overwrote the first one's state; sub-resources now get a 401 instead. |
 | Tab left open overnight shows *Your session expired. Sign in again* | The automatic sign-in redirect already ran and no probe has succeeded since, so the tab is still unauthenticated and the page waits for the user instead of looping. Search the log for `[AUTH]` lines, and see [Session expiry and connection recovery](authentication.md#session-expiry-and-connection-recovery). |
 | Redirect to `/?oidc_error=token_exchange_failed` | Client authentication was rejected, or the ID token failed validation. Check the redirect URI is registered exactly. |
 | Redirect to `/?oidc_error=misconfigured` | Client credentials could not be built -- e.g. `private_key_jwt` with an unreadable key file. |
 | LiteLLM picker: `Your sign-in session has no token to present to LiteLLM gateway ...` after hours idle | The session's refresh failed. Use the **Sign in again** link, then search the log for `Could not refresh the OIDC access token`; an `invalid_grant` ended the session, anything else carries the IdP's `error_codes` (AADSTS numbers on Entra) and trace/correlation IDs to look up in the Entra sign-in logs. |
+| Requests fail with `503 Authentication service temporarily unavailable`; chat sockets close with 1013 | The shared OIDC session store (Redis) is unreachable, or a stored session does not decrypt. Check Redis health (`/api/health`, `/admin/coordination/metrics`) and that `OIDC_SESSION_SECRET` / `OIDC_SESSION_ENCRYPTION_KEY` are identical on every replica; the log says `[AUTH] OIDC session store unavailable` or `could not be decrypted`. Sessions resume on their own once the store answers. |
+| *Sign-in paused* page (HTTP 429) | Six sign-ins in two minutes did not complete. Check the log for the callback error (`oidc_error=...`) behind it, then use **Try signing in again**. |
+| Redirect to `/?oidc_error=session_store_unavailable` | The login succeeded at the IdP but could not be saved because the shared session store was unreachable. |
+| Login works, then the next request returns to sign-in (multiple replicas) | Sessions are not shared: `OIDC_SESSION_STORE` resolved to `memory` (no `SESSION_REPOSITORY_TYPE=redis`), or `OIDC_SESSION_SECRET` differs between replicas. The startup log says which store is in use. |
 | MCP server shows as unauthenticated | Delegation disabled, no OIDC session for that user, or the exchange was refused by the IdP. |

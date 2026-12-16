@@ -117,7 +117,8 @@ requirement only: Dependabot cannot add a `changes/` file, and a direct
    deleted. This file work lives in
    [`scripts/changelog_fragments.py`](../../scripts/changelog_fragments.py),
    which the PR validation script exercises directly.
-3. **Bumps the version.** `atlas/version.py`, `pyproject.toml`, and a
+3. **Bumps the version.** `atlas/version.py`, `pyproject.toml`, the Helm
+   chart's `appVersion` in `deploy/helm/Chart.yaml` (its default image tag), and a
    reshaped `CHANGELOG.md` (`## [Unreleased]` becomes
    `## [X.Y.Z] - YYYY-MM-DD` with a fresh empty `[Unreleased]` above it),
    plus a refreshed `uv.lock`. This lives in

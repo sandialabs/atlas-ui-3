@@ -42,6 +42,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.user_identity import normalize_user_email
+from atlas.modules.mcp_tools.mcp_discovery import usable_tools
 
 logger = logging.getLogger(__name__)
 
@@ -225,10 +226,6 @@ class UserDiscoveryMixin:
                 "tools": [],
                 "config": self.servers_config.get(server_name, {}),
             }
-            # An empty catalogue has no tools to describe, so leaving the
-            # departed owner's taskSupport verdicts behind would let them
-            # decide for whatever is discovered next.
-            self._apply_task_support_metadata(server_name, [])
             if rebuild_index:
                 self._rebuild_tool_index()
             logger.info(
@@ -242,10 +239,6 @@ class UserDiscoveryMixin:
         heir_tools = self._merged_owner_tools(
             server_name, survivors, heir, self._live_user_tools(server_name, heir)
         )
-        # The sweep entries still describe the departing owner's tool set, so a
-        # tool the heir exposes without taskSupport would otherwise inherit the
-        # other catalogue's verdict.
-        self._apply_task_support_metadata(server_name, heir_tools)
         self.available_tools[server_name] = {
             "tools": heir_tools,
             "config": self.servers_config.get(server_name, {}),
@@ -403,7 +396,18 @@ class UserDiscoveryMixin:
         # conversation_id is deliberately None: discovery is not part of any
         # conversation, and borrowing a conversation's client would perturb
         # the persistent session the session manager holds for it.
-        client = await self._get_user_client(server_name, user_email, None)
+        from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+        try:
+            client = await self._get_user_client(server_name, user_email, None)
+        except OIDCSessionStoreUnavailable:
+            # Temporary: no cool-down, so discovery retries once the shared
+            # session store answers again.
+            logger.warning(
+                "Per-user tool discovery deferred for '%s': the sign-in store is unavailable",
+                safe_server.replace("\r", "").replace("\n", ""),
+            )
+            return None
         if client is None:
             logger.debug(
                 "Per-user tool discovery skipped for '%s': user holds no token",
@@ -561,7 +565,7 @@ class UserDiscoveryMixin:
             )
             logger.debug("Per-user discovery traceback for %s:", safe_server, exc_info=True)
             return None
-        return list(tools or [])
+        return usable_tools(server_name, tools)
 
     @staticmethod
     async def _open_and_list(client: Any) -> List[Any]:
@@ -586,12 +590,6 @@ class UserDiscoveryMixin:
         have a call routed back to the owning server. A successful anonymous
         sweep always wins: it is the operator-visible catalogue, and one user's
         view must not overwrite it.
-
-        The task-support metadata is applied only once promotion is accepted.
-        Recording it unconditionally would purge the whole server's
-        ``_tool_task_forbidden`` set and rebuild it from a possibly narrower
-        per-user ``tools/list``, flipping tools the anonymous sweep had marked
-        task-forbidden to task-allowed process-wide.
         """
         if self._has_anonymous_catalogue(server_name):
             return
@@ -611,11 +609,6 @@ class UserDiscoveryMixin:
         # them. Who may *read* which tool is a separate question, answered
         # per-user against their own catalogue -- see _may_read_catalogue.
         merged = self._merged_owner_tools(server_name, owners, user_lc, tools)
-        # Swept against the merged set, not this promotion's slice: the helper
-        # purges every (server, *) entry and rebuilds, so sweeping the narrower
-        # list would drop a co-owner's task-forbidden tools and make them
-        # dispatchable process-wide.
-        self._apply_task_support_metadata(server_name, merged)
         self.available_tools[server_name] = {
             "tools": merged,
             "config": self.servers_config.get(server_name, {}),

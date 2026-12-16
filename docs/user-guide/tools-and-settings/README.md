@@ -1,6 +1,6 @@
 # Tools and Settings Panel (issue #836)
 
-Last updated: 2026-12-05
+Last updated: 2026-12-12
 
 The top bar used to carry three separate entry points -- a wrench for tools and
 integrations, a gear for settings, and a sun/moon for the theme. They are now
@@ -20,7 +20,7 @@ picker's tool-support icon -- so the header button no longer reads as
 | Tools & Integrations | The former tools panel: installed MCP servers, tool and prompt selection, marketplace link | `FEATURE_TOOLS_ENABLED` |
 | Data Sources | Data sources available to search | `FEATURE_RAG_ENABLED` |
 | Prompts | Your custom prompt library ([details](../custom-prompts/README.md)) | `FEATURE_CUSTOM_PROMPTS_ENABLED` |
-| General | LLM temperature, agent iterations, tool approval, compact messages, debug, Globus, and the light/dark toggle | always |
+| General | LLM temperature, agent iterations, tool approval, compact messages, debug, Globus, and the theme gallery | always |
 | User Info | Reserved stub (issue #595) | always |
 | Admin | The most-used admin controls, plus a link to the full dashboard | user is in an admin group |
 
@@ -33,12 +33,82 @@ Tool selections are still staged: change what is enabled, then **Save and Close*
 Switching tabs keeps pending selections, and closing the panel with unsaved
 selections still raises the save/discard prompt.
 
+## Saving and closing
+
+Every tab ends the same way: one button at the bottom that takes you out of the
+panel (issue #1309).
+
+| Tab | Footer button | What it does |
+| --- | ------------- | ------------ |
+| Tools & Integrations | **Save and Close** (and **Discard Changes**) | Saves the staged selections and closes the panel |
+| General | **Save and Close** (and **Cancel**, **Reset to Defaults**) | Saves the temperature, agent iterations, debug and helper-text settings and closes the panel. **Cancel** throws the unsaved General changes away and closes |
+| Prompts | **Done**; the prompt editor has **Save** and **Save and Close** | **Save** stores the prompt and keeps you in the library, so you can write several in a row. **Save and Close** stores it and closes the panel |
+| Data Sources | **Done** | Closes the panel. Source changes apply as you make them, so there is nothing to save |
+| User Info | **Done** | Closes the panel |
+| Admin | **Done** | Closes the panel. Admin configuration is saved inside each card's editor (**Save** keeps the editor open, **Done** saves and closes it) |
+
+Switches that already apply immediately -- the theme, **Auto-Approve Tool
+Calls**, **Compact Tool Messages**, **Reduce helper text**, debug mode, and the
+audio buttons -- do not wait for **Save and Close**.
+
+Unsaved work on *another* tab is never dropped silently. Save and Close, Done,
+the X, Escape, and clicking outside the panel all check every tab first and
+switch to the one that still has changes:
+
+- an unfinished prompt in the editor asks whether to discard it;
+- unsaved **General** settings ask whether to save or discard them;
+- staged tool selections ask whether to save or discard them.
+
+Choosing **Cancel** in any of these prompts keeps the panel open with your
+changes intact. If a save fails -- for example, the server rejects a prompt or
+an admin configuration -- the panel and the editor stay open and the error is
+shown, so nothing you typed is lost.
+
 ## Light and dark mode
 
 The theme toggle moved off the top bar into **General → Appearance**. The
-choice is still saved per browser.
+choice is still saved per browser. The Light/Dark shortcut replaces a selected
+retro preset with the opposite classic Light or Dark theme; it does not keep
+the retro preset and only change its base mode.
 
 ![General tab with the Appearance toggle](screenshots/836-03-general-tab.png)
+
+## Theme gallery
+
+When your administrator has turned retro themes on, **General** also shows a
+**Theme gallery** below Appearance with the 53 Retro Design System themes plus
+the classic Light and Dark. Picking a theme applies it immediately and it is
+saved per browser.
+
+- **Find a theme** searches names, eras, and tags (for example `windows`,
+  `terminal`, or `1995`). **Design category** narrows the list to one era.
+- **Favorite current theme** stars the theme you are using; **Remove current
+  from favorites** un-stars it. Favorites are saved per browser.
+- **Favorites only (N)** limits the gallery to your starred themes.
+- When a search, category, or the favorites filter hides the theme you are
+  using, a **Show selected theme** button appears. It clears the filters and
+  moves keyboard focus to that theme's radio button. **Clear theme filter**
+  resets the search, category, and favorites filter without moving focus.
+- **Showing X of Y themes** under the filters is announced to screen readers
+  as the list changes.
+
+Every theme keeps message, tool, approval, and log text at WCAG AA contrast
+(4.5:1), and classification and security badges look the same in every theme.
+
+### When the gallery is missing
+
+Retro themes are controlled by two administrator flags (see
+[Configuration](../../admin/configuration.md#retro-themes)):
+
+- `VITE_FEATURE_RETRO_THEMES` (build time, default on) decides whether the
+  catalog is compiled into the app at all.
+- `FEATURE_RETRO_THEMES_ENABLED` (run time, default off) decides whether it is
+  offered.
+
+When either is off, General shows only the Light/Dark toggle. If you had picked
+a retro theme earlier, Atlas shows its base Light or Dark mode instead, from the
+first paint, and keeps your choice: it comes back if the administrator turns
+the themes on again.
 
 ## Agent mode
 
@@ -120,7 +190,11 @@ composer and shortens the switch to **Auto: On/Off**. The feedback button
 floats above the composer instead of taking a column beside it, and hides
 while you type; a phone or tablet held in landscape (a short touch screen)
 places it the same way, so the message box keeps the full width there too. The
-layout follows the on-screen keyboard.
+layout follows the on-screen keyboard. On narrow touch screens, the chat
+also follows the visible viewport if the browser pans when the message box
+takes focus. Floating notifications and dialogs follow the same visible area. The
+panels above the composer remain scrollable, and the message
+box leaves room for the transcript.
 
 **General → Max Agent Iterations** bounds how many tool steps one agent turn
 may take. The slider's upper end is the ceiling your ATLAS administrator

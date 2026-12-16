@@ -73,7 +73,7 @@ jobs:
 
       - name: Install uv
         # Pinned to a commit SHA so the install step is immutable.
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Compute release metadata
         id: meta
@@ -211,7 +211,7 @@ jobs:
           git config user.name "atlas-release-bot"
           git config user.email "atlas-release-bot@users.noreply.github.com"
           # `changes` stages the deletions of the fragments composed above.
-          git add atlas/version.py pyproject.toml uv.lock CHANGELOG.md changes
+          git add atlas/version.py pyproject.toml uv.lock deploy/helm/Chart.yaml CHANGELOG.md changes
           git commit -m "chore(release): cut ${YEAR_MONTH} at v${NEW_VERSION}"
 
       - name: Push release branch

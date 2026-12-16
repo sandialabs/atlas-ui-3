@@ -37,13 +37,21 @@ vi.mock('react-router-dom', async () => {
   return { ...actual, useNavigate: () => mockNavigate }
 })
 
+// "save draft and close" mimics PromptManager after a successful save: it
+// calls onSaveAndClose in the same tick, before the parent's copy of the dirty
+// flag has caught up -- the race the save-and-close path must tolerate.
 vi.mock('../components/PromptManager', () => ({
-  default: ({ onDirtyChange }) => (
+  default: ({ onDirtyChange, onSaveAndClose }) => (
     <div>
       prompt manager
       <button onClick={() => onDirtyChange?.(true)}>start draft</button>
+      <button onClick={() => onSaveAndClose?.()}>save draft and close</button>
     </div>
   )
+}))
+
+vi.mock('../components/DataSourcesSelector', () => ({
+  default: () => <div>data sources selector</div>,
 }))
 
 const testTools = [{
@@ -386,5 +394,289 @@ describe('prompt draft close guard', () => {
 
     expect(onClose).not.toHaveBeenCalled()
     expect(screen.queryByRole('dialog', { name: /Unsaved Prompt/ })).not.toBeInTheDocument()
+  })
+})
+
+/**
+ * Save and Close behaves the same from every tab (issue #1309): the tab's
+ * changes are committed, the whole panel closes, and unsaved work on any
+ * *other* tab still raises its guard instead of being silently dropped.
+ */
+describe('Save and Close from every tab', () => {
+  let rectsSpy
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    localStorage.clear()
+    global.fetch = vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }))
+    rectsSpy = vi.spyOn(Element.prototype, 'getClientRects').mockReturnValue([{}])
+  })
+
+  afterEach(() => {
+    rectsSpy.mockRestore()
+  })
+
+  const editTemperature = (value = '0.9') => {
+    const [temperature] = screen.getAllByRole('slider')
+    fireEvent.change(temperature, { target: { value } })
+  }
+
+  const answer = (dialogName, buttonName) => {
+    fireEvent.click(within(screen.getByRole('dialog', { name: dialogName }))
+      .getByRole('button', { name: buttonName }))
+  }
+
+  describe('General tab', () => {
+    it('offers Save and Close in place of a commit-and-stay Save', () => {
+      renderPanel({ initialTab: 'general' })
+
+      expect(screen.getByRole('button', { name: 'Save and Close' })).toBeEnabled()
+      expect(screen.queryByRole('button', { name: 'Save Changes' })).not.toBeInTheDocument()
+    })
+
+    it('saves the draft and closes the panel', () => {
+      const onClose = vi.fn()
+      const updateSettings = vi.fn()
+      renderPanel({ onClose, initialTab: 'general' }, { updateSettings })
+
+      editTemperature()
+      fireEvent.click(screen.getByRole('button', { name: 'Save and Close' }))
+
+      expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ llmTemperature: 0.9 }))
+      expect(onClose).toHaveBeenCalledTimes(1)
+      expect(screen.queryByRole('dialog', { name: /Unsaved/ })).not.toBeInTheDocument()
+    })
+
+    it('closes from a clean General tab too, without writing the untouched draft', () => {
+      const onClose = vi.fn()
+      const updateSettings = vi.fn()
+      renderPanel({ onClose, initialTab: 'general' }, { updateSettings })
+
+      fireEvent.click(screen.getByRole('button', { name: 'Save and Close' }))
+
+      expect(onClose).toHaveBeenCalledTimes(1)
+      // The draft may be older than a change another browser tab saved.
+      expect(updateSettings).not.toHaveBeenCalled()
+    })
+
+    it('still asks about staged tool selections before closing', () => {
+      const onClose = vi.fn()
+      const updateSettings = vi.fn()
+      renderPanel({ onClose }, { updateSettings })
+
+      fireEvent.click(screen.getByRole('button', { name: 'fetch' }))
+      fireEvent.click(screen.getByRole('tab', { name: /General/ }))
+      editTemperature()
+      fireEvent.click(screen.getByRole('button', { name: 'Save and Close' }))
+
+      // General is saved, but the staged tool selection is not dropped.
+      expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ llmTemperature: 0.9 }))
+      expect(screen.getByRole('dialog', { name: /Unsaved Changes/ })).toBeInTheDocument()
+      expect(screen.getByRole('tab', { name: /Tools & Integrations/ })).toHaveAttribute('aria-selected', 'true')
+      expect(onClose).not.toHaveBeenCalled()
+
+      answer(/Unsaved Changes/, /Discard Changes/)
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+
+    it('still asks about an unfinished prompt before closing', () => {
+      const onClose = vi.fn()
+      renderPanel({ onClose, initialTab: 'prompts' })
+
+      fireEvent.click(screen.getByRole('button', { name: 'start draft' }))
+      fireEvent.click(screen.getByRole('tab', { name: /General/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save and Close' }))
+
+      expect(screen.getByRole('dialog', { name: /Unsaved Prompt/ })).toBeInTheDocument()
+      expect(onClose).not.toHaveBeenCalled()
+
+      // Keeping the draft keeps the panel open.
+      answer(/Unsaved Prompt/, /^Cancel$/)
+      expect(onClose).not.toHaveBeenCalled()
+      expect(screen.getByRole('dialog', { name: 'Tools and Settings' })).toBeInTheDocument()
+    })
+
+    it('Cancel discards the General draft without asking about it', () => {
+      const onClose = vi.fn()
+      const updateSettings = vi.fn()
+      renderPanel({ onClose, initialTab: 'general' }, { updateSettings })
+
+      editTemperature()
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+      expect(screen.queryByRole('dialog', { name: /Unsaved Settings/ })).not.toBeInTheDocument()
+      expect(updateSettings).not.toHaveBeenCalled()
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('a General draft is guarded from the other tabs', () => {
+    it('asks about it when the tools tab saves and closes', () => {
+      const onClose = vi.fn()
+      const updateSettings = vi.fn()
+      const addTools = vi.fn()
+      renderPanel({ onClose, initialTab: 'general' }, { updateSettings, addTools })
+
+      editTemperature()
+      fireEvent.click(screen.getByRole('tab', { name: /Tools & Integrations/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'fetch' }))
+      fireEvent.click(screen.getByRole('button', { name: /Save and Close/ }))
+
+      expect(addTools).toHaveBeenCalledWith(['test_server_fetch'])
+      expect(screen.getByRole('dialog', { name: /Unsaved Settings/ })).toBeInTheDocument()
+      expect(screen.getByRole('tab', { name: /General/ })).toHaveAttribute('aria-selected', 'true')
+      expect(onClose).not.toHaveBeenCalled()
+
+      // Saving from the guard writes the draft, then the close goes through --
+      // the tools selections were just saved, so they are not asked about.
+      answer(/Unsaved Settings/, /Save Changes/)
+      expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ llmTemperature: 0.9 }))
+      expect(screen.queryByRole('dialog', { name: /Unsaved Changes/ })).not.toBeInTheDocument()
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+
+    it('reverts the draft when it is discarded from the guard', () => {
+      const onClose = vi.fn()
+      const updateSettings = vi.fn()
+      renderPanel({ onClose, initialTab: 'general' }, { updateSettings })
+
+      editTemperature()
+      fireEvent.click(screen.getByRole('button', { name: /Close tools and settings/ }))
+      answer(/Unsaved Settings/, /Discard Changes/)
+
+      expect(updateSettings).not.toHaveBeenCalled()
+      expect(onClose).toHaveBeenCalledTimes(1)
+      // The panel stays mounted (the mock onClose does not hide it), so the
+      // reverted draft is visible.
+      expect(screen.getAllByRole('slider')[0]).toHaveValue('0.7')
+    })
+
+    it('keeps the panel and the draft when the guard is cancelled', () => {
+      const onClose = vi.fn()
+      renderPanel({ onClose, initialTab: 'general' })
+
+      editTemperature()
+      fireEvent.click(screen.getByRole('tab', { name: /Tools & Integrations/ }))
+      fireEvent.click(screen.getByRole('button', { name: /Save and Close/ }))
+      answer(/Unsaved Settings/, /^Cancel$/)
+
+      expect(onClose).not.toHaveBeenCalled()
+      expect(screen.getAllByRole('slider')[0]).toHaveValue('0.9')
+    })
+
+    it('asks about every kind of unsaved work in turn on a plain close', () => {
+      const onClose = vi.fn()
+      renderPanel({ onClose, initialTab: 'prompts' })
+
+      fireEvent.click(screen.getByRole('button', { name: 'start draft' }))
+      fireEvent.click(screen.getByRole('tab', { name: /General/ }))
+      editTemperature()
+      fireEvent.click(screen.getByRole('tab', { name: /Tools & Integrations/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'fetch' }))
+
+      fireEvent.click(screen.getByRole('button', { name: /Close tools and settings/ }))
+      answer(/Unsaved Prompt/, /Discard Changes/)
+      answer(/Unsaved Settings/, /Discard Changes/)
+      expect(onClose).not.toHaveBeenCalled()
+      answer(/Unsaved Changes/, /Discard Changes/)
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('Prompts tab', () => {
+    it('closes after the prompt editor saves, without asking about the saved draft', () => {
+      const onClose = vi.fn()
+      renderPanel({ onClose, initialTab: 'prompts' })
+
+      // The draft flag is still set when the editor reports its save.
+      fireEvent.click(screen.getByRole('button', { name: 'start draft' }))
+      fireEvent.click(screen.getByRole('button', { name: 'save draft and close' }))
+
+      expect(screen.queryByRole('dialog', { name: /Unsaved Prompt/ })).not.toBeInTheDocument()
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+
+    it('still asks about staged tool selections', () => {
+      const onClose = vi.fn()
+      renderPanel({ onClose })
+
+      fireEvent.click(screen.getByRole('button', { name: 'fetch' }))
+      fireEvent.click(screen.getByRole('tab', { name: /Prompts/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'save draft and close' }))
+
+      expect(screen.getByRole('dialog', { name: /Unsaved Changes/ })).toBeInTheDocument()
+      expect(onClose).not.toHaveBeenCalled()
+    })
+
+    it('has a Done button that closes through the prompt-draft guard', () => {
+      const onClose = vi.fn()
+      renderPanel({ onClose, initialTab: 'prompts' })
+
+      fireEvent.click(screen.getByRole('button', { name: 'start draft' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Done' }))
+
+      expect(screen.getByRole('dialog', { name: /Unsaved Prompt/ })).toBeInTheDocument()
+      expect(onClose).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('Tools tab', () => {
+    it('still asks about an unfinished prompt after saving selections', () => {
+      const onClose = vi.fn()
+      const addTools = vi.fn()
+      renderPanel({ onClose, initialTab: 'prompts' }, { addTools })
+
+      fireEvent.click(screen.getByRole('button', { name: 'start draft' }))
+      fireEvent.click(screen.getByRole('tab', { name: /Tools & Integrations/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'fetch' }))
+      fireEvent.click(screen.getByRole('button', { name: /Save and Close/ }))
+
+      expect(addTools).toHaveBeenCalledWith(['test_server_fetch'])
+      expect(screen.getByRole('dialog', { name: /Unsaved Prompt/ })).toBeInTheDocument()
+      expect(onClose).not.toHaveBeenCalled()
+
+      // Discarding the draft finishes the close; the saved selections are not
+      // asked about again.
+      answer(/Unsaved Prompt/, /Discard Changes/)
+      expect(screen.queryByRole('dialog', { name: /Unsaved Changes/ })).not.toBeInTheDocument()
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  // Data Sources apply immediately, User Info has nothing to save, and Admin
+  // saves inside its own config editors: each gets a plain Done, not a save
+  // step that does not exist.
+  describe.each([
+    ['Data Sources', 'dataSources', { features: { tools: true, custom_prompts: true, rag: true } }],
+    ['User Info', 'userInfo', {}],
+    ['Admin', 'admin', { isInAdminGroup: true }],
+  ])('%s tab', (label, tabId, chatOverrides) => {
+    it('offers Done rather than a save button', () => {
+      renderPanel({ initialTab: tabId }, chatOverrides)
+
+      expect(screen.getByRole('tab', { name: new RegExp(label) })).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByRole('button', { name: 'Done' })).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /Save and Close/ })).not.toBeInTheDocument()
+    })
+
+    it('closes from Done when nothing is unsaved', () => {
+      const onClose = vi.fn()
+      renderPanel({ onClose, initialTab: tabId }, chatOverrides)
+
+      fireEvent.click(screen.getByRole('button', { name: 'Done' }))
+      expect(onClose).toHaveBeenCalledTimes(1)
+    })
+
+    it('asks about staged tool selections from Done', () => {
+      const onClose = vi.fn()
+      renderPanel({ onClose }, chatOverrides)
+
+      fireEvent.click(screen.getByRole('button', { name: 'fetch' }))
+      fireEvent.click(screen.getByRole('tab', { name: new RegExp(label) }))
+      fireEvent.click(screen.getByRole('button', { name: 'Done' }))
+
+      expect(screen.getByRole('dialog', { name: /Unsaved Changes/ })).toBeInTheDocument()
+      expect(onClose).not.toHaveBeenCalled()
+    })
   })
 })

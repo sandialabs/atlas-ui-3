@@ -34,7 +34,7 @@ const ContextMenu = ({ x, y, onDelete, onClose }) => {
     <div
       ref={menuRef}
       className="fixed bg-gray-800 border border-gray-600 rounded shadow-lg py-1 z-[100]"
-      style={{ left: x, top: y }}
+      style={{ left: x, top: `calc(${y}px - var(--atlas-fixed-origin-top, 0px))` }}
     >
       <button
         onClick={onDelete}
@@ -587,7 +587,7 @@ const Sidebar = ({ mobileOpen, onMobileClose }) => {
         <div className="flex-1 p-4 text-center text-gray-500 text-sm">
           Chat history is disabled.
           <br />
-          <span className="text-xs text-gray-600 mt-1 block">
+          <span className="text-xs atlas-text-gray-600 mt-1 block">
             Set FEATURE_CHAT_HISTORY_ENABLED=true to enable.
           </span>
         </div>

@@ -1,7 +1,7 @@
 # Keep the builder and runtime Python ABI identical.
 FROM docker.io/library/python:3.14-slim-bookworm@sha256:48b13b003dda20b16f9442b8475aa05fe21bf6579a8c881db92ffb4d8fd20f83 AS python-base
 
-FROM docker.io/library/node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS frontend-build
+FROM docker.io/library/node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS frontend-build
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
 ENV NPM_CONFIG_CACHE=/app/.npm
@@ -15,6 +15,9 @@ ARG VITE_FEATURE_ANIMATED_LOGO="true"
 ENV VITE_FEATURE_ANIMATED_LOGO=${VITE_FEATURE_ANIMATED_LOGO}
 ARG VITE_FEATURE_RAG_CITATIONS="true"
 ENV VITE_FEATURE_RAG_CITATIONS=${VITE_FEATURE_RAG_CITATIONS}
+# Retro Design System themes (#1119); "false" compiles the catalog out.
+ARG VITE_FEATURE_RETRO_THEMES="true"
+ENV VITE_FEATURE_RETRO_THEMES=${VITE_FEATURE_RETRO_THEMES}
 # Optional welcome screen text; empty keeps the built-in default message.
 ARG VITE_WELCOME_MESSAGE=""
 ENV VITE_WELCOME_MESSAGE=${VITE_WELCOME_MESSAGE}
@@ -23,7 +26,7 @@ ARG APP_VERSION="unknown"
 ENV GIT_HASH=${GIT_HASH} APP_VERSION=${APP_VERSION}
 RUN npm run build
 
-FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 FROM python-base AS python-build
 COPY --from=uv /uv /usr/local/bin/uv

@@ -1,0 +1,29 @@
+# OpenShift: restricted-v2 SCC compatible, exposed through a Route, image
+# imported through an ImageStream. Bundled PostgreSQL and Redis (single
+# instance) for an evaluation or small deployment.
+#
+#   helm upgrade --install atlas deploy/helm -n atlas -f deploy/helm/examples/values-openshift.yaml
+
+image:
+  repository: registry.example.com/atlas/atlas-ui-3
+  # tag defaults to the chart appVersion (the current ATLAS release).
+
+# Generate the encryption/signing keys and the bundled database and Redis
+# passwords, kept across upgrades. Only for `helm install/upgrade` against the
+# cluster, never `helm template` or a GitOps render (see values.yaml).
+secrets:
+  generate: true
+
+openshift:
+  enabled: true
+  route:
+    enabled: true
+    host: atlas.apps.cluster.example.com
+  imageStream:
+    enabled: true
+
+env:
+  # Header auth behind an authenticating proxy (for example an oauth-proxy
+  # sidecar or a central SSO gateway) that sets X-User-Email and X-Proxy-Secret.
+  FEATURE_PROXY_SECRET_ENABLED: "true"
+  ADMIN_USERS: "admin@example.com"

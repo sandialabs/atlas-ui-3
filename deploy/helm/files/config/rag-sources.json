@@ -1,0 +1,13 @@
+{
+  "example-rag": {
+    "enabled": false,
+    "type": "http",
+    "display_name": "Example RAG",
+    "description": "External RAG API for document retrieval (ATLAS RAG API v2). Set enabled to true and FEATURE_RAG_ENABLED=true to use it.",
+    "icon": "database",
+    "url": "${ATLAS_RAG_URL}",
+    "bearer_token": "${ATLAS_RAG_BEARER_TOKEN}",
+    "groups": ["users"],
+    "allowed_data_classifications": ["Internal"]
+  }
+}

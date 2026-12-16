@@ -10,6 +10,7 @@ from sqlalchemy.engine import make_url
 
 from atlas.core.dotenv_policy import dotenv_loading_disabled
 from atlas.core.security_config import validate_capability_secret
+from atlas.core.theme_policy import parse_allowed_themes
 
 logger = logging.getLogger(__name__)
 
@@ -496,7 +497,7 @@ class AppSettings(BaseSettings):
     )
     mcp_task_timeout: float = Field(
         default=10.0,
-        description="Seconds to wait synchronously before switching to background task polling",
+        description="Seconds a server-side MCP background task may run before the UI is told the tool call is long-running (capped at half of MCP_CALL_TIMEOUT)",
         validation_alias="MCP_TASK_TIMEOUT"
     )
     mcp_user_client_cache_max_entries: int = Field(
@@ -533,9 +534,22 @@ class AppSettings(BaseSettings):
         validation_alias="MCP_USER_CLIENT_CLOSE_TIMEOUT_SECONDS",
     )
     websocket_keepalive_interval_seconds: int = Field(
-        default=30,
-        description="Interval in seconds for WebSocket ping keepalives; maps to Uvicorn's ws_ping_interval and ws_ping_timeout settings",
+        default=15,
+        gt=0,
+        description=(
+            "Seconds between WebSocket ping keepalives sent by the server; maps "
+            "to Uvicorn's ws_ping_interval"
+        ),
         validation_alias="WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS",
+    )
+    websocket_keepalive_timeout_seconds: int = Field(
+        default=120,
+        gt=0,
+        description=(
+            "Seconds to wait for the client's pong before closing the WebSocket "
+            "as dead; maps to Uvicorn's ws_ping_timeout (issue #1265)"
+        ),
+        validation_alias="WEBSOCKET_KEEPALIVE_TIMEOUT_SECONDS",
     )
 
     # Session storage. The default ("memory") is process-local, so a
@@ -867,6 +881,20 @@ class AppSettings(BaseSettings):
         description="Secret key signing the Atlas session cookie for OIDC login. Must be set to a "
                     "strong random value when FEATURE_OIDC_AUTH_ENABLED=true.",
         validation_alias="OIDC_SESSION_SECRET",
+    )
+    oidc_session_store: str = Field(
+        default="auto",
+        description="Where OIDC login sessions are kept: 'auto' (shared Redis when "
+                    "SESSION_REPOSITORY_TYPE=redis, otherwise in-process), 'redis' (shared; "
+                    "required for more than one replica) or 'memory' (one replica only).",
+        validation_alias="OIDC_SESSION_STORE",
+    )
+    oidc_session_encryption_key: Optional[str] = Field(
+        default=None,
+        description="Comma-separated keys encrypting OIDC sessions in the shared store (Fernet "
+                    "keys or passphrases; the first encrypts, all decrypt). Defaults to a key "
+                    "derived from OIDC_SESSION_SECRET.",
+        validation_alias="OIDC_SESSION_ENCRYPTION_KEY",
     )
     oidc_username_claim: str = Field(
         default="email",
@@ -1251,6 +1279,28 @@ class AppSettings(BaseSettings):
         description="Enable AI-generated follow-up question suggestions after each chat response",
         validation_alias=AliasChoices("FEATURE_FOLLOWUP_SUGGESTIONS_ENABLED"),
     )
+    # Retro Design System theme gallery (issue #1119). Run-time switch; the
+    # catalog must also be in the frontend bundle (VITE_FEATURE_RETRO_THEMES,
+    # build-time, default on). Off hides the gallery and a saved retro theme
+    # falls back to its own Light/Dark base mode.
+    feature_retro_themes_enabled: bool = Field(
+        False,
+        description="Show the 53 Retro Design System themes in Settings (Light/Dark are always available)",
+        validation_alias=AliasChoices("FEATURE_RETRO_THEMES_ENABLED"),
+    )
+    # Presentation policy, not an authorization boundary: it limits what the
+    # gallery offers and what a normal page load applies, but every bundled
+    # retro stylesheet is still served. VITE_FEATURE_RETRO_THEMES=false is the
+    # way to keep the styles out of a deployment entirely.
+    atlas_allowed_themes: str = Field(
+        "light,dark",
+        description="Comma-separated, administrator-permitted theme IDs; Light/Dark are always available",
+        validation_alias=AliasChoices("ATLAS_ALLOWED_THEMES"),
+    )
+
+    @property
+    def allowed_theme_ids(self) -> tuple[str, ...]:
+        return parse_allowed_themes(self.atlas_allowed_themes)
 
     # Speech-to-text and text-to-speech (issue #1251). Each capability talks
     # to its own audio service, configured independently of the chat models

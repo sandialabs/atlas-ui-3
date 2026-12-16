@@ -57,6 +57,13 @@ jobs:
       # host because the hermetic test image has no kubectl.
       run: bash test/k8s_render_checks.sh
 
+    - name: Validate Helm chart
+      # `helm lint --strict` and `helm template` of deploy/helm across the
+      # supported configurations (defaults, examples, external services,
+      # OpenShift, nginx, autoscaling, secrets), plus its render-time guards.
+      # Offline, on the host: the hermetic test image has no helm.
+      run: bash test/helm_render_checks.sh
+
     - name: Build test Docker image
       uses: docker/build-push-action@v7
       with:

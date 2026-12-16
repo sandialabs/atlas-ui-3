@@ -1,0 +1,20 @@
+{{- if .Values.openshift.imageStream.enabled }}
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: {{ include "atlas.fullname" . }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "api") | nindent 4 }}
+spec:
+  lookupPolicy:
+    local: true
+  tags:
+    - name: {{ .Values.image.tag | default .Chart.AppVersion | toString | quote }}
+      from:
+        kind: DockerImage
+        name: {{ include "atlas.imageRef" (dict "image" .Values.image "defaultTag" .Chart.AppVersion) | quote }}
+      importPolicy:
+        scheduled: {{ .Values.openshift.imageStream.scheduled }}
+      referencePolicy:
+        type: Local
+{{- end }}

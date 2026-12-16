@@ -151,6 +151,18 @@ def serve(handler):
     return server
 
 
+def _post_logout(client):
+    """Sign out the way a browser does: read the CSRF token from the
+    confirmation form, then POST it (a GET only shows the form)."""
+    import re as _re
+
+    form = client.get("/auth/oidc/logout")
+    token = _re.search(r'name="csrf_token" value="([^"]+)"', form.text).group(1)
+    return client.post(
+        "/auth/oidc/logout", data={"csrf_token": token}, follow_redirects=False,
+    )
+
+
 def main():
     global ISSUER
     idp = serve(IdPHandler)
@@ -252,7 +264,7 @@ models:
     check("The model was not called", len(MODEL_CALLS) == before, str(MODEL_CALLS[before:]))
 
     print("\n6. After sign-out the delegated model is refused")
-    client.get("/auth/oidc/logout", follow_redirects=False)
+    _post_logout(client)
     before = len(MODEL_CALLS)
     try:
         call("delegated-model")

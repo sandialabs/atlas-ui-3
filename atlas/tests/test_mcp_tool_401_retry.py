@@ -61,8 +61,6 @@ def manager():
         mgr._user_clients = {}
         mgr._user_clients_lock = __import__("asyncio").Lock()
         mgr._session_manager = MCPSessionManager()
-        mgr._server_task_support = {}
-        mgr._tool_task_forbidden = set()
         mgr._task_timeout = 1
         mgr._elicitation_routing = {}
         mgr._default_log_callback = None
@@ -286,6 +284,42 @@ class TestExecuteToolSurfacesAuthRequired:
         assert results[0].success is False
         assert "Authentication required" in results[0].content
         assert results[0].meta_data["auth_required"] is True
+
+
+class TestSessionStoreOutageIsNotAuthRequired:
+    """A shared sign-in store outage is "retry later" on the MCP path, never an
+    auth_required prompt (issue #1292)."""
+
+    @pytest.mark.asyncio
+    async def test_get_user_client_raises_instead_of_returning_none(self, manager):
+        from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+        manager.servers_config = {SERVER: {"auth_type": "delegated", "url": "https://u/mcp"}}
+        with patch(
+            "atlas.core.oidc.mcp_delegation.apply_pending_revocation",
+            AsyncMock(side_effect=OIDCSessionStoreUnavailable("down")),
+        ):
+            with pytest.raises(OIDCSessionStoreUnavailable):
+                await manager._get_user_client(SERVER, USER, CONV)
+
+    @pytest.mark.asyncio
+    async def test_execute_tool_reports_a_retryable_failure(self, manager):
+        from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+        manager.available_tools = {SERVER: [MagicMock(name="my_tool", spec=[])]}
+        manager._tool_index = {"my_tool": {"server": SERVER, "tool": MagicMock(name="tool_obj")}}
+        with patch.object(
+            manager, "call_tool", side_effect=OIDCSessionStoreUnavailable("down"),
+        ):
+            tool_call = MagicMock(id="tc-1", arguments={})
+            tool_call.name = "my_tool"
+            result = await manager.execute_tool(
+                tool_call, context={"user_email": USER, "conversation_id": CONV},
+            )
+        assert result.success is False
+        assert "temporarily unavailable" in result.content
+        assert "retry" in result.content.lower()
+        assert not (result.meta_data or {}).get("auth_required")
 
 
 class TestUnauthorizedErrorDetection:

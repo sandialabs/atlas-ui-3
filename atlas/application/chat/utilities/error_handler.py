@@ -109,6 +109,15 @@ def classify_llm_error(error: Exception) -> Tuple[type, str, str]:
     error_str = str(error)
     error_type_name = type(error).__name__
 
+    # Atlas raises this before any provider call. The model id is the user's
+    # own selection, so it is safe to show and more useful than a generic
+    # service failure.
+    if error_str.startswith("Model ") and error_str.endswith(" not found in configuration"):
+        model_name = error_str[len("Model "):-len(" not found in configuration")]
+        if model_name and all(c.isalnum() or c in "._:-" for c in model_name) and len(model_name) <= 80:
+            user_msg = f"Model {model_name} is not configured. Choose a model from the list."
+            return (ValidationError, user_msg, f"Unknown model: {error_str}")
+
     # Check for rate limiting errors
     if "RateLimitError" in error_type_name or "rate limit" in error_str.lower() or "high traffic" in error_str.lower():
         user_msg = "The LLM service is experiencing high traffic. Please try again in a moment."

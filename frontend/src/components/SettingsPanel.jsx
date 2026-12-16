@@ -15,6 +15,8 @@ import { useFocusTrap } from '../utils/focusTrap'
 import { describeAutoApprove } from '../utils/toolApproval'
 import { FOCUS_RING } from '../utils/focusRing'
 import ToolsSettingsIcon from './ToolsSettingsIcon'
+import ThemePicker from '../themes/ThemePicker'
+import { RetroButton, RetroWindow } from '../themes/RetroControls'
 import AudioSettingsSection from './AudioSettingsSection'
 
 // Every tab this panel can show, in display order. Which ones are actually
@@ -28,6 +30,28 @@ const TABS = [
   { id: 'userInfo', label: 'User Info', icon: UserCircle },
   { id: 'admin', label: 'Admin', icon: Shield },
 ]
+
+// The order close guards ask about unsaved work (issue #1309). The prompt
+// draft comes first: it is free text, so it is the work most easily lost.
+// Tools come last because their guard closes the panel itself once answered.
+const CLOSE_GUARD_ORDER = ['prompts', 'general', 'tools']
+
+// What a "Save and Close" that was held up by another tab's guard tells the
+// user, since the panel may stay open (if they keep editing) with no in-place
+// confirmation that the save happened.
+const SAVED_MESSAGES = {
+  tools: 'Tool selections saved.',
+  general: 'Settings saved.',
+  prompts: 'Prompt saved.',
+}
+
+// The General tab's draft-backed defaults.
+const DEFAULT_SETTINGS = {
+  llmTemperature: 0.7,
+  maxIterations: 10,
+  debugMode: false,
+  reduceHelpText: false
+}
 
 /**
  * The combined "Tools and Settings" panel (issue #836).
@@ -45,6 +69,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   const [toolsDirty, setToolsDirty] = useState(false)
   const [promptDirty, setPromptDirty] = useState(false)
   const [showPromptDiscard, setShowPromptDiscard] = useState(false)
+  const [showGeneralGuard, setShowGeneralGuard] = useState(false)
   const toolsCloseGuardRef = useRef(null)
   // A tab requested by a caller before the feature flags that make it visible
   // have arrived. Held until it becomes visible, then applied once; cleared as
@@ -56,14 +81,8 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   // config fetch), but unmounting it on a tab switch throws away the save-result
   // notifications its cards raise.
   const [adminTabVisited, setAdminTabVisited] = useState(false)
-  const { theme, toggleTheme } = useTheme()
-  // Default settings
-  const defaultSettings = {
-    llmTemperature: 0.7,
-    maxIterations: 10,
-    debugMode: false,
-    reduceHelpText: false
-  }
+  const { toggleTheme, themeDefinition, retroThemesAvailable } = useTheme()
+  const darkBaseTheme = themeDefinition.mode === 'dark'
   // Only these keys belong to the General draft. Context-owned switches
   // (auto-approve, compact messages) are written immediately and must not be
   // copied back from a draft that was loaded when the panel opened.
@@ -74,8 +93,15 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   )
 
   // State for settings
-  const [settings, setSettings] = useState(defaultSettings)
+  const [settings, setSettings] = useState(DEFAULT_SETTINGS)
   const [hasChanges, setHasChanges] = useState(false)
+  // Synchronous twin of hasChanges for finishClose, which can run in the same
+  // tick as a save (General's Save and Close) before the state has updated.
+  const generalDirtyRef = useRef(false)
+  const setGeneralDirty = useCallback((dirty) => {
+    generalDirtyRef.current = dirty
+    setHasChanges(dirty)
+  }, [])
 
   // Also get live settings from ChatContext for always-in-sync fields
   const { settings: ctxSettings, updateSettings: updateCtxSettings, features, agentModeAvailable, isInAdminGroup, agentMaxStepsLimit, agentCeilingConfirmed } = useChat()
@@ -103,76 +129,113 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   // Page" navigates, and navigating before the unsaved-selection dialog is
   // answered would drop staged selections without ever showing the prompt.
   const afterCloseRef = useRef(null)
+  // The tab whose changes a "Save and Close" just committed, so the guard
+  // chain does not ask about them (see saveAndClose). Null for a plain close.
+  const closeSkipRef = useRef(null)
+
+  // Reverting the General draft is deferred until the panel really closes: a
+  // later guard can abort the dismissal, and the panel staying open with the
+  // user's in-progress General settings silently thrown away is worse than
+  // not reverting at all. Once closed, an unsaved draft never outlives the
+  // panel -- every close path either saved it or was told it is discarded.
+  const revertGeneralSettings = useCallback(() => {
+    if (!generalDirtyRef.current) return
+    const savedSettings = localStorage.getItem('chatui-settings')
+    if (savedSettings) {
+      try {
+        const parsed = JSON.parse(savedSettings)
+        setSettings({ ...DEFAULT_SETTINGS, ...parsed })
+      } catch {
+        setSettings(DEFAULT_SETTINGS)
+      }
+    } else {
+      setSettings(DEFAULT_SETTINGS)
+    }
+    setGeneralDirty(false)
+  }, [setGeneralDirty])
 
   const finishClose = useCallback(() => {
     const afterClose = afterCloseRef.current
     afterCloseRef.current = null
+    closeSkipRef.current = null
+    revertGeneralSettings()
     onClose()
     afterClose?.()
-  }, [onClose])
+  }, [onClose, revertGeneralSettings])
 
-  // Close attempts route through the tools tab first so unsaved tool
-  // selections still raise the confirmation dialog. `afterClose` is deferred
-  // until the panel really closes, and dropped if the user cancels out of the
-  // dialog. Also used directly as an onClick handler, hence the typeof check.
-  const requestClose = useCallback((afterClose = null) => {
-    afterCloseRef.current = typeof afterClose === 'function' ? afterClose : null
-    // An in-progress prompt draft is asked about first: it is free text, so it
-    // is the work most easily lost.
-    if (promptDirty) {
-      setActiveTab('prompts')
-      setShowPromptDiscard(true)
-      return
-    }
-    const guard = toolsCloseGuardRef.current
-    if (guard && toolsDirty) {
-      setActiveTab('tools')
-      guard(() => { afterCloseRef.current = null })
-      return
+  // Walks the per-tab unsaved-work guards in CLOSE_GUARD_ORDER, starting at
+  // `startAt` (a dialog that was just answered resumes the chain after its own
+  // step). The first dirty tab switches into view and asks; its answer either
+  // resumes the chain or aborts the close. Returns true when the panel closed.
+  const runCloseGuards = useCallback((startAt = 0) => {
+    const skip = closeSkipRef.current
+    for (let i = startAt; i < CLOSE_GUARD_ORDER.length; i++) {
+      const tab = CLOSE_GUARD_ORDER[i]
+      if (tab === skip) continue
+      if (tab === 'prompts' && promptDirty) {
+        setActiveTab('prompts')
+        setShowPromptDiscard(true)
+        return false
+      }
+      if (tab === 'general' && hasChanges) {
+        setActiveTab('general')
+        setShowGeneralGuard(true)
+        return false
+      }
+      const guard = toolsCloseGuardRef.current
+      if (tab === 'tools' && guard && toolsDirty) {
+        setActiveTab('tools')
+        guard(() => { afterCloseRef.current = null })
+        return false
+      }
     }
     finishClose()
-  }, [finishClose, toolsDirty, promptDirty])
+    return true
+  }, [finishClose, toolsDirty, promptDirty, hasChanges])
 
-  // "Discard" on the prompt draft falls through to the tools guard, so a close
-  // with both kinds of unsaved work still asks about each.
+  // Close attempts (X, backdrop, Escape, Done, "Full Admin Page") go through
+  // every tab's guard, so unsaved work anywhere raises a confirmation.
+  // `afterClose` is deferred until the panel really closes, and dropped if the
+  // user cancels out of a dialog. Also used directly as an onClick handler,
+  // hence the typeof check.
+  const requestClose = useCallback((afterClose = null) => {
+    afterCloseRef.current = typeof afterClose === 'function' ? afterClose : null
+    closeSkipRef.current = null
+    runCloseGuards(0)
+  }, [runCloseGuards])
+
+  // "Save and Close" from any tab (issue #1309): the tab has already committed
+  // its changes, and this dismisses the whole panel. The saving tab's own guard
+  // is skipped -- the commit that just ran is the reason the close is
+  // happening, but the parent's copy of that tab's dirty flag only updates in
+  // an effect, so the regular guard would read it as still dirty and ask about
+  // changes that were just saved. Unsaved work on every *other* tab is still
+  // asked about. Only called after a successful commit; a failed save stays
+  // in the panel with its error showing.
+  const saveAndClose = useCallback((tab) => {
+    afterCloseRef.current = null
+    closeSkipRef.current = tab
+    if (!runCloseGuards(0)) toast.info(SAVED_MESSAGES[tab])
+  }, [runCloseGuards, toast])
+
+  const saveToolsAndClose = useCallback(() => saveAndClose('tools'), [saveAndClose])
+  const savePromptAndClose = useCallback(() => saveAndClose('prompts'), [saveAndClose])
+
+  // "Discard" on the prompt draft resumes the chain, so a close with several
+  // kinds of unsaved work still asks about each.
   const discardPromptAndClose = useCallback(() => {
     // Deliberately does NOT clear promptDirty: the draft is only really gone
     // once the panel unmounts, and a later guard can still abort this close. If
     // it does, the next close must ask about the draft again.
     setShowPromptDiscard(false)
-    const guard = toolsCloseGuardRef.current
-    if (guard && toolsDirty) {
-      setActiveTab('tools')
-      guard(() => { afterCloseRef.current = null })
-      return
-    }
-    finishClose()
-  }, [finishClose, toolsDirty])
+    runCloseGuards(CLOSE_GUARD_ORDER.indexOf('prompts') + 1)
+  }, [runCloseGuards])
 
   const keepEditingPrompt = useCallback(() => {
     setShowPromptDiscard(false)
     afterCloseRef.current = null
+    closeSkipRef.current = null
   }, [])
-
-  // The tools tab's "Save and Close" dismisses the whole panel. The commit
-  // that just ran is the reason the close is happening, but the parent's
-  // copy of the tools dirty flag only updates in an effect, so the regular
-  // close guard would read it as still dirty and raise the unsaved-changes
-  // dialog over changes that were just saved. Only the prompt draft still
-  // needs asking about; by the time the user answers that dialog, the tools
-  // flag has settled, so the discard path's fall-through guard sees it clean.
-  const saveToolsAndClose = useCallback(() => {
-    if (promptDirty) {
-      // The commit already happened, and this branch may leave the panel
-      // open (if the user keeps editing the prompt) -- the in-place "saved"
-      // confirmation the footer used to show is gone, so say it here.
-      toast.info('Tool selections saved.')
-      setActiveTab('prompts')
-      setShowPromptDiscard(true)
-      return
-    }
-    finishClose()
-  }, [finishClose, promptDirty, toast])
 
   // Globus auth state
   const {
@@ -301,13 +364,12 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
     if (savedSettings) {
       try {
         const parsed = JSON.parse(savedSettings)
-        setSettings({ ...defaultSettings, ...parsed })
+        setSettings({ ...DEFAULT_SETTINGS, ...parsed })
       } catch (error) {
         console.error('Failed to parse saved settings:', error)
-        setSettings(defaultSettings)
+        setSettings(DEFAULT_SETTINGS)
       }
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // The stored max-iterations preference is retained unclamped (#849 review):
@@ -324,17 +386,43 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   const saveSettings = (newSettings) => {
     updateCtxSettings(generalDraft(newSettings))
     setSettings(newSettings)
-    setHasChanges(false)
+    setGeneralDirty(false)
   }
 
   const handleSettingChange = (key, value) => {
     const newSettings = { ...settings, [key]: value }
     setSettings(newSettings)
-    setHasChanges(true)
+    setGeneralDirty(true)
   }
 
-  const handleSave = () => {
+  // General's "Save and Close". The draft is written through the settings
+  // hook (local storage, no request), then the panel closes through the
+  // other tabs' guards. A clean draft is not written: it is only loaded on
+  // mount, so it can be older than a change another browser tab has saved
+  // since, and writing it back would undo that change.
+  const handleSaveAndClose = () => {
+    if (generalDirtyRef.current) saveSettings(settings)
+    saveAndClose('general')
+  }
+
+  // Answers to the General guard raised when the panel closes over an
+  // unsaved General draft (e.g. Save and Close from the tools tab).
+  const saveGeneralAndContinue = () => {
     saveSettings(settings)
+    setShowGeneralGuard(false)
+    runCloseGuards(CLOSE_GUARD_ORDER.indexOf('general') + 1)
+  }
+
+  // Discarding is the revert in finishClose; a later guard can still abort.
+  const discardGeneralAndContinue = () => {
+    setShowGeneralGuard(false)
+    runCloseGuards(CLOSE_GUARD_ORDER.indexOf('general') + 1)
+  }
+
+  const keepEditingGeneral = () => {
+    setShowGeneralGuard(false)
+    afterCloseRef.current = null
+    closeSkipRef.current = null
   }
 
   const handleReset = () => {
@@ -343,8 +431,8 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
     // pre-config window must not write a lower default than the same click
     // produces a moment later (#849 review).
     const defaults = agentCeilingConfirmed
-      ? { ...defaultSettings, maxIterations: Math.min(defaultSettings.maxIterations, maxStepsLimit) }
-      : { ...defaultSettings }
+      ? { ...DEFAULT_SETTINGS, maxIterations: Math.min(DEFAULT_SETTINGS.maxIterations, maxStepsLimit) }
+      : { ...DEFAULT_SETTINGS }
     // Reset every default-backed preference, including the immediate
     // context-owned switches. updateSettings merges over the latest stored
     // snapshot, so the payload must name them explicitly.
@@ -353,29 +441,16 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
     // sending goes back off (#1269).
     updateCtxSettings({ ...defaults, autoApproveTools: false, compactMessages: true, showSttButton: null, showTtsButton: null, autoSubmitDictation: false, ttsPlaybackRate: 1 })
     setSettings(defaults)
-    setHasChanges(false)
+    setGeneralDirty(false)
   }
 
-  // Reverting General is deferred behind the close: a later guard can abort the
-  // dismissal, and the panel staying open with the user's in-progress General
-  // settings silently thrown away is worse than not reverting at all.
-  const revertGeneralSettings = () => {
-    const savedSettings = localStorage.getItem('chatui-settings')
-    if (savedSettings) {
-      try {
-        const parsed = JSON.parse(savedSettings)
-        setSettings({ ...defaultSettings, ...parsed })
-      } catch {
-        setSettings(defaultSettings)
-      }
-    } else {
-      setSettings(defaultSettings)
-    }
-    setHasChanges(false)
-  }
-
+  // General's Cancel discards the draft and closes. The discard is what the
+  // user asked for, so General's own guard is skipped; the revert itself
+  // happens in finishClose, once no other guard can abort the close.
   const handleCancel = () => {
-    requestClose(revertGeneralSettings)
+    afterCloseRef.current = null
+    closeSkipRef.current = 'general'
+    runCloseGuards(0)
   }
 
   // This panel is now the only route to tools, theme and admin controls, so it
@@ -400,7 +475,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
 
   return (
     <div 
-      className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
+      className="atlas-theme-backdrop fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
       onClick={requestClose}
     >
       <div
@@ -408,18 +483,23 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
         role="dialog"
         aria-modal="true"
         aria-label="Tools and Settings"
-        className="bg-gray-800 rounded-lg shadow-xl max-w-5xl w-full h-[85vh] mx-4 flex flex-col"
+        className="bg-gray-800 rounded-lg shadow-xl max-w-5xl w-full h-[85vh] mx-4 flex flex-col atlas-theme-chrome"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-700 flex-shrink-0">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-gray-700 flex-shrink-0 atlas-theme-titlebar">
+          <span className="atlas-retro-traffic" aria-hidden="true">
+            <span className="atlas-retro-traffic-dot atlas-retro-traffic-close" />
+            <span className="atlas-retro-traffic-dot atlas-retro-traffic-min" />
+            <span className="atlas-retro-traffic-dot atlas-retro-traffic-max" />
+          </span>
           <h2 className="text-xl font-semibold text-gray-100 flex items-center gap-2">
             <ToolsSettingsIcon className="text-blue-400" />
             Tools and Settings
           </h2>
           <button
             onClick={requestClose}
-            className="p-2 rounded-lg bg-gray-700 hover:bg-gray-600 transition-colors"
+            className="atlas-theme-close p-2 rounded-lg bg-gray-700 hover:bg-gray-600 transition-colors"
             aria-label="Close tools and settings"
           >
             <X className="w-6 h-6" />
@@ -470,6 +550,15 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
           message="You have an unfinished prompt in the editor. Closing now discards it."
           onDiscard={discardPromptAndClose}
           onCancel={keepEditingPrompt}
+        />
+
+        <UnsavedChangesDialog
+          isOpen={showGeneralGuard}
+          title="Unsaved Settings"
+          message="You have unsaved changes to your general settings. What would you like to do?"
+          onSave={saveGeneralAndContinue}
+          onDiscard={discardGeneralAndContinue}
+          onCancel={keepEditingGeneral}
         />
 
         {/* Tools & Integrations tab. Kept mounted for the life of the panel so
@@ -529,6 +618,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
               intent={promptIntent}
               onIntentConsumed={onPromptIntentConsumed}
               onDirtyChange={setPromptDirty}
+              onSaveAndClose={savePromptAndClose}
             />
           </div>
         )}
@@ -573,24 +663,26 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
           className="flex-1 overflow-y-auto custom-scrollbar min-h-0 p-6 space-y-6"
         >
           {/* Appearance -- moved off the top bar in issue #836 */}
-          <div className="bg-gray-700 rounded-lg p-4">
-            <div className="flex items-center justify-between mb-2">
-              <label className="text-gray-50 font-medium">Appearance</label>
-              <button
-                onClick={toggleTheme}
-                className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-600 hover:bg-gray-500 text-gray-100 transition-colors text-sm font-medium"
-                title={reduceHelpText ? undefined : (theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode')}
-              >
-                {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                {theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-              </button>
-            </div>
+          <RetroWindow title="Appearance">
+            <RetroButton
+              onClick={toggleTheme}
+              className="inline-flex items-center gap-2 text-sm"
+              title={reduceHelpText ? undefined : (darkBaseTheme ? 'Switch to light mode' : 'Switch to dark mode')}
+            >
+              {darkBaseTheme ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              {darkBaseTheme ? 'Switch to light mode' : 'Switch to dark mode'}
+            </RetroButton>
             {!reduceHelpText && (
-              <p className="text-sm text-gray-400">
-                Currently using {theme === 'dark' ? 'dark' : 'light'} mode.
+              <p className="mt-2 text-sm">
+                Currently using {themeDefinition.name} theme.
               </p>
             )}
-          </div>
+          </RetroWindow>
+
+          {/* The retro gallery is gated twice (issue #1119): the
+              VITE_FEATURE_RETRO_THEMES build flag and the run-time
+              FEATURE_RETRO_THEMES_ENABLED setting. Light/Dark stay above. */}
+          {retroThemesAvailable && <ThemePicker />}
 
           {/* LLM Temperature Setting */}
           <div className="space-y-3">
@@ -869,7 +961,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
               </p>
 
               {globusError && (
-                <div className="p-3 bg-red-900/30 border border-red-700 rounded-lg text-red-300 text-sm mb-3">
+                <div className="p-3 atlas-notice-danger border rounded-lg text-sm mb-3">
                   {globusError}
                 </div>
               )}
@@ -907,7 +999,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
                     <button
                       onClick={globusLogout}
                       disabled={globusLoading}
-                      className="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-600/80 hover:bg-red-600 text-white transition-colors text-sm font-medium"
+                      className="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-700 hover:bg-red-800 text-white transition-colors text-sm font-medium"
                     >
                       <LogOut className="w-4 h-4" />
                       Disconnect
@@ -935,35 +1027,38 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
         </div>
         )}
 
-        {/* Footer Actions (General settings only) */}
+        {/* Footer actions (issue #1309). Every tab ends in the same place: a
+            way out of the panel. Tools renders its own Save and Close footer;
+            General stages a draft, so it gets Save and Close; the other tabs
+            apply changes immediately (or save inside their own editors), so
+            they get a plain Done that closes through the same guards as the X. */}
+        {activeTab !== 'tools' && activeTab !== 'general' && (
+        <div className="atlas-theme-footer flex items-center justify-end p-4 border-t border-gray-700 flex-shrink-0">
+          <RetroButton variant="primary" onClick={() => requestClose()}>
+            Done
+          </RetroButton>
+        </div>
+        )}
         {activeTab === 'general' && (
-        <div className="flex items-center justify-between p-6 border-t border-gray-700 flex-shrink-0">
-          <button
+        <div className="atlas-theme-footer flex items-center justify-between p-6 border-t border-gray-700 flex-shrink-0">
+          <RetroButton
             onClick={handleReset}
-            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gray-600 hover:bg-gray-500 text-gray-200 transition-colors"
+            className="flex items-center gap-2"
           >
             <RotateCcw className="w-4 h-4" />
             Reset to Defaults
-          </button>
+          </RetroButton>
 
           <div className="flex items-center gap-3">
-            <button
-              onClick={handleCancel}
-              className="px-4 py-2 rounded-lg bg-gray-600 hover:bg-gray-500 text-gray-200 transition-colors"
-            >
+            <RetroButton onClick={handleCancel}>
               Cancel
-            </button>
-            <button
-              onClick={handleSave}
-              disabled={!hasChanges}
-              className={`px-4 py-2 rounded-lg transition-colors font-medium ${
-                hasChanges
-                  ? 'bg-blue-600 hover:bg-blue-700 text-white'
-                  : 'bg-gray-600 text-gray-400 cursor-not-allowed'
-              }`}
+            </RetroButton>
+            <RetroButton
+              variant="primary"
+              onClick={handleSaveAndClose}
             >
-              Save Changes
-            </button>
+              Save and Close
+            </RetroButton>
           </div>
         </div>
         )}

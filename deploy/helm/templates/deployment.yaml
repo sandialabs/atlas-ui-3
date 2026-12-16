@@ -1,0 +1,260 @@
+{{- include "atlas.validate" . -}}
+{{- $fullname := include "atlas.fullname" . -}}
+{{- $postgres := or .Values.postgresql.enabled .Values.externalDatabase.url .Values.externalDatabase.existingSecret -}}
+{{- $chatHistory := and $postgres (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) -}}
+{{- $redis := include "atlas.redis.enabled" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "api") | nindent 4 }}
+  {{- if .Values.openshift.imageStream.enabled }}
+  annotations:
+    image.openshift.io/triggers: {{ list (dict "from" (dict "kind" "ImageStreamTag" "name" (printf "%s:%s" $fullname (.Values.image.tag | default .Chart.AppVersion | toString))) "fieldPath" "spec.template.spec.containers[?(@.name==\"atlas\")].image") | toJson | quote }}
+  {{- end }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  progressDeadlineSeconds: {{ .Values.progressDeadlineSeconds }}
+  {{- if and (not $postgres) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) .Values.persistence.data.enabled }}
+  # DuckDB chat history on a volume: its file lock admits one process, so a
+  # rolling update's overlapping pod could never start. Replace, don't overlap.
+  strategy:
+    type: Recreate
+  {{- else }}
+  {{- with .Values.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "atlas.selectorLabels" (dict "ctx" . "component" "api") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/env: {{ include (print $.Template.BasePath "/configmap-env.yaml") . | sha256sum }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-config.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "atlas.labels" (dict "ctx" . "component" "api") | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      # No session affinity, anti-affinity or node pinning is needed: any
+      # replica serves any user (AGENTS.md "Horizontal Scaling").
+      serviceAccountName: {{ include "atlas.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with include "atlas.imagePullSecrets" . | trim }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" .Values.podSecurityContext) | nindent 8 }}
+      {{- if or (and .Values.migrations.enabled $chatHistory) .Values.extraInitContainers }}
+      initContainers:
+        {{- if and .Values.migrations.enabled $chatHistory }}
+        # Brings the chat-history schema to this image's Alembic head before
+        # the API starts. Every pod runs it; a PostgreSQL advisory lock lets
+        # exactly one apply a pending migration while the others wait.
+        - name: migrate
+          image: {{ include "atlas.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", "atlas.modules.chat_history.schema_migration"]
+          env:
+            - name: ATLAS_ALEMBIC_INI
+              value: /app/alembic.ini
+            - name: ATLAS_MIGRATION_WAIT_SECONDS
+              value: {{ .Values.migrations.waitSeconds | quote }}
+            - name: HOME
+              value: /tmp
+            {{- include "atlas.databaseEnv" . | trim | nindent 12 }}
+          {{- with .Values.migrations.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- /* Database TLS material (sslrootcert, client certs) mounted through
+            extraVolumeMounts must be visible to migrations too. */}}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- end }}
+        {{- with .Values.extraInitContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: atlas
+          image: {{ include "atlas.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          # The chart's ConfigMap comes last so it wins over extraEnvFrom for
+          # every key it sets (the validated settings among them).
+          envFrom:
+            {{- with .Values.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            - configMapRef:
+                name: {{ $fullname }}-env
+          env:
+            {{- include "atlas.secretEnv" . | trim | nindent 12 }}
+            {{- if $postgres }}
+            {{- include "atlas.databaseEnv" . | trim | nindent 12 }}
+            {{- end }}
+            {{- include "atlas.redisEnv" . | trim | nindent 12 }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            {{- if .Values.probes.startup.strict }}
+            # /api/health always answers 200 (a degraded feature must not
+            # pull every replica during a shared outage), so read its body.
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  import json, os, sys, urllib.request
+                  url = "http://127.0.0.1:%s/api/health" % os.environ.get("PORT", "8000")
+                  report = json.load(urllib.request.urlopen(url, timeout=4))
+                  ok = report.get("status") == "healthy"
+                  {{- if $chatHistory }}
+                  ok = ok and report.get("checks", {}).get("chat_history") == "ok"
+                  {{- end }}
+                  {{- if $redis }}
+                  ok = ok and report.get("session_store", {}).get("status") == "ok"
+                  {{- end }}
+                  if not ok:
+                      # Shown in the pod's "Startup probe failed" event.
+                      print("not ready: " + json.dumps(report)[:900])
+                  sys.exit(0 if ok else 1)
+            {{- else }}
+            httpGet:
+              path: /api/heartbeat
+              port: http
+            {{- end }}
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readiness.path }}
+              port: http
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.liveness.path }}
+              port: http
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+          lifecycle:
+            # Keep serving while endpoint removal propagates, then let uvicorn
+            # close sockets so clients reconnect (and resume) elsewhere.
+            preStop:
+              exec:
+                # python, not sleep: the hardened (distroless) image has no sleep binary.
+                command: ["python", "-c", "import time; time.sleep({{ int .Values.preStopSleepSeconds }})"]
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: data
+              mountPath: {{ .Values.persistence.data.mountPath }}
+            - name: runtime
+              mountPath: {{ .Values.persistence.runtime.mountPath }}
+            - name: logs
+              mountPath: {{ .Values.persistence.logs.mountPath }}
+            {{- if or .Values.config.enabled .Values.config.existingConfigMap }}
+            - name: config
+              mountPath: {{ .Values.config.mountPath }}
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.persistence.emptyDirSizeLimit }}
+        {{- range $name := list "data" "runtime" "logs" }}
+        {{- $p := index $.Values.persistence $name }}
+        - name: {{ $name }}
+          {{- if $p.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ $p.existingClaim | default (printf "%s-%s" $fullname $name) }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ $.Values.persistence.emptyDirSizeLimit }}
+          {{- end }}
+        {{- end }}
+        {{- if .Values.config.existingConfigMap }}
+        - name: config
+          configMap:
+            name: {{ .Values.config.existingConfigMap }}
+            {{- with .Values.config.existingConfigMapItems }}
+            items:
+              {{- toYaml . | nindent 14 }}
+            {{- end }}
+        {{- else if .Values.config.enabled }}
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              {{- range $path, $_ := include "atlas.configFiles" . | fromYaml }}
+              - key: {{ include "atlas.configKey" $path }}
+                path: {{ $path }}
+              {{- end }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

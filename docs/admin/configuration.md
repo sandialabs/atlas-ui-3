@@ -1,6 +1,6 @@
 # Configuration Architecture
 
-Last updated: 2026-12-06
+Last updated: 2026-12-11
 
 The application uses a layered configuration system that loads settings from two primary sources in the following order of precedence:
 
@@ -40,6 +40,62 @@ Key settings in the `.env` file include:
 *   **Log Directory**: The `APP_LOG_DIR` variable points to the folder where the application log file (`app.jsonl`) will be stored. This path must be updated to a valid directory in your deployment environment.
 *   **Security Headers**: Configure Content Security Policy (CSP) and other security headers. See the Security Configuration section below for details.
 *   **RAG**: Enable RAG using `FEATURE_RAG_ENABLED=true` and configure sources in `rag-sources.json`. When disabled, the backend does not initialize RAG services and does not load `rag-sources.json`. RAG discovery is best-effort: a single failing source will not block others. See [RAG Configuration](external-rag-api.md) for details.
+
+### Retro Themes
+
+The Retro Design System theme gallery (issue #1119) has a build-time and a
+run-time flag, so an administrator can remove it from a build or hide it from a
+running deployment:
+
+| Variable | When it applies | Default | Effect |
+|---|---|---|---|
+| `VITE_FEATURE_RETRO_THEMES` | `npm run build` with `frontend/.env` / `frontend/.env.local`, shell environment, or Docker build (`ARG`) | `true` | Only the literal `false` compiles the 53 retro themes, their window chrome CSS, and the gallery out. Explicit shell/Docker variables override Vite env-file values. The bundle then ships just Light and Dark (about 133 kB of CSS instead of about 380 kB). |
+| `FEATURE_RETRO_THEMES_ENABLED` | backend start-up | `false` | Exposed as `features.retro_themes` by `/api/config/shell` and `/api/config`. When false the gallery is hidden even in a build that contains it. |
+| `ATLAS_ALLOWED_THEMES` | backend start-up (no frontend rebuild) | `light,dark` | Administrator-approved theme IDs. Light/Dark always stay permitted; only explicitly listed, recognized retro themes appear in the gallery when both feature gates allow. Exposed as `features.allowed_themes` and stamped on `index.html` before first paint. |
+
+```
+# Ship the catalog in the image (default) but keep it hidden:
+VITE_FEATURE_RETRO_THEMES=true
+FEATURE_RETRO_THEMES_ENABLED=false
+ATLAS_ALLOWED_THEMES=light,dark
+```
+
+To permit selected retro styles without rebuilding the frontend, set the
+runtime flag and allowlist on the backend, for example:
+
+```
+FEATURE_RETRO_THEMES_ENABLED=true
+ATLAS_ALLOWED_THEMES=light,dark,windows-xp-luna,dos-cga
+```
+
+Unlisted or unrecognized theme IDs are never selectable. If a user's saved
+choice is revoked, Atlas shows that theme's safe Light/Dark base instead of
+rendering a restricted stylesheet. The saved choice and favorites remain in
+local storage so re-authorizing the theme restores the prior preference.
+The allowlist is read from the backend on each deployment restart; an image
+rebuild is not required. The server stamps its authoritative permitted IDs in
+`data-allowed-themes` before first paint, so a stale cached browser config
+cannot briefly show a revoked theme.
+
+`ATLAS_ALLOWED_THEMES` is a presentation policy, not an authorization or
+security boundary. It decides what the Settings gallery offers and what a
+normal page load applies, so a deployment can keep its branding and keep
+classification banners prominent. It does not stop a determined user from
+styling their own browser: every bundled retro stylesheet is still served
+from `/assets/retro/`, and anyone can set `data-atlas-theme` or the
+`atlas-theme` local-storage key in their own tab. Classification banners do
+not depend on theme styling. To remove the retro styles from the served
+assets entirely, build with `VITE_FEATURE_RETRO_THEMES=false`.
+
+When either flag is off, a user whose saved theme is a retro theme sees its base
+Light or Dark mode. The inline bootstrap script applies that fallback before
+React mounts (it reads the build flag from its `data-retro-themes` attribute and
+the run-time flag from `data-retro-runtime`, which the backend adds to that tag
+whenever it serves `index.html`), so there is no flash of the retro theme, even
+on the first load after the flag changes. Behind the Vite dev server, which does
+not add the attribute, the bootstrap falls back to the config cached by the
+previous visit. The saved choice is kept and returns if the themes are turned back on.
+Classic Light and Dark are always available.
 
 ### MCP Auto-Reconnect Settings
 
@@ -279,6 +335,31 @@ LLM_RETRY_MAX_WAIT_SECONDS=300
   the defaults and a 1s base delay, five retries wait about 31s in total, well under the cap.
 - **Reverse proxies**: same consideration as `atlas_sleep` above -- a turn waiting out a backoff
   sends nothing over its WebSocket; keep proxy idle timeouts longer than the cap you configure.
+
+### WebSocket Keepalive
+
+The server pings every open chat WebSocket to keep intermediaries from idling
+it out and to detect browsers that vanished without closing the socket. Two
+independent settings control it (issue #1265); both are passed to Uvicorn by
+`atlas-server` and `python atlas/main.py`, and both must be positive integers:
+
+```bash
+# Seconds between server pings (Uvicorn ws_ping_interval, default: 15).
+WEBSOCKET_KEEPALIVE_INTERVAL_SECONDS=15
+
+# Seconds to wait for the client's pong before closing the socket as dead
+# (Uvicorn ws_ping_timeout, default: 120).
+WEBSOCKET_KEEPALIVE_TIMEOUT_SECONDS=120
+```
+
+- **Interval**: keep it below the idle timeout of every proxy and load balancer
+  in front of Atlas (often 60s), so a quiet socket -- for example during
+  `atlas_sleep` or an LLM retry backoff -- still carries traffic.
+- **Timeout**: how long a missing pong is tolerated. A longer timeout avoids
+  dropping a slow or briefly suspended browser tab; a shorter one frees the
+  resources of dead connections sooner. Before #1265 a single variable set
+  both values, so the timeout equalled the interval.
+- A socket closed by the timeout reconnects automatically in the browser.
 
 ### Dictation and Read-Aloud
 

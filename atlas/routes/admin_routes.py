@@ -623,7 +623,7 @@ async def get_all_configs(admin_user: str = Depends(require_admin)):
         app_settings_dict = app_settings.model_dump()
 
         # Mask sensitive fields
-        sensitive_fields = ['api_key', 'secret', 'password', 'token']
+        sensitive_fields = ['api_key', 'secret', 'password', 'token', 'encryption_key', 'private_key']
         for key, value in app_settings_dict.items():
             if any(sensitive in key.lower() for sensitive in sensitive_fields):
                 if isinstance(value, str) and value:

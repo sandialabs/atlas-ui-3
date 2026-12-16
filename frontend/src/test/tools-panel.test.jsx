@@ -1147,6 +1147,42 @@ describe('ToolsPanel - embedded in the combined panel', () => {
     expect(onClose).not.toHaveBeenCalled()
   })
 
+  // The parent skips the tools guard on this path (issue #1309), so the
+  // commit must have happened before onSaveAndClose runs -- and the tools tab
+  // must not raise its own unsaved-changes dialog over what it just saved.
+  it('commits before handing the close to the parent, without asking', () => {
+    const calls = []
+    setup({ addTools: vi.fn(() => calls.push('commit')) })
+    const onSaveAndClose = vi.fn(() => calls.push('close'))
+    render(
+      <BrowserRouter>
+        <ToolsPanel isOpen embedded onClose={vi.fn()} onSaveAndClose={onSaveAndClose} />
+      </BrowserRouter>
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'fetch' }))
+    fireEvent.click(screen.getByRole('button', { name: /Save and Close/i }))
+
+    expect(calls).toEqual(['commit', 'close'])
+    expect(screen.queryByRole('dialog', { name: /Unsaved Changes/ })).not.toBeInTheDocument()
+  })
+
+  it('hands a clean Save and Close to the parent too, so every tab exits the same way', () => {
+    const context = setup()
+    const onSaveAndClose = vi.fn()
+    render(
+      <BrowserRouter>
+        <ToolsPanel isOpen embedded onClose={vi.fn()} onSaveAndClose={onSaveAndClose} />
+      </BrowserRouter>
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: /Save and Close/i }))
+
+    expect(onSaveAndClose).toHaveBeenCalledTimes(1)
+    expect(context.addTools).not.toHaveBeenCalled()
+    expect(context.removeTools).not.toHaveBeenCalled()
+  })
+
   it('falls back to onClose when no save-and-close path is supplied', () => {
     setup()
     const onClose = vi.fn()

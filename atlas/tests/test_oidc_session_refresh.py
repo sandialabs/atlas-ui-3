@@ -16,6 +16,10 @@ from atlas.core.oidc import session_refresh
 from atlas.core.oidc.client_authentication import ClientCredentials
 from atlas.core.oidc.oidc_client import OIDCFlowError, refresh_access_token
 from atlas.core.oidc.session import SESSION_COOKIE_KEY, get_session_store
+from atlas.core.oidc.session_repository import (
+    get_default_memory_repository,
+    set_session_repository,
+)
 from atlas.core.session_middleware import SessionMiddleware
 
 SETTINGS = SimpleNamespace(oidc_issuer="https://idp.example.gov", feature_oidc_auth_enabled=True)
@@ -28,17 +32,14 @@ def refused_grant():
 @pytest.fixture
 def session():
     store = get_session_store()
-    store.clear()
-    session_refresh._refresh_locks.clear()
-    session_refresh._refresh_failure_cooldowns.clear()
+    set_session_repository(None)
+    get_default_memory_repository().reset()
     value = store.create(
         user_id="user@example.gov", access_token="old-access", refresh_token="old-refresh",
         access_token_expires_at=time.time() - 1, max_age_seconds=3600,
     )
     yield value
-    store.clear()
-    session_refresh._refresh_locks.clear()
-    session_refresh._refresh_failure_cooldowns.clear()
+    get_default_memory_repository().reset()
 
 
 @pytest.fixture
@@ -53,7 +54,7 @@ def refresh():
 
 @pytest.fixture
 def revoke():
-    with patch("atlas.core.oidc.mcp_delegation.revoke_delegated_credentials", AsyncMock()) as revoke:
+    with patch("atlas.core.oidc.mcp_delegation._revoke_local_delegated_credentials", AsyncMock()) as revoke:
         yield revoke
 
 
@@ -355,7 +356,7 @@ async def test_transient_failure_sets_a_short_cooldown(session, refresh, monkeyp
     assert await session_refresh.get_refreshed_session(session.session_id, SETTINGS) is session
     assert session.access_token == "new-access"
     assert refresh.await_count == 2
-    assert session.session_id not in session_refresh._refresh_failure_cooldowns
+    assert not await get_default_memory_repository().refresh_cooldown_active(session.session_id)
 
 
 @pytest.mark.asyncio
@@ -375,18 +376,21 @@ async def test_expired_cooldown_entries_are_pruned_on_lookup(session, refresh, m
     monkeypatch.setattr(session_refresh, "REFRESH_FAILURE_COOLDOWN_SECONDS", 0.05)
     refresh.side_effect = httpx.ConnectError("Unavailable")
     await session_refresh.ensure_fresh_access_token(session, SETTINGS)
-    assert session.session_id in session_refresh._refresh_failure_cooldowns
+    repo = get_default_memory_repository()
+    assert await repo.refresh_cooldown_active(session.session_id)
     await asyncio.sleep(0.06)
-    assert not session_refresh._refresh_in_cooldown(session.session_id)
-    assert session.session_id not in session_refresh._refresh_failure_cooldowns
+    assert not await repo.refresh_cooldown_active(session.session_id)
+    assert session.session_id not in repo._cooldowns
 
 
-def test_forget_refresh_state_drops_the_lock_and_cooldown(session, monkeypatch):
-    monkeypatch.setattr(session_refresh, "REFRESH_FAILURE_COOLDOWN_SECONDS", 30)
-    session_refresh._set_refresh_cooldown(session.session_id)
+@pytest.mark.asyncio
+async def test_forget_refresh_state_drops_the_lock_and_cooldown(session):
+    repo = get_default_memory_repository()
+    await repo.set_refresh_cooldown(session.session_id, 30)
+    assert await repo.acquire_refresh_lock(session.session_id, 30) is not None
     session_refresh.forget_refresh_state(session.session_id)
-    assert session.session_id not in session_refresh._refresh_failure_cooldowns
-    assert session_refresh._refresh_locks.get(session.session_id) is None
+    assert not await repo.refresh_cooldown_active(session.session_id)
+    assert await repo.acquire_refresh_lock(session.session_id, 30) is not None
     session_refresh.forget_refresh_state(None)  # must tolerate no session id
 
 

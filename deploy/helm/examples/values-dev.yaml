@@ -1,0 +1,28 @@
+# Smallest useful install for trying ATLAS in a test cluster: one replica,
+# bundled PostgreSQL and Redis without persistent volumes, in-process S3 mock,
+# reached with `kubectl port-forward`. Not for real data.
+#
+#   helm upgrade --install atlas deploy/helm -n atlas-dev --create-namespace \
+#     -f deploy/helm/examples/values-dev.yaml --set secrets.values.OPENAI_API_KEY=...
+
+image:
+  repository: registry.example.com/atlas/atlas-ui-3
+  # tag defaults to the chart appVersion (the current ATLAS release).
+
+# Generate the encryption/signing keys and the bundled database and Redis
+# passwords, kept across upgrades. Only for `helm install/upgrade` against the
+# cluster, never `helm template` or a GitOps render (see values.yaml).
+secrets:
+  generate: true
+
+postgresql:
+  persistence:
+    enabled: false
+
+env:
+  # A test cluster has no authenticating proxy: send the identity header
+  # yourself (curl -H 'X-User-Email: you@example.com' -H "X-Proxy-Secret: ...")
+  # or use a browser extension that adds both headers.
+  FEATURE_PROXY_SECRET_ENABLED: "true"
+  ADMIN_USERS: "you@example.com"
+  ENVIRONMENT: "staging"

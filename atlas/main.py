@@ -33,9 +33,12 @@ del _Path, _dotenv_values, _dotenv_loading_disabled, _env_path, _env_values, _su
 # Standard imports follow - must come after LiteLLM logging suppression above
 # ruff: noqa: E402
 import asyncio
+import contextvars
 import json
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,7 +47,7 @@ from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, WebSocketException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.websockets import WebSocketState
 
@@ -96,6 +99,7 @@ from atlas.core.otel_config import setup_opentelemetry
 from atlas.core.rate_limit_middleware import RateLimitMiddleware
 from atlas.core.security_headers_middleware import SecurityHeadersMiddleware
 from atlas.core.session_middleware import SessionMiddleware
+from atlas.core.spa_index import render_spa_index
 from atlas.core.user_identity import normalize_user_email
 from atlas.core.websocket_origin import origin_is_allowed, parse_allowed_hosts
 
@@ -993,6 +997,44 @@ RESUME_SESSION_PARAM = "resume_session"
 # conversation a session carries is stored. A store that does not answer counts
 # as "stored" (fail closed).
 _STORE_LOOKUP_TIMEOUT_SECONDS = 5.0
+# The lookup runs on its own small pool, not the loop's default executor: a
+# lookup that outlives its wait keeps its thread (and pooled connection), so a
+# store that hangs parks at most this many per process and does not stall other
+# ``to_thread`` work. The pool lives as long as the process and is deliberately
+# never shut down.
+_STORE_LOOKUP_MAX_THREADS = 4
+_STORE_LOOKUP_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_STORE_LOOKUP_MAX_THREADS, thread_name_prefix="atlas-resume-lookup"
+)
+# Lookups running or queued. A lookup past this limit is not submitted and is
+# answered fail closed, so reconnects against a hung store cannot pile up work.
+_STORE_LOOKUP_MAX_PENDING = 64
+_store_lookups_pending = 0
+_store_lookups_pending_lock = threading.Lock()
+
+
+def _admit_store_lookup() -> bool:
+    global _store_lookups_pending
+    with _store_lookups_pending_lock:
+        if _store_lookups_pending >= _STORE_LOOKUP_MAX_PENDING:
+            return False
+        _store_lookups_pending += 1
+        return True
+
+
+def _run_admitted_store_lookup(lookup, conversation_id, deadline) -> bool:
+    global _store_lookups_pending
+    try:
+        if time.monotonic() >= deadline:
+            # Its caller stopped waiting while it was queued: skip the query.
+            return True
+        return lookup(conversation_id) is not None
+    except Exception:
+        logger.warning("Could not check whether a resumed conversation is stored", exc_info=True)
+        return True
+    finally:
+        with _store_lookups_pending_lock:
+            _store_lookups_pending -= 1
 
 
 async def _conversation_may_be_stored(chat_service, conversation_id) -> bool:
@@ -1011,18 +1053,31 @@ async def _conversation_may_be_stored(chat_service, conversation_id) -> bool:
     lookup = getattr(repository, "get_conversation_owner", None)
     if not callable(lookup):
         return True
+    if not _admit_store_lookup():
+        logger.warning("Too many resumed-conversation checks are waiting on the store; assuming it is stored")
+        return True
     try:
         # Synchronous store query: keep it off the event loop, and do not let a
         # hung store hold the handshake (the thread itself cannot be cancelled).
-        found = await asyncio.wait_for(
-            asyncio.to_thread(lookup, str(conversation_id)), _STORE_LOOKUP_TIMEOUT_SECONDS
+        # Shielded so a lookup whose caller timed out keeps its place in the
+        # pending count until it leaves the pool.
+        lookup_done = asyncio.get_running_loop().run_in_executor(
+            _STORE_LOOKUP_EXECUTOR,
+            contextvars.copy_context().run,
+            _run_admitted_store_lookup,
+            lookup,
+            str(conversation_id),
+            time.monotonic() + _STORE_LOOKUP_TIMEOUT_SECONDS,
         )
-        return found is not None
+        return await asyncio.wait_for(asyncio.shield(lookup_done), _STORE_LOOKUP_TIMEOUT_SECONDS)
     except asyncio.TimeoutError:
         logger.warning("Checking whether a resumed conversation is stored timed out; assuming it is")
         return True
     except Exception:
-        logger.warning("Could not check whether a resumed conversation is stored", exc_info=True)
+        # The place is not given back here: a submission can fail after the
+        # lookup is queued, and the worker that takes it gives the place back.
+        # One that fails before queuing (pool shut down, at process exit) keeps it.
+        logger.warning("Could not start checking whether a resumed conversation is stored", exc_info=True)
         return True
 
 
@@ -1817,11 +1872,30 @@ app.include_router(oidc_api_router)
 _package_static = Path(__file__).resolve().parent / "static"
 _dev_static = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 static_dir = _package_static if _package_static.exists() else _dev_static
+
+
+def _spa_index_response() -> HTMLResponse:
+    """index.html with the live retro-themes flag for the first-paint bootstrap."""
+    settings = app_factory.get_config_manager().app_settings
+    # This HTML embeds live administrator theme policy and must never be
+    # replayed from a browser or intermediary cache after a revocation. The
+    # policy governs presentation only; it is not an authorization boundary
+    # (the retro stylesheets under /assets stay publicly served).
+    return HTMLResponse(
+        render_spa_index(
+            static_dir / "index.html",
+            settings.feature_retro_themes_enabled,
+            settings.allowed_theme_ids,
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 if static_dir.exists():
     # Serve the SPA entry
     @app.get("/")
     async def read_root():
-        return FileResponse(str(static_dir / "index.html"))
+        return _spa_index_response()
 
     # Serve hashed asset files under /assets (CSS/JS/images from Vite build)
     assets_dir = static_dir / "assets"
@@ -1858,6 +1932,16 @@ if static_dir.exists():
     async def logo2_png():
         path = static_dir / "sandia-powered-by-atlas.png"
         return FileResponse(str(path))
+
+    # Blocking first-paint theme script referenced by index.html (PR #1175).
+    # Without this route it 404'd behind the backend and the saved theme was
+    # only applied once React mounted.
+    @app.get("/theme-bootstrap.js")
+    async def theme_bootstrap_js():
+        path = static_dir / "theme-bootstrap.js"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(str(path), media_type="text/javascript")
 
 
 # Serve images referenced from help.md
@@ -1926,6 +2010,9 @@ def _websocket_origin_allowed(websocket: WebSocket, app_settings) -> bool:
     )
 
 
+_AUTH_STORE_UNAVAILABLE_REASON = "Authentication service temporarily unavailable"
+
+
 async def _resolve_oidc_websocket_user(websocket, app_settings) -> Optional[str]:
     """Refresh and resolve the OIDC login behind a handshake or incoming frame.
 
@@ -1934,7 +2021,8 @@ async def _resolve_oidc_websocket_user(websocket, app_settings) -> Optional[str]
     authenticates the socket without a second mechanism. Returns None whenever
     OIDC login is disabled, the session middleware is absent, or the cookie
     does not resolve to a live session -- the caller then falls through to the
-    header-based path unchanged.
+    header-based path unchanged. Raises ``OIDCSessionStoreUnavailable`` when
+    the session store cannot answer, so the caller can fail closed.
     """
     if not getattr(app_settings, "feature_oidc_auth_enabled", False):
         return None
@@ -1964,8 +2052,18 @@ async def _enforce_oidc_frame_session(
     """
     if not established_user:
         return
-    if await _resolve_oidc_websocket_user(websocket, app_settings) == established_user:
-        return
+    from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+    try:
+        if await _resolve_oidc_websocket_user(websocket, app_settings) == established_user:
+            return
+    except OIDCSessionStoreUnavailable:
+        # Fail closed, but not as "session ended": 1013 (try again later)
+        # makes the client reconnect with backoff instead of sending the user
+        # to sign in, so a store outage cannot start a login loop.
+        logger.warning("[AUTH] OIDC session store unavailable behind an open WebSocket; closing with 1013")
+        await websocket.close(code=1013, reason=_AUTH_STORE_UNAVAILABLE_REASON)
+        raise WebSocketDisconnect(code=1013, reason=_AUTH_STORE_UNAVAILABLE_REASON)
     logger.warning("[AUTH] OIDC session behind an open WebSocket ended; closing with 4401")
     try:
         await websocket.send_json({
@@ -2043,7 +2141,20 @@ async def websocket_endpoint(websocket: WebSocket):
     # An established OIDC login session authenticates the socket on its own,
     # exactly as it does for HTTP in AuthMiddleware. Checked before the proxy
     # secret because an OIDC deployment may have no reverse proxy at all.
-    oidc_ws_user = await _resolve_oidc_websocket_user(websocket, config_manager.app_settings)
+    from atlas.core.oidc.session_repository import OIDCSessionStoreUnavailable
+
+    try:
+        oidc_ws_user = await _resolve_oidc_websocket_user(websocket, config_manager.app_settings)
+    except OIDCSessionStoreUnavailable:
+        # Fail closed without falling through to any other credential. The
+        # socket is accepted only to deliver 1013 ("try again later"): a
+        # refusal before accept reaches the browser as a bare handshake
+        # failure, indistinguishable from an authentication problem. No frame
+        # is read and no session is created.
+        logger.warning("[AUTH] WebSocket refused: OIDC session store unavailable")
+        await websocket.accept()
+        await websocket.close(code=1013, reason=_AUTH_STORE_UNAVAILABLE_REASON)
+        return
 
     # OIDC-only mode: the OIDC session above is the only credential, so a
     # socket without one is rejected here, before the proxy secret, the
@@ -3599,7 +3710,7 @@ if static_dir.exists():
         first = full_path.split("/", 1)[0]
         if first not in _SPA_ROUTE_PREFIXES:
             raise HTTPException(status_code=404, detail="Not Found")
-        return FileResponse(str(static_dir / "index.html"))
+        return _spa_index_response()
 
 
 if __name__ == "__main__":
@@ -3623,5 +3734,5 @@ if __name__ == "__main__":
         host=host,
         port=port,
         ws_ping_interval=config.app_settings.websocket_keepalive_interval_seconds,
-        ws_ping_timeout=config.app_settings.websocket_keepalive_interval_seconds,
+        ws_ping_timeout=config.app_settings.websocket_keepalive_timeout_seconds,
     )

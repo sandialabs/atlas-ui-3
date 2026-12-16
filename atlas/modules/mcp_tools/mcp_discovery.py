@@ -1,6 +1,6 @@
 """Tool/prompt discovery and inventory queries for MCPToolManager.
 
-Per-server discovery (with the task-support cache rebuild) plus the read-only
+Per-server discovery plus the read-only
 inventory accessors that translate discovered tools/prompts into OpenAI-style
 schemas and the lazily-built tool index. config_manager is referenced via the
 client module to preserve test patch targets.
@@ -179,6 +179,53 @@ def _build_tool_index(available_tools) -> Dict[str, Dict[str, Any]]:
     return index
 
 
+def _input_schema_problem(schema: Any) -> Optional[str]:
+    """Why this inputSchema cannot describe an object of arguments, or None.
+
+    Only the top level is checked, and a key that is absent or null is not
+    judged: this catches a schema that cannot be an object schema, not every
+    schema a provider might reject.
+    """
+    if not schema or not isinstance(schema, dict):
+        # The SDK's Tool model only ever carries a dict here.
+        return None
+    declared, properties, required = (schema.get(key) for key in ("type", "properties", "required"))
+    if declared not in (None, "object") and not (isinstance(declared, list) and "object" in declared):
+        shown = repr(declared)
+        return f"inputSchema type is {shown if len(shown) <= 80 else shown[:77] + '...'}, not 'object'"
+    if properties is not None and not isinstance(properties, dict):
+        return "inputSchema properties is not an object"
+    if required is not None and not (
+        isinstance(required, list) and all(isinstance(name, str) for name in required)
+    ):
+        return "inputSchema required is not a list of names"
+    return None
+
+
+def usable_tools(server_name: str, tools) -> List[Any]:
+    """The tools of a server whose inputSchema can be sent as function parameters.
+
+    A provider that validates function schemas rejects the whole request
+    when one function's parameters are not an object schema, so a single such
+    tool fails every turn that selects it, along with the tools selected
+    beside it (issue #727).
+    """
+    usable = []
+    for tool in tools or []:
+        problem = _input_schema_problem(getattr(tool, "inputSchema", None))
+        if problem is None:
+            usable.append(tool)
+            continue
+        logger.warning(
+            "Skipping tool '%s' from MCP server '%s': %s. The tool is left out of the "
+            "inventory until the server advertises a usable schema for it.",
+            sanitize_for_logging(str(getattr(tool, "name", ""))),
+            sanitize_for_logging(server_name),
+            sanitize_for_logging(problem),
+        )
+    return usable
+
+
 def _log_deferred_delegated_discovery(server_name, server_config, kind, error) -> bool:
     """Explain an expected authorization failure on the process-level client."""
     if not is_delegated_server(server_config) or not _is_unauthorized_error(error):
@@ -199,24 +246,6 @@ def _log_deferred_delegated_discovery(server_name, server_config, kind, error) -
 class DiscoveryMixin:
     """Tool/prompt discovery and inventory query helpers."""
 
-    def _apply_task_support_metadata(self, server_name: str, tools) -> None:
-        """Rebuild this server's per-tool task-forbidden cache from fresh metadata.
-
-        Stale entries are dropped first so a server upgrade that flips a tool
-        from "forbidden" to "optional"/"required" takes effect on the next
-        discovery without a process restart. Per MCP SEP-1686, an absent
-        taskSupport value defaults to "forbidden"; only "optional" or
-        "required" leaves us willing to try task mode for a given tool.
-        """
-        self._tool_task_forbidden = {
-            entry for entry in self._tool_task_forbidden
-            if entry[0] != server_name
-        }
-        for tool in tools:
-            mode = self._discover_task_support_mode(tool)
-            if mode in ("forbidden", None):
-                self._tool_task_forbidden.add((server_name, tool.name))
-
     async def _discover_tools_for_server(self, server_name: str, client: Client) -> Dict[str, Any]:
         """Discover tools for a single server. Returns server tools data."""
         safe_server_name = sanitize_for_logging(server_name)
@@ -230,6 +259,7 @@ class DiscoveryMixin:
             async with connected_client(client, discovery_timeout):
                 logger.debug("Client connected for %s; listing tools", safe_server_name)
                 tools = await asyncio.wait_for(client.list_tools(), timeout=discovery_timeout)
+                tools = usable_tools(server_name, tools)
                 logger.debug("Got %d tools from %s: %s", len(tools), safe_server_name, [tool.name for tool in tools])
 
                 # Log detailed tool information
@@ -245,7 +275,6 @@ class DiscoveryMixin:
                     'tools': tools,
                     'config': self.servers_config[server_name]
                 }
-                self._apply_task_support_metadata(server_name, tools)
                 logger.debug("Stored %d tools for %s", len(tools), safe_server_name)
                 return server_data
         except Exception as e:
@@ -492,23 +521,6 @@ class DiscoveryMixin:
             prompt_names = [prompt.name for prompt in server_data.get('prompts', [])]
             logger.debug("Prompt discovery summary: %s: %d prompts %s", server_name, len(prompt_names), prompt_names)
 
-    @staticmethod
-    def _discover_task_support_mode(tool: Any) -> Optional[str]:
-        """Read the per-tool taskSupport mode from a discovered MCP Tool.
-
-        Returns "required", "optional", "forbidden", or None when the tool
-        doesn't expose execution metadata. Per MCP SEP-1686, an absent value
-        defaults to "forbidden" — callers treat None the same as "forbidden"
-        for the purpose of skipping task-mode attempts.
-        """
-        execution = getattr(tool, "execution", None)
-        if execution is None:
-            return None
-        mode = getattr(execution, "taskSupport", None)
-        if mode is None:
-            return None
-        return getattr(mode, "value", mode)
-
     def get_server_groups(self, server_name: str) -> List[str]:
         """Get required groups for a server."""
         if server_name in self.servers_config:
@@ -553,7 +565,7 @@ class DiscoveryMixin:
                         "function": {
                             "name": f"{server_name}_{tool.name}",
                             "description": tool.description or '',
-                            "parameters": tool.inputSchema or {}
+                            "parameters": tool.input_schema or {}
                         }
                     }
                     # log the server -> function name
@@ -798,7 +810,7 @@ class DiscoveryMixin:
                 "function": {
                     "name": requested,
                     "description": getattr(tool, 'description', '') or '',
-                    "parameters": getattr(tool, 'inputSchema', {}) or {}
+                    "parameters": getattr(tool, 'input_schema', {}) or {}
                 }
             })
 

@@ -1,0 +1,33 @@
+# Models offered in the model picker. Replace the examples with the models
+# available in your environment. Full reference: docs/admin/ (LLM configuration)
+# and the packaged example atlas/config/llmconfig.yml.
+#
+# ${VAR} placeholders are resolved from the container environment: put API
+# keys under `secrets.values` (or secrets.existingSecretKeys) in values.yaml.
+# When compliance levels are enabled, every model must declare
+# allowed_data_classifications using levels from compliance-levels.json.
+models:
+  example-openai-compatible:
+    # Any OpenAI-compatible endpoint (vLLM, LiteLLM proxy, Ollama, a hosted API).
+    model_url: "https://llm.example.com/v1/chat/completions"
+    model_name: "openai/example-model"
+    api_key: "${OPENAI_API_KEY}"
+    description: "Example OpenAI-compatible model"
+    supports_tools: true
+    supports_vision: false
+    allowed_data_classifications: ["Public", "Internal"]
+    model_card: >
+      Replace this example with a model available in your environment.
+
+# Optional: discover models from a LiteLLM gateway instead of listing them.
+# litellm_gateways:
+#   default:
+#     display_name: "LiteLLM Gateway"
+#     base_url: "https://litellm.example.com"
+#     # "system" uses api_key below; "delegated" exchanges the user's OIDC token
+#     # (FEATURE_OIDC_DELEGATION_ENABLED + delegation.scope).
+#     auth_type: "system"
+#     api_key: "${LITELLM_API_KEY}"
+#     allowed_data_classifications: ["Public", "Internal"]
+#     model_defaults:
+#       supports_tools: true

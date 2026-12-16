@@ -1,0 +1,49 @@
+{{- if .Values.tests.enabled }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "atlas.fullname" . }}-test-heartbeat
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "test") | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  {{- with include "atlas.imagePullSecrets" . | trim }}
+      {{- . | nindent 2 }}
+      {{- end }}
+  securityContext:
+    {{- include "atlas.podSecurityContext" (dict "ctx" . "sc" .Values.podSecurityContext) | nindent 4 }}
+  containers:
+    # Reuses the ATLAS image (python is already there; no extra image to mirror).
+    - name: heartbeat
+      image: {{ include "atlas.image" . | quote }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command:
+        - python
+        - -c
+        - |
+          import json, urllib.request
+          base = "http://{{ include "atlas.fullname" . }}:{{ .Values.service.port }}"
+          for path in ("/api/heartbeat", "/api/health"):
+              with urllib.request.urlopen(base + path, timeout=10) as r:
+                  body = r.read().decode()
+                  print(path, r.status, body[:300])
+          # /api/health answers 200 even when degraded: read its status.
+          status = json.loads(body).get("status")
+          if status != "healthy":
+              raise SystemExit("ATLAS reports %r, not healthy" % status)
+      {{- with .Values.securityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+{{- end }}

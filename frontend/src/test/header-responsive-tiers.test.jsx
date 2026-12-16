@@ -332,6 +332,6 @@ describe('the overflow menu hangs off the bar', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open menu' }))
     const panel = document.getElementById('mobile-menu')
     expect(panel.style.top).toBe('87px')
-    expect(panel.style.maxHeight).toBe('calc(100vh - 87px)')
+    expect(panel.style.maxHeight).toBe('calc(var(--atlas-fixed-viewport-height, 100vh) - 87px)')
   })
 })

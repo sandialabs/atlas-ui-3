@@ -1,6 +1,6 @@
 # Adding Custom Canvas Renderers
 
-Last updated: 2026-01-19
+Last updated: 2026-12-11
 
 The canvas panel displays tool-generated files (PDFs, images, HTML, iframes). To add support for new file types (e.g., `.stl`, `.obj`, `.ipynb`):
 
@@ -10,6 +10,13 @@ The canvas panel displays tool-generated files (PDFs, images, HTML, iframes). To
 2. Frontend receives file metadata (filename, s3_key, type, viewer_hint/display type)
 3. Frontend fetches file content from `/api/files/download/{s3_key}` when needed
 4. `CanvasPanel` renders based on file type and viewer configuration
+
+Every canvas output -- `canvas_files`, `progress_artifacts`, `custom_ui`,
+`canvas_content` frames and stored `canvas_artifact` rows -- becomes one entry
+of the conversation's canvas history (`frontend/src/utils/canvasHistory.js`,
+held by `useFiles`, issue #1297). `CanvasPanel` renders the selected entry, so
+a new renderer only has to handle its file type inside a `files` entry; the
+header's previous/next control, copy and download work for it automatically.
 
 ## Built-in Viewers and Iframe Support
 

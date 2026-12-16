@@ -1,0 +1,13 @@
+{{- if and .Values.config.enabled (not .Values.config.existingConfigMap) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "atlas.fullname" . }}-config
+  labels:
+    {{- include "atlas.labels" (dict "ctx" . "component" "api") | nindent 4 }}
+data:
+  {{- range $path, $content := include "atlas.configFiles" . | fromYaml }}
+  {{ include "atlas.configKey" $path }}: |-
+    {{- $content | nindent 4 }}
+  {{- end }}
+{{- end }}

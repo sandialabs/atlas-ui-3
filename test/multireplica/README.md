@@ -49,6 +49,7 @@ Scaling") lists the code paths whose PRs must run it.
 | Side-effect tool | `harness/side_effect_mcp.py`, `harness/side_effect_keys.py` | stdio MCP server; every execution is appended to a shared file so tests can count them across replicas. Writer and reader share one key-to-filename function; the reader skips torn or undecodable lines |
 | Replicas | `harness/replica.py` | `uvicorn atlas.main:app` per replica, own port, process group, log and `.env`; environment built from scratch, `ENVIRONMENT=development` (required by `DEBUG_MODE`) and `PYTHON_DOTENV_DISABLED=1` so litellm's import-time `load_dotenv()` cannot pull in a `.env` found above the venv |
 | Client helpers | `harness/cluster.py` | agent-runs REST API (`launch`, `run_status`, `cancel`, `wait_terminal`), conversations, side-effect counts, `health`, `coordination` (as `ADMIN_USERS` identity `mr-admin@example.com`) |
+| OpenID provider | `harness/mock_oidc_idp.py` | in-process mock IdP for the OIDC tests: discovery, JWKS, signed ID tokens, PKCE, refresh-token rotation with replay counting |
 | Browser tab | `harness/ws_client.py` | chat WebSocket to one replica; `auto_approve` answers named tools the way the UI's auto-approve does |
 
 Replicas start once per session. The `cluster` fixture restarts or resumes any
@@ -101,6 +102,15 @@ answer. A message without directives is answered `ECHO: <message>`.
   `/admin/coordination` and `[COORD]` log lines, then recovered. The outage
   tests skip when the suite uses supplied `ATLAS_TEST_*_URL` servers.
   Expected behavior: `docs/admin/multi-replica-observability.md`.
+- `test_oidc_sessions_across_replicas.py`: OIDC login across **three**
+  replicas of their own (OIDC-only, issue #1292), with the test acting as the
+  load balancer: login started on one replica, callback on another, API and
+  WebSocket on a third; sessions survive replica restarts; a burst of
+  requests across replicas refreshes the access token at the IdP exactly
+  once with no refresh-token replay; logout on one replica ends the cookie
+  and open sockets everywhere; unfinished sign-ins stop at a retry page; a
+  Redis outage answers 503 (no IdP redirect, cookie kept) and recovers.
+  Also checks that no issued token or user email is readable in Redis.
 
 ## Writing a test
 
