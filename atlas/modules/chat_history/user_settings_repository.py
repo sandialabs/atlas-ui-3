@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 MAX_WORKSPACE_ID_LEN = 64
 
 _LIST_KEYS = ("selected_tools", "selected_prompts", "selected_data_sources")
-_BOOL_KEYS = ("rag_enabled", "agent_mode_enabled")
+_BOOL_KEYS = ("rag_enabled", "agent_mode_enabled", "auto_approve_tools")
 # key -> max length for optional string values
 _STRING_KEYS = {
     "active_workspace_id": MAX_WORKSPACE_ID_LEN,

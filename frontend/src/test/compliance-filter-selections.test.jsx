@@ -51,6 +51,8 @@ const h = vi.hoisted(() => ({
   features: { compliance_levels: true },
   defaultLevel: null,
   noteLocalChange: vi.fn(),
+  autoApprove: false,
+  updateSettings: vi.fn(),
   syncArgs: null,
   levelsLoaded: true,
   fullConfigLoaded: false,
@@ -142,6 +144,7 @@ vi.mock('../hooks/chat/useSelections', async (importActual) => {
       activePrompts: h.activePrompts,
       activePromptKey: h.activePromptKey,
       clearActivePrompt: h.clearActivePrompt,
+      applyWorkingContext: vi.fn(),
       selectedDataSources: h.selectedDataSources,
       ragEnabled: h.ragEnabled,
       toggleRagEnabled: vi.fn(),
@@ -182,7 +185,7 @@ vi.mock('../hooks/chat/useFiles', () => ({
 }))
 
 vi.mock('../hooks/useSettings', () => ({
-  useSettings: () => ({ settings: { maxIterations: 10, llmTemperature: 0.7 }, updateSettings: vi.fn() }),
+  useSettings: () => ({ settings: { maxIterations: 10, llmTemperature: 0.7, autoApproveTools: h.autoApprove }, updateSettings: h.updateSettings }),
 }))
 
 vi.mock('../hooks/chat/usePersistentState', () => ({
@@ -524,6 +527,28 @@ describe('security-level choices and the account working context', () => {
     renderChat()
     expect(h.syncArgs.revalidate({ compliance_level_filter: null }).settings).not.toHaveProperty('compliance_level_filter')
     h.features = { compliance_levels: true }
+  })
+
+  it('roams tool auto-approval: the settings toggle is a local choice, and a restore applies it', () => {
+    h.autoApprove = true
+    const { result } = renderChat()
+    expect(h.syncArgs.current.auto_approve_tools).toBe(true)
+    // Never carried over from another account's (or a pre-roaming) cache.
+    expect(h.syncArgs.defaults.auto_approve_tools).toBe(false)
+    h.noteLocalChange.mockClear()
+    h.updateSettings.mockClear()
+    act(() => { result.current.updateSettings({ autoApproveTools: false }) })
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['auto_approve_tools'])
+    expect(h.updateSettings).toHaveBeenCalledWith({ autoApproveTools: false })
+    // Other settings are not part of the roaming context.
+    h.noteLocalChange.mockClear()
+    act(() => { result.current.updateSettings({ compactMessages: false }) })
+    expect(h.noteLocalChange).not.toHaveBeenCalled()
+    // The account's saved "off" replaces this browser's cached "on".
+    h.updateSettings.mockClear()
+    act(() => { h.syncArgs.apply({ auto_approve_tools: false }) })
+    expect(h.updateSettings).toHaveBeenCalledWith({ autoApproveTools: false })
+    h.autoApprove = false
   })
 
   it('does not restore the saved context until the level definitions have loaded', () => {

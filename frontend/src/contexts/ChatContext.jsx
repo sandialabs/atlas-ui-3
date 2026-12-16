@@ -595,6 +595,9 @@ export const ChatProvider = ({ children }) => {
 	// conversation restore) chose something, so a late server copy is not
 	// applied over that choice (issue #1306).
 	const noteLocalContextChangeRef = useRef(() => {})
+	// Set once publishAutoApprove is defined below; restoring the saved context
+	// announces a restored auto-approval choice through it.
+	const publishAutoApproveRef = useRef(null)
 	// The team-library prompt key pinned by the conversation being opened
 	// (issue #1169), or null. A workspace restore triggered by that load --
 	// immediate or deferred until the workspace list arrives -- re-asserts it
@@ -839,8 +842,9 @@ export const ChatProvider = ({ children }) => {
 		if (complianceEnabled) ctx.compliance_level_filter = selections.complianceLevelFilter || null
 		// Where conversations are kept is the user's choice and roams too.
 		ctx.save_mode = saveMode
+		ctx.auto_approve_tools = settings?.autoApproveTools === true
 		return ctx
-	}, [saveMode, selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
+	}, [saveMode, settings?.autoApproveTools, selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
 	const { applyWorkingContext } = selections
 	const { setCurrentModel: setConfigModel, resetCurrentModelToDefault, currentModelAuto } = config
 	const { setAgentModeEnabled, agentModeAvailable } = agent
@@ -870,7 +874,12 @@ export const ChatProvider = ({ children }) => {
 			else if (level === null && !complianceRequired) storeComplianceFilter(null)
 		}
 		if (typeof ctx.save_mode === 'string') setSaveMode(ctx.save_mode)
-	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode])
+		if (typeof ctx.auto_approve_tools === 'boolean') {
+			updateSettings({ autoApproveTools: ctx.auto_approve_tools })
+			// The server-side run state follows the restored choice at once.
+			publishAutoApproveRef.current?.(ctx.auto_approve_tools)
+		}
+	}, [updateSettings, applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode])
 	const revalidateServerWorkingContext = useCallback(ctx => revalidateWorkingContext(ctx, {
 		tools: config.tools,
 		prompts: config.prompts,
@@ -903,6 +912,9 @@ export const ChatProvider = ({ children }) => {
 		active_prompt_key: null,
 		agent_mode_enabled: true,
 		compliance_level_filter: null,
+		// Off unless this account turned it on: a cache from before roaming
+		// settings (or another account) never carries it over.
+		auto_approve_tools: false,
 		...(legacyWorkingContextCache ? {} : { save_mode: 'none' }),
 	}), [legacyWorkingContextCache])
 	const workingContextSync = useWorkingContextSync({
@@ -3324,11 +3336,14 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		if (sent) lastPublishedAutoApproveRef.current = enabled === true
 		return sent
 	}, [])
+	publishAutoApproveRef.current = publishAutoApprove
 	const updateSettingsAndPublish = useCallback((patch) => {
+		const autoApprove = patch && Object.prototype.hasOwnProperty.call(patch, 'autoApproveTools')
+		// The user's auto-approval choice roams with the account (#1306); a
+		// restore of the saved context uses the raw setter.
+		if (autoApprove) noteLocalContextChangeRef.current(['auto_approve_tools'])
 		const next = updateSettings(patch)
-		if (patch && Object.prototype.hasOwnProperty.call(patch, 'autoApproveTools')) {
-			publishAutoApprove(patch.autoApproveTools === true)
-		}
+		if (autoApprove) publishAutoApprove(patch.autoApproveTools === true)
 		return next
 	}, [updateSettings, publishAutoApprove])
 	useEffect(() => {

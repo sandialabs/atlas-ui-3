@@ -4,8 +4,8 @@ Last updated: 2026-12-15
 
 Saved workspaces and each user's current working context (active workspace,
 selected tools, prompts and data sources, the RAG toggle, the active prompt,
-the selected model, agent mode, the security-level filter and where
-conversations are saved) are stored per user in ATLAS's persistent
+the selected model, agent mode, the security-level filter, where
+conversations are saved and tool auto-approval) are stored per user in ATLAS's persistent
 database, so they follow the user across browsers, devices, logins and server
 restarts. Browser storage is only a cache of them. Issue #1306.
 
@@ -109,6 +109,10 @@ Failures are never reported as success:
   existed keeps it and saves it to the account, so upgrading never silently
   stops saving conversations; a brand-new browser, or one last used by
   another account, starts from "not saved" without saving that as a choice.
+- Tool auto-approval roams too, and starts off: a browser's cached "on"
+  (from before roaming settings, or from another account) is never carried
+  into an account, so a user who turned it off elsewhere is asked again.
+  Other display and chat preferences in **Settings** stay per browser.
 - Signing out stops all pending saves and retries for that account, and the
   browser's cached selections are marked as the signed-in account's as soon as
   it is known, so another account never inherits them, even during an outage.

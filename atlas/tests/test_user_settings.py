@@ -551,3 +551,10 @@ def test_save_mode_round_trips_through_the_api(api):
     ignored = api.patch("/api/user-settings", json={"changes": {"save_mode": "cloud"}, "expected_version": 1})
     assert ignored.status_code == 200
     assert api.get("/api/user-settings").json()["settings"]["save_mode"] == "local"
+
+
+def test_auto_approve_tools_roams_as_a_bool():
+    assert normalize_settings({"auto_approve_tools": False}) == {"auto_approve_tools": False}
+    assert normalize_settings({"auto_approve_tools": True}) == {"auto_approve_tools": True}
+    # An explicit null never clears it.
+    assert normalize_settings({"auto_approve_tools": None}) == {}

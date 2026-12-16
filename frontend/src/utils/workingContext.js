@@ -36,6 +36,9 @@ export const WORKING_CONTEXT_KEYS = [
   'compliance_level_filter',
   // Where conversations are kept ('none', 'local' or 'server').
   'save_mode',
+  // Whether eligible tools run without asking: a security choice, so a
+  // browser's cached "on" must never outrank the account's "off".
+  'auto_approve_tools',
 ]
 
 const LIST_KEYS = new Set(['selected_tools', 'selected_prompts', 'selected_data_sources'])
