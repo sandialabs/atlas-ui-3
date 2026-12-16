@@ -9,7 +9,7 @@
  * rules are unit-testable.
  */
 import { parseGatewayModelKey } from './gatewayModels'
-import { isNonMcpPromptKey, isLibraryDraftKey } from '../hooks/chat/useSelections'
+import { isNonMcpPromptKey, isLibraryDraftKey, isUserPromptKey, isLibraryPromptKey } from '../hooks/chat/useSelections'
 import { CANVAS_TOOL } from '../constants/atlasTools'
 
 // Every key the server stores. Adding a user setting that should roam means
@@ -154,6 +154,15 @@ export function revalidateWorkingContext(settings, cfg) {
       && !isNonMcpPromptKey(activeKey) && !validPrompts.has(activeKey)) {
     out.active_prompt_key = null
     dropped.prompts += 1
+  }
+  // A custom or library prompt whose feature is off here cannot be used (the
+  // feature-disabled effect would clear it, and that clear would be saved over
+  // the account's choice). It is held back like an undefined security level:
+  // not applied, and kept saved for when the feature is available again.
+  if (typeof activeKey === 'string'
+      && ((cfg?.customPromptsEnabled === false && isUserPromptKey(activeKey))
+        || (cfg?.promptLibraryEnabled === false && isLibraryPromptKey(activeKey)))) {
+    delete out.active_prompt_key
   }
 
   const validSources = Array.isArray(cfg?.ragServers)

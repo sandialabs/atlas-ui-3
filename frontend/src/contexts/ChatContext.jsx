@@ -875,7 +875,9 @@ export const ChatProvider = ({ children }) => {
 		models: config.models,
 		llmGateways: config.llmGateways,
 		complianceLevels,
-	}), [config.tools, config.prompts, config.ragServers, config.models, config.llmGateways, complianceLevels])
+		customPromptsEnabled,
+		promptLibraryEnabled,
+	}), [config.tools, config.prompts, config.ragServers, config.models, config.llmGateways, complianceLevels, customPromptsEnabled, promptLibraryEnabled])
 	const workingContextDefaults = useMemo(() => ({
 		active_workspace_id: null,
 		selected_tools: [CANVAS_TOOL],

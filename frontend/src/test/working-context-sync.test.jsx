@@ -117,6 +117,20 @@ describe('working context helpers', () => {
     expect(selectionWorkingContext({ ...base, activePromptKey: null }).active_prompt_key).toBeNull()
   })
 
+  it('holds back a custom or library active prompt whose feature is off here', () => {
+    const off = { customPromptsEnabled: false, promptLibraryEnabled: false }
+    for (const key of ['userprompt:p1', 'libprompt:p2@latest']) {
+      // Not applied (so it is never cleared and saved back as null) ...
+      expect(revalidateWorkingContext({ active_prompt_key: key }, off).settings).not.toHaveProperty('active_prompt_key')
+      // ... and restored where the feature is on.
+      expect(revalidateWorkingContext({ active_prompt_key: key }, { customPromptsEnabled: true, promptLibraryEnabled: true })
+        .settings.active_prompt_key).toBe(key)
+    }
+    // Only the library being off holds back only library prompts.
+    expect(revalidateWorkingContext({ active_prompt_key: 'userprompt:p1' }, { customPromptsEnabled: true, promptLibraryEnabled: false })
+      .settings.active_prompt_key).toBe('userprompt:p1')
+  })
+
   it('restores the security-level filter only when this deployment defines it', () => {
     const complianceLevels = [{ name: 'UUR' }, { name: 'CUI' }]
     expect(revalidateWorkingContext({ compliance_level_filter: 'CUI' }, { complianceLevels }).settings)
@@ -939,5 +953,20 @@ describe('useWorkingContextSync', () => {
     expect(JSON.parse(second.body)).toEqual({ changes: { selected_tools: ['a', 'b'] }, expected_version: 2 })
     await new Promise(r => setTimeout(r, 900))
     expect(patchBodies(fetchMock)).toHaveLength(2)
+  })
+
+  it('does not save a clear over an active prompt whose feature is off on this device', async () => {
+    const fetchMock = vi.fn(async (url, init) => (init?.method === 'PATCH'
+      ? json(200, { settings: {}, version: 5 })
+      : json(200, { settings: { active_prompt_key: 'userprompt:p1', selected_tools: ['a'] }, version: 4 })))
+    vi.stubGlobal('fetch', fetchMock)
+    const revalidate = s => revalidateWorkingContext(s, { customPromptsEnabled: false, promptLibraryEnabled: false })
+    const { result } = renderHook(() => useHarness({
+      toast, revalidate, initial: { selected_tools: ['x'], active_prompt_key: null },
+    }))
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
+    expect(result.current.ctx.active_prompt_key).toBeNull()
+    await new Promise(r => setTimeout(r, 900))
+    expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')).toHaveLength(0)
   })
 })

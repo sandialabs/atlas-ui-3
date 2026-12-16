@@ -99,6 +99,8 @@ Failures are never reported as success:
   browser that remembers a different level does not prune restored
   selections and save the pruned set over the account. A level this
   deployment does not define is not applied; the browser keeps its own.
+  Likewise, a saved custom or team-library active prompt is not applied while
+  that feature is off, and it stays saved for when the feature is back.
 - Signing out stops all pending saves and retries for that account, and the
   browser's cached selections are marked as the signed-in account's as soon as
   it is known, so another account never inherits them, even during an outage.
