@@ -53,12 +53,12 @@ The CI/CD pipeline (`.github/workflows/ci.yml`) builds and tests in parallel:
    production-mode backend run uses `pytest-xdist` (`-n 2`).
 2. The production and runtime-only images are validated in separate jobs.
 3. On branch pushes a separate publish job pushes the multi-platform production
-   image only after the test and runtime-only jobs pass.
+   image only after the test, A2A interoperability, and runtime-only jobs pass.
 4. The non-blocking reverse-order backend run happens on pushes to `main`, not
    on pull requests. The production-mode e2e run stays on the PR path because
    debug mode changes the live server's auth behaviour.
 
-The pull-request status checks are `ci-test`, `production-image`, and
+The pull-request status checks include `ci-test`, `a2a-interop`, `production-image`, and
 `runtime-only-image`.
 
 ## Parallel Runs

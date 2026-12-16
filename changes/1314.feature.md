@@ -1,0 +1,1 @@
+Added opt-in inbound A2A 1.0 JSON-RPC interoperability for single-process ATLAS deployments, including agent discovery, task lifecycle management, conversation follow-ups and streaming. See `docs/admin/a2a.md` for configuration and deployment limitations.

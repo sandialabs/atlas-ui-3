@@ -74,7 +74,9 @@ def test_branch_publishing_is_gated_on_validation():
     workflow = _load("ci.yml")
     publish = workflow["jobs"]["publish-image"]
     assert publish["if"] == "github.event_name != 'pull_request'"
-    assert set(publish["needs"]) == {"test", "python-versions", "runtime-only-image"}
+    assert set(publish["needs"]) == {
+        "test", "python-versions", "runtime-only-image", "a2a-interop",
+    }
     # Every dependency must run on push, or publishing stops silently while CI
     # stays green.
     for dep in publish["needs"]:
@@ -204,13 +206,16 @@ def test_ci_jobs_run_independently_and_pr_tests_are_not_redundant():
     jobs = _load("ci.yml")["jobs"]
     assert set(jobs) == {
         "test",
+        "a2a-interop",
         "python-versions",
         "production-image",
         "runtime-only-image",
         "hardened-image",
         "publish-image",
     }
-    for name in ("test", "production-image", "runtime-only-image", "hardened-image"):
+    for name in (
+        "test", "a2a-interop", "production-image", "runtime-only-image", "hardened-image",
+    ):
         assert "needs" not in jobs[name]
 
     test_steps = {step.get("name"): step for step in jobs["test"]["steps"]}
