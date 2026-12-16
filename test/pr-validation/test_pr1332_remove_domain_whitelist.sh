@@ -1,5 +1,5 @@
 #!/bin/bash
-# Test script for issue #1331: remove the email domain whitelist.
+# Test script for PR #1332: remove the email domain whitelist (issue #1331).
 #
 # 1. The whitelist code, bundled config and test are gone, and no active code,
 #    deployment template or env example still names the feature.
