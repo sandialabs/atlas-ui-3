@@ -40,6 +40,9 @@ class AgentContext:
     # the user's "Use memory" switch, incognito and the compliance level.
     # Memory tools refuse to run unless it is exactly True.
     memory_enabled: bool = False
+    # The memory tools this turn offers (after any hook narrowed the list);
+    # None means the caller did not record them.
+    memory_tools: Optional[List[str]] = None
     # User opted into auto-approve for this turn. The tool gate reads the
     # run record when one is bound; this copy covers a turn that is not a
     # tracked run, so the decision still does not wait on a browser.

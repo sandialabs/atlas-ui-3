@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react'
 
 const BASE = '/api/memory'
 const EMPTY = Object.freeze([])
+const DEFAULT_FILTERS = Object.freeze({ q: '', topic: '', includeInactive: false })
 
 // A memory the assistant can no longer use and that the user cannot edit.
 export const isRetired = (m) => m?.status === 'invalidated' || m?.status === 'superseded'
@@ -43,7 +44,9 @@ export function useMemory(enabled = true, level = null) {
   const [status, setStatus] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
-  const [filters, setFilters] = useState({ q: '', topic: '', includeInactive: false })
+  // Filters belong to a level too: a topic picked at one level may not exist
+  // at the next, so a level change starts from the defaults.
+  const [filters, setFilters] = useState(DEFAULT_FILTERS)
   // The level the stored rows belong to. Rows are shown only while it matches
   // the level being rendered, so a level change never paints the previous
   // level's rows, topics or status, even for the one render before the reset
@@ -145,8 +148,10 @@ export function useMemory(enabled = true, level = null) {
     setStatus(null)
     setError(null)
     setLoading(false)
+    setFilters(DEFAULT_FILTERS)
+    filtersRef.current = DEFAULT_FILTERS
     if (enabled) {
-      loadList()
+      loadList(DEFAULT_FILTERS)
       loadTopics()
       loadStatus()
     }
@@ -187,7 +192,8 @@ export function useMemory(enabled = true, level = null) {
     status: current ? status : null,
     loading: current ? loading : enabled,
     error: current ? error : null,
-    filters, exportUrl,
+    filters: current ? filters : DEFAULT_FILTERS,
+    exportUrl,
     search, refresh, read, create, update, disable, enable, invalidate, remove, createTopic, deleteTopic,
   }
 }

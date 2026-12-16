@@ -301,3 +301,35 @@ async def test_model_topic_list_counts_only_live_memories():
     assert result.success, result.error
     (topic,) = json.loads(result.content)
     assert topic["active_count"] == 0 and "memory_count" not in topic
+
+
+@pytest.mark.asyncio
+async def test_execution_refuses_a_memory_tool_the_turn_did_not_offer():
+    """A hook kept only search: a write the model calls anyway is refused."""
+    service = _RecordingService()
+    context = _context(service, memory_tools=["atlas_memory_search"])
+    refused = await execute_memory_tool(_call(), MEMORY_WRITE_TOOL_NAME, context, _settings())
+    assert not refused.success and "not available" in refused.error
+    allowed = await execute_memory_tool(
+        _call(name="atlas_memory_search", query="q"), "atlas_memory_search", context, _settings(),
+    )
+    assert allowed.success, allowed.error
+    assert [c[0] for c in service.calls] == ["search"]
+
+
+@pytest.mark.parametrize("offered, present, absent", [
+    (list(MEMORY_TOOL_NAMES), [MEMORY_NUDGE], []),
+    (["atlas_memory_search"], ["atlas_memory_search"],
+     ["atlas_memory_write", "atlas_memory_list_topics", "atlas_memory_create_topic"]),
+    (["atlas_memory_write", "atlas_memory_list_topics"],
+     ["atlas_memory_write", "atlas_memory_list_topics"],
+     ["atlas_memory_search", "atlas_memory_create_topic", "Search first"]),
+])
+def test_nudge_names_only_offered_tools(offered, present, absent):
+    from atlas.application.chat.utilities.memory_turn import memory_nudge
+
+    text = memory_nudge(_settings(), offered)
+    for needle in present:
+        assert needle in text
+    for needle in absent:
+        assert needle not in text

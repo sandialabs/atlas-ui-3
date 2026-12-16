@@ -110,6 +110,38 @@ describe('useMemory level binding', () => {
     })
   })
 
+  it('starts a new level from default filters, not the previous level topic or query', async () => {
+    const { renderHook } = await import('@testing-library/react')
+    const { useMemory } = await import('../hooks/useMemory')
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+      const u = String(url)
+      if (u.includes('/topics')) return json({ topics: [{ name: 'old-topic' }] })
+      if (u.includes('/status')) return json({ count: 1, max: 5, read_only: false })
+      return json({ results: [] })
+    })
+    const seen = []
+    const { result, rerender } = renderHook(({ level }) => {
+      const api = useMemory(true, level)
+      seen.push({ level, filters: api.filters })
+      return api
+    }, { initialProps: { level: 'Old' } })
+    await act(async () => { await result.current.search({ q: 'port', topic: 'old-topic', includeInactive: true }) })
+    expect(result.current.filters).toEqual({ q: 'port', topic: 'old-topic', includeInactive: true })
+
+    seen.length = 0
+    spy.mockClear()
+    rerender({ level: 'New' })
+    await waitFor(() => expect(spy).toHaveBeenCalled())
+    seen.forEach((s) => expect(s.filters).toEqual({ q: '', topic: '', includeInactive: false }))
+    const listCalls = spy.mock.calls.map(([u]) => String(u)).filter((u) => !u.includes('/topics') && !u.includes('/status'))
+    expect(listCalls.length).toBeGreaterThan(0)
+    listCalls.forEach((u) => {
+      expect(u).toContain('classification=New')
+      expect(u).not.toContain('topic=old-topic')
+      expect(u).not.toContain('q=port')
+    })
+  })
+
   it('closes an open editor when the level changes', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
       const u = String(url)
@@ -145,5 +177,28 @@ describe('MemoryEditor before the record loads', () => {
     await act(async () => { resolveRead({ ...memory, revision: 4 }) })
     expect(screen.getByRole('button', { name: /Save/ })).not.toBeDisabled()
     expect(api.update).not.toHaveBeenCalled()
+  })
+
+  it('keeps every field read-only until the record arrives, so typing is never overwritten', async () => {
+    const { default: MemoryEditor } = await import('../components/MemoryEditor')
+    let resolveRead
+    const api = { read: vi.fn(() => new Promise((resolve) => { resolveRead = resolve })), update: vi.fn() }
+    const memory = { ...row('m1', 'A durable fact here.'), body: 'b', confidence: 'stated' }
+    const { container } = render(<MemoryEditor memory={memory} topics={[]} api={api} onClose={() => {}} />)
+    const fields = () => [...container.querySelectorAll('input, textarea, select')]
+    expect(fields().length).toBeGreaterThan(0)
+    fields().forEach((f) => expect(f).toBeDisabled())
+    expect(screen.getByRole('status')).toHaveTextContent(/Loading memory/)
+    await act(async () => { resolveRead({ ...memory, body: 'Full body from the server.', revision: 2 }) })
+    fields().forEach((f) => expect(f).not.toBeDisabled())
+    expect(screen.getByDisplayValue('Full body from the server.')).toBeInTheDocument()
+  })
+
+  it('leaves a new memory editable at once', async () => {
+    const { default: MemoryEditor } = await import('../components/MemoryEditor')
+    const api = { read: vi.fn(), create: vi.fn() }
+    const { container } = render(<MemoryEditor topics={[]} api={api} onClose={() => {}} />)
+    container.querySelectorAll('input, textarea, select').forEach((f) => expect(f).not.toBeDisabled())
+    expect(api.read).not.toHaveBeenCalled()
   })
 })

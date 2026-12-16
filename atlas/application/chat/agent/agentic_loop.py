@@ -348,6 +348,7 @@ class AgenticLoop(AgentLoopProtocol):
                     "incognito": context.incognito,
                     # Built-in memory switch for this turn (trusted, server-side).
                     "memory_enabled": context.memory_enabled is True,
+                    "memory_tools": context.memory_tools,
                     "auto_approve_tools": context.auto_approve_tools is True,
                     # Required so MCP tool calls reuse a persistent session via
                     # MCPSessionManager. Without it, call_tool() falls back to a

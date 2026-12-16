@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 from typing import List, Optional
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import defer
 
 from atlas.modules.chat_history.memory_models import (
@@ -32,10 +32,12 @@ from atlas.modules.chat_history.memory_models import (
 
 from .memory_partition import MemoryPartition
 from .memory_policy import MemoryPolicyError, as_utc, iso, utcnow
-from .memory_search import score_memory
+from .memory_search import candidate_terms, score_memory
 from .memory_topics import resolve_topics, topic_names_by_memory
 
 DEFAULT_MAX_PER_PARTITION = 5000
+# Most candidates a relevance-ranked search scores (newest first).
+RANKED_CANDIDATE_CAP = 500
 
 
 def _in_partition(model, partition: MemoryPartition):
@@ -43,6 +45,27 @@ def _in_partition(model, partition: MemoryPartition):
         model.user_email == partition.user_email,
         model.classification == partition.classification,
     )
+
+
+def _like_term(column, term: str):
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return func.lower(column).like(f"%{escaped}%", escape="\\")
+
+
+def _any_term_matches(partition: MemoryPartition, terms: List[str], full_scope: bool):
+    """SQL filter: the memory's summary, a topic name or (full) body contains a term."""
+    topic_hit = select(MemoryTopicMemberRecord.memory_id).join(
+        MemoryTopicRecord, MemoryTopicRecord.id == MemoryTopicMemberRecord.topic_id
+    ).where(
+        *_in_partition(MemoryTopicMemberRecord, partition),
+        *_in_partition(MemoryTopicRecord, partition),
+        or_(*[_like_term(MemoryTopicRecord.name, t) for t in terms]),
+    )
+    clauses = [_like_term(MemoryRecord.summary, t) for t in terms]
+    if full_scope:
+        clauses += [_like_term(MemoryRecord.body, t) for t in terms]
+    clauses.append(MemoryRecord.id.in_(topic_hit))
+    return or_(*clauses)
 
 
 def status_of(record: MemoryRecord, now) -> str:
@@ -271,15 +294,28 @@ class MemoryRepository:
                         MemoryTopicRecord.name.in_(wanted_topics),
                     )
                 ))
-            if scope == "summary":
+            full_scope = scope == "full"
+            if not full_scope:
                 # Results never carry the body, and summary-scope ranking does
                 # not read it: leave the (up to 64 KB) bodies in the database.
                 rows = rows.options(defer(MemoryRecord.body))
-            rows = rows.order_by(MemoryRecord.updated_at.desc(), MemoryRecord.id)
             ranked = bool(query and query.strip())
+            terms = candidate_terms(query) if ranked else None
+            if terms:
+                # Only rows that could score above zero are candidates: every
+                # term that scores is a substring of the summary, of a topic
+                # name or (full scope only) of the body, so this filter never
+                # drops a match. The cap below bounds what is left.
+                rows = rows.filter(_any_term_matches(partition, terms, full_scope))
+            rows = rows.order_by(MemoryRecord.updated_at.desc(), MemoryRecord.id)
             # Recency needs only one row past the limit (to report truncation);
-            # relevance ranking must score every candidate.
-            records = rows.all() if ranked else rows.limit(limit + 1).all()
+            # relevance ranks at most RANKED_CANDIDATE_CAP of the newest
+            # candidates, and says so through `truncated` when there were more.
+            cap = RANKED_CANDIDATE_CAP if ranked else limit
+            # A query of only stopwords cannot match anything.
+            records = [] if terms == [] else rows.limit(cap + 1).all()
+            capped = ranked and len(records) > cap
+            records = records[:cap] if ranked else records
             names = topic_names_by_memory(session, partition, [r.id for r in records])
             ranking = "recency"
             if ranked:
@@ -287,13 +323,19 @@ class MemoryRepository:
                 scored = []
                 for index, record in enumerate(records):
                     score = score_memory(
-                        query, record.summary, names.get(record.id, []), record.body, scope
+                        query,
+                        record.summary,
+                        names.get(record.id, []),
+                        # Never touch the deferred column in summary scope:
+                        # reading it would load each body one query at a time.
+                        record.body if full_scope else "",
+                        scope,
                     )
                     if score > 0:
                         scored.append((-score, index, record))
                 scored.sort(key=lambda item: (item[0], item[1]))
                 records = [item[2] for item in scored]
-            truncated = len(records) > limit
+            truncated = len(records) > limit or capped
             results = [
                 self._to_dict(r, names.get(r.id, []), now, full=False) for r in records[:limit]
             ]

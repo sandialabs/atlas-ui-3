@@ -53,7 +53,10 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
 
   const current = full || memory
   const retired = isRetired(current)
-  const locked = retired
+  // An existing memory stays read-only until its full record arrives: the
+  // load replaces the draft, so anything typed before then would be lost.
+  const pending = !!id && !full
+  const locked = retired || pending
   const set = (patch) => setDraft((d) => ({ ...d, ...patch }))
   const toggleTopic = (name) => set({
     topics: draft.topics.includes(name) ? draft.topics.filter((t) => t !== name) : [...draft.topics, name],
@@ -132,6 +135,7 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
     <section aria-label={id ? 'Memory details' : 'New memory'} className="bg-gray-700 rounded-lg p-4 space-y-3 border border-gray-600">
       <h3 className="text-sm font-medium text-gray-200">{id ? 'Memory' : 'New memory'}</h3>
       {id && current?.disabled && <p className="text-xs text-yellow-300">Disabled: hidden from the assistant until enabled.</p>}
+      {pending && !err && <p role="status" className="text-xs text-gray-400">Loading memory...</p>}
       {retired && (
         <p className="text-xs text-gray-300">
           Retired ({current.status}){current.invalidation_reason ? `: ${current.invalidation_reason}` : ''}. Kept for history only.
@@ -191,7 +195,7 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
         <button type="button" onClick={onClose} className={`${BTN} bg-gray-600 hover:bg-gray-500 text-gray-200`}>
           <X className="w-4 h-4" /> {id ? 'Close' : 'Cancel'}
         </button>
-        {!locked && (
+        {!retired && (
           <button
             type="button"
             onClick={save}

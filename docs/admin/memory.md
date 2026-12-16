@@ -1,6 +1,6 @@
 # Built-in Memory
 
-Last updated: 2026-12-07
+Last updated: 2026-12-15
 
 Built-in memory lets the model keep durable facts about a user across conversations: preferences, decisions and their reasons, stable facts about their work, lessons learned. Users manage their memories in the **Memory** tab of Tools & Settings and decide per browser whether the assistant may use them (**Use memory**, off by default).
 
@@ -25,7 +25,9 @@ The user never picks memory tools one by one. When a chat message arrives, the s
 3. the turn is not incognito (incognito means no memory reads and no memory writes);
 4. when compliance levels are enabled, a concrete level is selected. With "All Levels" memory is off; there is no setting to override this.
 
-When the turn has memory, every `atlas_memory_*` tool is added to the turn's tool list and a short instruction is appended to the system prompt telling the model to check memory and save durable facts. When it does not, the tools are removed from what the model is offered -- even if the client, a saved conversation or a hook named them -- and any call that still reaches the dispatcher is refused before the store is touched. A `UserPromptSubmit` hook can narrow the memory tools away like any other tool but cannot add them.
+When the turn has memory, every `atlas_memory_*` tool is added to the turn's tool list and a short instruction is appended to the system prompt telling the model to check memory and save durable facts. When it does not, the tools are removed from what the model is offered -- even if the client, a saved conversation or a hook named them -- and any call that still reaches the dispatcher is refused before the store is touched. A `UserPromptSubmit` hook can narrow the memory tools away like any other tool but cannot add them. The system-prompt instruction is built from the memory tools the turn finally offers, so a hook that keeps only `atlas_memory_search` leaves a search-only instruction, and execution refuses any memory tool outside that list. A hook that removes every memory tool turns memory off for that message and the user sees a warning saying so.
+
+Search ranks within one partition. A ranked search first narrows the candidates in the database to memories whose summary, topic names or (for `scope=full`) body contain a query term, then scores at most the 500 newest of them; `truncated` is set when there were more. Summary-scope searches never load memory bodies.
 
 If the user turned memory on but the turn cannot use it (incognito, no level, a model without tool support), the chat shows one warning line.
 

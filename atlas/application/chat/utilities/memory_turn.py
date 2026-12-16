@@ -23,8 +23,12 @@ from atlas.modules.mcp_tools.atlas_server import (
     normalize_tool_name,
 )
 from atlas.modules.mcp_tools.memory_tool_schemas import (
+    MEMORY_CREATE_TOPIC_TOOL_NAME,
+    MEMORY_LIST_TOPICS_TOOL_NAME,
     MEMORY_READ_TOOL_NAMES,
+    MEMORY_SEARCH_TOOL_NAME,
     MEMORY_TOOL_NAMES,
+    MEMORY_WRITE_TOOL_NAME,
 )
 from atlas.modules.memory.memory_partition import turn_memory_refusal
 
@@ -100,8 +104,60 @@ def apply_memory_tools(
     return out + list(names)
 
 
-def memory_nudge(app_settings: Any) -> str:
-    return MEMORY_NUDGE_READ_ONLY if memory_read_only(app_settings) else MEMORY_NUDGE
+def offered_memory_tools(tools: Optional[List[Any]]) -> List[str]:
+    """The memory tools in a turn's final tool list, in canonical order."""
+    names = {normalize_tool_name(t) for t in tools or []}
+    return [name for name in MEMORY_TOOL_NAMES if name in names]
+
+
+def _nudge_for(offered: List[str]) -> str:
+    """A nudge that names only tools the turn really offers."""
+    have = set(offered)
+    parts = [
+        "You have a durable memory for this user. The memory tools available this turn are: "
+        + ", ".join(offered) + "."
+    ]
+    if MEMORY_SEARCH_TOOL_NAME in have:
+        parts.append(
+            "Before answering, consider checking memory with atlas_memory_search for relevant "
+            "preferences, decisions or facts."
+        )
+    if MEMORY_WRITE_TOOL_NAME in have:
+        parts.append(
+            "When the user states something important and durable (a preference, a decision "
+            "and its reason, a stable fact about their work or environment, a lesson learned), "
+            "save it with atlas_memory_write."
+        )
+        if MEMORY_SEARCH_TOOL_NAME in have:
+            parts.append("Search first to avoid duplicates.")
+        parts.append(
+            "Do not save transient task state or secrets. Each memory is one fact: a "
+            "one-sentence summary plus detail, filed under at least two topics."
+        )
+        if MEMORY_LIST_TOPICS_TOOL_NAME in have and MEMORY_CREATE_TOPIC_TOOL_NAME in have:
+            parts.append(
+                "Reuse topics from atlas_memory_list_topics; create one with "
+                "atlas_memory_create_topic only when nothing fits."
+            )
+        elif MEMORY_LIST_TOPICS_TOOL_NAME in have:
+            parts.append("Use existing topics from atlas_memory_list_topics.")
+    return " ".join(parts)
+
+
+def memory_nudge(app_settings: Any, offered: Optional[List[str]] = None) -> str:
+    """The memory instructions for the system prompt.
+
+    ``offered`` is the turn's final list of memory tools (after any hook
+    narrowed it); the nudge never names a tool the model was not given.
+    """
+    if offered is None:
+        return MEMORY_NUDGE_READ_ONLY if memory_read_only(app_settings) else MEMORY_NUDGE
+    offered = [name for name in MEMORY_TOOL_NAMES if name in set(offered)]
+    if offered == list(MEMORY_TOOL_NAMES):
+        return MEMORY_NUDGE
+    if offered == list(MEMORY_READ_TOOL_NAMES):
+        return MEMORY_NUDGE_READ_ONLY
+    return _nudge_for(offered)
 
 
 def has_memory_tools(tools: Optional[List[Any]]) -> bool:

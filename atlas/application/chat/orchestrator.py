@@ -38,7 +38,7 @@ from .utilities.effective_tools import (
     has_search_tool,
     resolve_effective_tools,
 )
-from .utilities.memory_turn import apply_memory_tools, has_memory_tools
+from .utilities.memory_turn import apply_memory_tools, offered_memory_tools
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +328,12 @@ class ChatOrchestrator:
             "`atlas_search` tool is not available to this conversation, so the "
             "model could not read the sources you selected."
         )
+
+    async def _warn_memory_removed_by_hook(self, session: Session) -> None:
+        if session.context.get("memory_requested") is True:
+            await self.event_publisher.publish_warning(
+                message="Memory is unavailable for this message: a policy hook removed the memory tools."
+            )
 
     async def _warn_if_memory_unavailable(
         self, session: Session, model_supports_tools: bool, only_rag: bool
@@ -725,14 +731,24 @@ class ChatOrchestrator:
         # really send. A checkpoint written here is applied by the build
         # below; a failure leaves history untouched and the turn runs as is.
         turn_state["tools"] = list(effective_tools) if model_supports_tools else []
-        if session.context.get("memory_enabled") is True and not (
-            model_supports_tools and has_memory_tools(effective_tools)
-        ):
+        offered_memory = offered_memory_tools(effective_tools) if model_supports_tools else []
+        if session.context.get("memory_enabled") is True and not offered_memory:
             # The turn offers no memory tool (RAG-only, a model without tool
             # calling, or a hook narrowed them away): memory is off for the
             # rest of the turn, so the prompt carries no nudge naming tools
             # the model was never given and execution refuses any call.
             session.context["memory_enabled"] = False
+            if model_supports_tools and not only_rag:
+                # The other two cases were already reported before the hook
+                # ran; without this the switch would read as on while memory
+                # is silently off for the turn.
+                await self._warn_memory_removed_by_hook(session)
+        # The memory tools this turn really offers. The nudge is built from
+        # it, and execution refuses any memory tool outside it (a hook that
+        # keeps only atlas_memory_search leaves the model read-only).
+        session.context["memory_tools"] = (
+            offered_memory if session.context.get("memory_enabled") is True else []
+        )
         await self.turn_context.compact_before_turn(
             session, model, user_email, turn_state["tools"], auto_compact,
             kwargs.get("custom_system_prompt"),

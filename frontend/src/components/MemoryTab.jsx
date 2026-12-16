@@ -96,6 +96,7 @@ const MemoryTab = () => {
           </div>
 
           <form
+            key={`search:${level}`}
             role="search"
             onSubmit={(e) => { e.preventDefault(); api.search({ q: e.currentTarget.elements.q.value }) }}
             className="flex flex-wrap items-center gap-2"

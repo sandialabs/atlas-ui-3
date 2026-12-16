@@ -84,7 +84,11 @@ def test_summary_allows_listed_abbreviations():
     assert validate_summary("Prefer Postgres vs. DuckDB for shared deployments.")
 
 
-@pytest.mark.parametrize("value", ["1000000000d", "99999999y", "9999999999999w"])
+@pytest.mark.parametrize("value", [
+    "1000000000d", "99999999y", "9999999999999w",
+    # Valid ISO, but past datetime.max once converted to UTC.
+    "9999-12-31T23:59:59-01:00",
+])
 def test_huge_relative_expiry_is_a_policy_error(value):
     with pytest.raises(MemoryPolicyError):
         parse_expiry(value, utcnow())
@@ -189,6 +193,84 @@ def test_search_bounds_and_topic_filter_run_in_the_database(service):
     assert service.search(p, topics=["no-such-topic"])["results"] == []
 
 
+def _count_statements(factory):
+    from sqlalchemy import event
+
+    engine = factory().get_bind()
+    seen = []
+
+    def _record(conn, cursor, statement, *args):
+        seen.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _record)
+    return engine, _record, seen
+
+
+def test_summary_search_never_loads_bodies(service, factory):
+    """Ranked summary search is a fixed number of queries and never reads a body."""
+    from sqlalchemy import event
+
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+
+    def statements_for_search(count):
+        for i in range(count):
+            service.write(p, summary=f"Kubernetes fact {i} is recorded here.",
+                          body="secret body text", topics=["ops-notes", "network-facts"])
+        engine, hook, seen = _count_statements(factory)
+        try:
+            result = service.search(p, "kubernetes", limit=200)
+        finally:
+            event.remove(engine, "before_cursor_execute", hook)
+        return result, seen
+
+    few, few_sql = statements_for_search(1)
+    many, many_sql = statements_for_search(9)
+    assert len(few["results"]) == 1 and len(many["results"]) == 10
+    assert len(many_sql) == len(few_sql)
+    assert not any("body" in sql.split("FROM")[0] for sql in many_sql)
+
+
+def test_ranked_search_prefilters_without_losing_matches(service):
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts", "deploy-steps")
+    port = service.write(p, summary="The staging port is 8443 for deploys.", body="b",
+                         topics=["ops-notes", "network-facts"])
+    by_topic = service.write(p, summary="Rollbacks need a second approver.", body="b",
+                             topics=["deploy-steps", "ops-notes"])
+    in_body = service.write(p, summary="The office closes early on Fridays.",
+                            body="Mentions a deploy_key file.", topics=["ops-notes", "network-facts"])
+    # A plural query still meets the singular word through its stem.
+    assert [r["id"] for r in service.search(p, "ports")["results"]] == [port["id"]]
+    # A quoted phrase matches a hyphenated topic name.
+    assert [r["id"] for r in service.search(p, '"deploy steps"')["results"]] == [by_topic["id"]]
+    # Body text is a candidate only in full scope; "_" is literal, not a wildcard.
+    assert service.search(p, '"deploy_key"')["results"] == []
+    assert [r["id"] for r in service.search(p, '"deploy_key"', scope="full")["results"]] == [in_body["id"]]
+    assert service.search(p, '"deployxkey"', scope="full")["results"] == []
+    # Only stopwords: nothing can match.
+    assert service.search(p, "the of and")["results"] == []
+
+
+def test_ranked_search_is_capped_and_reports_it(service, monkeypatch):
+    from atlas.modules.memory import memory_repository
+
+    monkeypatch.setattr(memory_repository, "RANKED_CANDIDATE_CAP", 3)
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    written = [
+        service.write(p, summary=f"Kubernetes fact {i} is recorded here.", body="b",
+                      topics=["ops-notes", "network-facts"])
+        for i in range(5)
+    ]
+    result = service.search(p, "kubernetes", limit=20)
+    assert result["truncated"] is True
+    # At most the cap is scored (timestamps are per second, so which three
+    # of these same-second rows is decided by id).
+    assert len(result["results"]) == 3
+    assert {r["id"] for r in result["results"]} <= {m["id"] for m in written}
+
+
 def test_concurrent_edit_has_one_winner(service):
     p = MemoryPartition("a@x.com", "Internal")
     _seed_topics(service, p, "ops-notes", "network-facts")
@@ -209,6 +291,12 @@ def test_disable_hides_from_model_paths_only(service):
     with pytest.raises(MemoryNotFound):
         service.edit(p, m["id"], summary="Changed while disabled, which must fail.")
     assert service.list_topics(p)[0]["active_count"] == 0
+    # A topic whose only members are disabled reports none to the model.
+    from atlas.modules.memory.memory_tool_executor import _run
+
+    model_view = _run(service, p, "atlas_memory_list_topics", {}, {})
+    assert {t["name"]: t["active_count"] for t in model_view} == {"network-facts": 0, "ops-notes": 0}
+    assert all("memory_count" not in t for t in model_view)
     user_view = service.search(p, "port", for_model=False)["results"]
     assert [r["disabled"] for r in user_view] == [True]
     service.set_disabled(p, m["id"], False)

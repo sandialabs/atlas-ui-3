@@ -14,7 +14,7 @@ IDF would leak across partitions).
 from __future__ import annotations
 
 import re
-from typing import Iterable, List, Sequence
+from typing import Iterable, List, Optional, Sequence
 
 from .memory_policy import query_terms, stem
 
@@ -23,6 +23,32 @@ TOPIC_WEIGHT = 6.0
 BODY_WEIGHT = 1.0
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
+
+
+def candidate_terms(query: str) -> Optional[List[str]]:
+    """Substrings a memory must contain somewhere to score above zero.
+
+    A memory scores only if some field contains one of these, so a database
+    filter on them (summary, topic name, body) is a safe pre-filter:
+
+    * a token scores by prefixing a word, and its stem is a prefix of the
+      token, so the stem is a substring of that field;
+    * a quoted phrase scores as a substring, so each of its ASCII word runs is
+      a substring too -- and it lies inside one topic name, since names have no
+      spaces and their hyphens are what the phrase's spaces matched.
+
+    Returns ``[]`` when nothing in the query can score (only stopwords), and
+    ``None`` when a phrase has no ASCII word run to filter on.
+    """
+    phrases, tokens = query_terms(query)
+    terms: List[str] = []
+    for phrase in phrases:
+        runs = _WORD_RE.findall(phrase)
+        if not runs:
+            return None
+        terms.append(max(runs, key=len))
+    terms.extend(stem(token) for token in tokens)
+    return list(dict.fromkeys(terms))
 
 
 def _words(text: str) -> List[str]:

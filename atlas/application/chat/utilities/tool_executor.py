@@ -573,8 +573,10 @@ async def execute_single_tool(
                 else None
             )
             # Built-in memory text never reaches telemetry or log sidecars:
-            # keep the measurements, drop every content-bearing field.
-            memory_call = is_memory_tool(tool_name)
+            # keep the measurements, drop every content-bearing field. The
+            # name is resolved first, so a retired alias spelling of a memory
+            # tool is redacted too.
+            memory_call = is_memory_tool(normalize_tool_name(tool_name))
             if memory_call:
                 error_attr = "memory tool refused" if error_attr else None
             set_attrs(span, {
@@ -978,6 +980,9 @@ async def execute_single_tool(
                     # server-side (service.py). Memory tools refuse unless it
                     # is exactly True.
                     "memory_enabled": session_context.get("memory_enabled") is True,
+                    # The memory tools this turn offered (orchestrator); a
+                    # memory tool outside it is refused.
+                    "memory_tools": session_context.get("memory_tools"),
                     # pass update callback so MCP client can emit progress
                     "update_callback": update_callback,
                     # Per-turn scratchpad (agent mode only) that the built-in
@@ -1215,7 +1220,7 @@ def prepare_tool_arguments(tool_call, session_context: Dict[str, Any], tool_mana
                     # execute_single_tool turns this into a failed ToolResult, so
                     # the model is told and can reissue.
                     name = getattr(tool_call.function, "name", "<unknown>")
-                    if is_memory_tool(name):
+                    if is_memory_tool(normalize_tool_name(name)):
                         # Memory arguments carry memory text, which is never logged.
                         logger.warning(
                             "Failed to parse tool arguments as JSON for %s (%d chars, not logged)",

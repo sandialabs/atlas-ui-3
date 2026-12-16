@@ -90,7 +90,14 @@ def parse_when(value: str, now: datetime) -> datetime:
         ) from exc
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError as exc:
+        # e.g. 9999-12-31T23:59:59-01:00 is past datetime.max once in UTC.
+        raise MemoryPolicyError(
+            f"time {value!r} is out of range once converted to UTC; "
+            "use a date between the years 0002 and 9998"
+        ) from exc
 
 
 def parse_expiry(value: Optional[str], now: datetime) -> Optional[datetime]:

@@ -183,7 +183,11 @@ class MessageBuilder:
                 # switch), so the system prompt stays cacheable.
                 from atlas.application.chat.utilities.memory_turn import memory_nudge
 
-                nudge = memory_nudge(getattr(self._config_manager, "app_settings", None))
+                offered = session.context.get("memory_tools")
+                nudge = memory_nudge(
+                    getattr(self._config_manager, "app_settings", None),
+                    offered if isinstance(offered, list) else None,
+                )
                 system_prompt = f"{system_prompt}\n\n{nudge}" if system_prompt else nudge
             if system_prompt:
                 # The system prompt is sent exactly as selected: no timestamp

@@ -784,20 +784,29 @@ async def test_llm_call_span_records_error(monkeypatch, span_exporter):
 
 
 @pytest.mark.asyncio
-async def test_memory_tool_text_stays_out_of_spans_and_sidecars(span_exporter, monkeypatch, tmp_path):
-    """Built-in memory results keep their measurements but never their text."""
+@pytest.mark.parametrize("called_name", ["atlas_memory_search", "atlas_memory_find_alias"])
+async def test_memory_tool_text_stays_out_of_spans_and_sidecars(
+    span_exporter, monkeypatch, tmp_path, called_name
+):
+    """Built-in memory results keep their measurements but never their text.
+
+    The name is resolved before the check, so an alias spelling of a memory
+    tool is redacted the same way.
+    """
     from atlas.application.chat.utilities.tool_executor import execute_single_tool
     from atlas.domain.messages.models import ToolResult
+    from atlas.modules.mcp_tools import atlas_server
 
+    monkeypatch.setitem(atlas_server.LEGACY_TOOL_ALIASES, "atlas_memory_find_alias", "atlas_memory_search")
     monkeypatch.setenv("APP_LOG_DIR", str(tmp_path))
     monkeypatch.setenv("ATLAS_LOG_TOOL_OUTPUTS", "true")
     tool_call = MagicMock()
     tool_call.id = "call_mem"
-    tool_call.function.name = "atlas_memory_search"
+    tool_call.function.name = called_name
     tool_call.function.arguments = json.dumps({"query": "codeword"})
     tool_manager = MagicMock()
     tool_manager.get_tools_schema.return_value = [
-        {"function": {"name": "atlas_memory_search", "parameters": {"properties": {"query": {}}}}}
+        {"function": {"name": called_name, "parameters": {"properties": {"query": {}}}}}
     ]
     tool_manager.get_server_for_tool.return_value = "atlas"
     tool_manager.execute_tool = AsyncMock(return_value=ToolResult(

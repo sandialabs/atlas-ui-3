@@ -169,6 +169,7 @@ class AgentModeRunner:
             # Stashed on the session by ChatService for this turn (#925).
             incognito=bool(session.context.get("incognito", False)),
             memory_enabled=session.context.get("memory_enabled") is True,
+            memory_tools=session.context.get("memory_tools"),
             auto_approve_tools=session.context.get("auto_approve_tools") is True,
             # One register per turn, seeded from the numbers this conversation
             # has already used so ``[3]`` means one document for the whole

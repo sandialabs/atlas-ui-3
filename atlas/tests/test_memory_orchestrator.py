@@ -126,3 +126,61 @@ async def test_nudge_stays_when_memory_tools_are_offered():
     assert session.context["memory_enabled"] is True
     sent = tools_mode.await_args.kwargs["messages"]
     assert MEMORY_NUDGE in sent[0]["content"]
+
+
+class _KeepHook:
+    """A UserPromptSubmit hook that keeps only the listed tools."""
+
+    def __init__(self, keep):
+        self.keep = keep
+
+    def has_hooks(self, event):
+        return True
+
+    async def run_event(self, event, payload, session_context=None):
+        from atlas.hooks import HookOutcome
+
+        return HookOutcome(
+            verdict="modify",
+            modified=True,
+            payload={**payload, "selected_tools": list(self.keep)},
+        )
+
+
+@pytest.mark.asyncio
+async def test_hook_narrowed_memory_gets_a_nudge_naming_only_offered_tools(monkeypatch):
+    """A hook that keeps only search leaves a search-only nudge and turn."""
+    from atlas.application.chat.utilities.memory_turn import MEMORY_NUDGE
+
+    monkeypatch.setattr(
+        "atlas.application.chat.orchestrator.get_hook_manager",
+        lambda: _KeepHook(["atlas_memory_search"]),
+    )
+    tools_mode = AsyncMock(return_value={"mode": "tools"})
+    orch = _orchestrator(tools_mode)
+    session = await _run(orch, {"memory_enabled": True, "memory_requested": True}, None)
+    assert tools_mode.await_args.kwargs["selected_tools"] == ["atlas_memory_search"]
+    assert session.context["memory_tools"] == ["atlas_memory_search"]
+    system = tools_mode.await_args.kwargs["messages"][0]["content"]
+    assert MEMORY_NUDGE not in system
+    assert "atlas_memory_search" in system
+    for absent in ("atlas_memory_write", "atlas_memory_list_topics", "atlas_memory_create_topic"):
+        assert absent not in system
+    orch.event_publisher.publish_warning.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_hook_that_removes_every_memory_tool_warns(monkeypatch):
+    """The switch reads as on, so the user is told memory is off for this message."""
+    monkeypatch.setattr(
+        "atlas.application.chat.orchestrator.get_hook_manager", lambda: _KeepHook(["calc"]),
+    )
+    tools_mode = AsyncMock(return_value={"mode": "tools"})
+    orch = _orchestrator(tools_mode)
+    session = await _run(
+        orch, {"memory_enabled": True, "memory_requested": True}, ["calc"],
+    )
+    assert session.context["memory_enabled"] is False
+    assert session.context["memory_tools"] == []
+    orch.event_publisher.publish_warning.assert_awaited_once()
+    assert "policy hook" in orch.event_publisher.publish_warning.await_args.kwargs["message"]

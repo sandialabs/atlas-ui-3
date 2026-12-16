@@ -130,6 +130,9 @@ async def execute_memory_tool(
     refusal = turn_memory_refusal(context, app_settings)
     if refusal:
         return _refused(tool_call, refusal)
+    offered = context.get("memory_tools")
+    if isinstance(offered, list) and resolved_name not in offered:
+        return _refused(tool_call, f"{resolved_name} is not available in this turn.")
     if resolved_name not in MEMORY_READ_TOOL_NAMES and getattr(app_settings, "memory_read_only", False):
         return _refused(tool_call, "Memory is read-only on this deployment.")
     factory = context.get("factory")
