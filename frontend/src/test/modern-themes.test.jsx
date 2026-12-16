@@ -13,7 +13,8 @@ import {
 } from '../themes/themeRegistry'
 import { ACCENT_PRESETS, ACCENT_THEME_IDS } from '../themes/modernThemes.generated'
 import {
-  CUSTOMIZATION_STORAGE_KEY, DEFAULT_CUSTOMIZATION, applyCustomization, readCustomization,
+  CUSTOMIZATION_KEYS, CUSTOMIZATION_OPTIONS, CUSTOMIZATION_STORAGE_KEY, DEFAULT_CUSTOMIZATION,
+  applyCustomization, readCustomization,
   sanitizeCustomization,
 } from '../themes/themeCustomization'
 
@@ -241,6 +242,16 @@ describe('first paint for modern themes and customization', () => {
       .toEqual({ 'data-theme': 'light', 'data-atlas-theme': 'win95' })
     expect(firstPaint({ 'atlas-theme': 'oled-black', [CUSTOMIZATION_STORAGE_KEY]: '[[' }))
       .toEqual({ 'data-theme': 'dark', 'data-atlas-theme': 'oled-black' })
+  })
+
+  it('accepts exactly the runtime non-default enum values for every customization key', () => {
+    const match = bootstrap.match(/var choices = (\{.*?\});/)
+    expect(match).not.toBeNull()
+    const choices = JSON.parse(match[1])
+    expect(Object.keys(choices).sort()).toEqual([...CUSTOMIZATION_KEYS].sort())
+    for (const key of CUSTOMIZATION_KEYS) {
+      expect(choices[key], key).toEqual(CUSTOMIZATION_OPTIONS[key].slice(1).map(option => option.id))
+    }
   })
 
   it('offers the same accent presets and accent themes as the runtime', () => {

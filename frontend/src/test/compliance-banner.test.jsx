@@ -128,7 +128,7 @@ describe('ComplianceBanner', () => {
     const label = screen.getByText('UUR')
     expect(label.className).toContain('uppercase')
     expect(label.className).toContain('text-[10px]')
-    expect(label.className).toContain('sm:text-xs')
+    expect(label.className).toContain('sm:text-[12px]')
   })
 
   it('is not dismissible', () => {
@@ -182,8 +182,15 @@ describe('classification marking is independent of user theme customization', ()
       expect(el.style.backgroundColor).toBe('rgb(80, 43, 133)')
       const label = screen.getByText('CONTROLLED UNCLASSIFIED INFORMATION')
       expect(label.style.color).toBe('rgb(255, 255, 255)')
-      // Fixed pixel sizes: compact density (a root font-size change) cannot shrink it.
+      // Fixed pixel sizes and font: compact density (a root font-size change)
+      // and the body-font choice (--atlas-font-ui) cannot resize or restyle it.
       expect(label.className).toContain('text-[10px]')
+      expect(label.className).toContain('sm:text-[12px]')
+      expect(label.className).not.toMatch(/\btext-(xs|sm|base)\b/)
+      expect(el.className).toContain('min-h-[24px]')
+      expect(el.className).not.toMatch(/rem\]/)
+      expect(label.style.fontFamily).toContain('Inter')
+      expect(label.style.fontFamily).not.toContain('var(')
       unmount()
     } finally {
       for (const name of ['data-atlas-theme', ...Object.keys(attrs)]) root.removeAttribute(name)

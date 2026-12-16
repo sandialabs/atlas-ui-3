@@ -47,8 +47,13 @@ html[data-atlas-font="readable"] body {
 
 /* With an accent preset, header actions drawn as solid Atlas blue follow the
  * accent fill too (retro and modern themes already route them through
- * --atlas-accent-fill-*; this covers Light and Dark). */
+ * --atlas-accent-fill-*; this covers Light and Dark). This selector outranks
+ * Tailwind's hover:bg-blue-700, so it supplies its own hover shade: every
+ * preset fill carries white text, and darkening only raises its contrast. */
 :root[data-atlas-accent] .atlas-theme-header [class*="bg-blue-600"] {
   background-color: var(--atlas-accent-fill-bg);
   color: var(--atlas-accent-fill-fg);
+}
+:root[data-atlas-accent] .atlas-theme-header [class*="bg-blue-600"]:hover {
+  background-color: color-mix(in srgb, var(--atlas-accent-fill-bg) 85%, #000000);
 }

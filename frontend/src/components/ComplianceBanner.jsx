@@ -6,6 +6,8 @@ import {
   EDGE_STRIPE_BAND_HEIGHT,
 } from '../utils/complianceBanner'
 
+const CLASSIFICATION_FONT = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+
 // Persistent, full-width compliance classification banner (issue #1045).
 //
 // A security-context indicator, not an authorization mechanism: it never lets
@@ -38,7 +40,10 @@ function ComplianceBanner() {
   const bandStyle = stripeBandStyle(banner)
   const pattern = banner.pattern
   const striped = Boolean(pattern && pattern.type !== 'solid')
-  const textStyle = { color: banner.text_color || '#FFFFFF' }
+  // Sizes are in px and the font is fixed so the marking is identical under
+  // every theme and user customization (density scales rem, the body-font
+  // choice sets --atlas-font-ui; issue #1308).
+  const textStyle = { color: banner.text_color || '#FFFFFF', fontFamily: CLASSIFICATION_FONT }
   if (striped && pattern.type !== 'edge_stripes') {
     // Keep the label legible over a fully striped background by haloing it in
     // the banner's base color.
@@ -52,7 +57,7 @@ function ComplianceBanner() {
       data-testid="compliance-banner"
       data-level={banner.key}
       data-unknown={banner.unknown ? 'true' : 'false'}
-      className="relative w-full shrink-0 flex items-center justify-center px-3 min-h-[1.5rem] sm:min-h-[1.75rem] overflow-hidden select-none"
+      className="relative w-full shrink-0 flex items-center justify-center px-[12px] min-h-[24px] sm:min-h-[28px] overflow-hidden select-none"
       style={style}
     >
       {bandStyle && (
@@ -70,7 +75,7 @@ function ComplianceBanner() {
         </>
       )}
       <span
-        className="relative z-10 max-w-full truncate text-center text-[10px] sm:text-xs font-bold uppercase leading-tight tracking-[0.2em]"
+        className="relative z-10 max-w-full truncate text-center text-[10px] sm:text-[12px] font-bold uppercase leading-tight tracking-[0.2em]"
         style={textStyle}
       >
         {banner.label}
