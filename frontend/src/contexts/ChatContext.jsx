@@ -13,7 +13,7 @@ import { resolveLibrarySelection } from '../utils/libraryPromptSelection'
 import { usePersonas } from '../hooks/usePersonas'
 import { useWorkspaces, isStaleWorkspacePointer } from '../hooks/useWorkspaces'
 import { useWorkingContextSync } from '../hooks/useWorkingContextSync'
-import { revalidateWorkingContext, selectionWorkingContext } from '../utils/workingContext'
+import { revalidateWorkingContext, selectionWorkingContext, WORKING_CONTEXT_OWNER_KEY } from '../utils/workingContext'
 import { useAgentMode } from '../hooks/chat/useAgentMode'
 import { useMessages } from '../hooks/chat/useMessages'
 import { useFiles } from '../hooks/chat/useFiles'
@@ -837,8 +837,10 @@ export const ChatProvider = ({ children }) => {
 		// The level that decides which of these selections may be used roams
 		// with them (only where the deployment offers levels).
 		if (complianceEnabled) ctx.compliance_level_filter = selections.complianceLevelFilter || null
+		// Where conversations are kept is the user's choice and roams too.
+		ctx.save_mode = saveMode
 		return ctx
-	}, [selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
+	}, [saveMode, selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
 	const { applyWorkingContext } = selections
 	const { setCurrentModel: setConfigModel, resetCurrentModelToDefault, currentModelAuto } = config
 	const { setAgentModeEnabled, agentModeAvailable } = agent
@@ -867,7 +869,8 @@ export const ChatProvider = ({ children }) => {
 			if (typeof level === 'string' && level) storeComplianceFilter(level)
 			else if (level === null && !complianceRequired) storeComplianceFilter(null)
 		}
-	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter])
+		if (typeof ctx.save_mode === 'string') setSaveMode(ctx.save_mode)
+	}, [applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode])
 	const revalidateServerWorkingContext = useCallback(ctx => revalidateWorkingContext(ctx, {
 		tools: config.tools,
 		prompts: config.prompts,
@@ -875,9 +878,22 @@ export const ChatProvider = ({ children }) => {
 		models: config.models,
 		llmGateways: config.llmGateways,
 		complianceLevels,
+		complianceRequired,
 		customPromptsEnabled,
 		promptLibraryEnabled,
-	}), [config.tools, config.prompts, config.ragServers, config.models, config.llmGateways, complianceLevels, customPromptsEnabled, promptLibraryEnabled])
+		chatHistoryEnabled: !!config.features?.chat_history,
+	}), [config.tools, config.prompts, config.ragServers, config.models, config.llmGateways, complianceLevels, complianceRequired, customPromptsEnabled, promptLibraryEnabled, config.features?.chat_history])
+	// A save mode stored by a browser with no owner marker predates roaming
+	// settings: it is kept (and saved as the account's) rather than reset,
+	// which would silently stop saving conversations for every upgrading
+	// user. A brand-new browser (nothing stored) and a cache marked as another
+	// account's start from "not saved", which is never saved as a choice.
+	const legacyWorkingContextCache = useMemo(() => {
+		try {
+			return localStorage.getItem(WORKING_CONTEXT_OWNER_KEY) === null
+				&& localStorage.getItem('chatui-save-mode') !== null
+		} catch { return false }
+	}, [])
 	const workingContextDefaults = useMemo(() => ({
 		active_workspace_id: null,
 		selected_tools: [CANVAS_TOOL],
@@ -887,7 +903,8 @@ export const ChatProvider = ({ children }) => {
 		active_prompt_key: null,
 		agent_mode_enabled: true,
 		compliance_level_filter: null,
-	}), [])
+		...(legacyWorkingContextCache ? {} : { save_mode: 'none' }),
+	}), [legacyWorkingContextCache])
 	const workingContextSync = useWorkingContextSync({
 		enabled: workingContextSyncEnabled,
 		user: config.user,
@@ -915,6 +932,12 @@ export const ChatProvider = ({ children }) => {
 		noteLocalContextChangeRef.current(['compliance_level_filter'])
 		storeComplianceFilter(level)
 	}, [storeComplianceFilter])
+	// The header's save-mode choice is a local choice; a restore uses the raw
+	// setter.
+	const userSetSaveMode = useCallback(next => {
+		noteLocalContextChangeRef.current(['save_mode'])
+		setSaveMode(next)
+	}, [setSaveMode])
 	const userSetAgentModeEnabled = useCallback(value => {
 		noteLocalContextChangeRef.current(['agent_mode_enabled'])
 		setAgentModeEnabled(value)
@@ -2135,8 +2158,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// level would show the conversation's level but keep refusing every
 			// continuation under the stale one.
 			if (complianceEnabled && recordedBound) {
-				// A conversation restore outranks a late load of the saved context.
-				noteLocalContextChangeRef.current()
+				// A conversation restore outranks a late load of the saved context,
+				// even when the recorded level equals the one already shown.
+				noteLocalContextChangeRef.current(['compliance_level_filter'])
 				selections.setComplianceLevelFilter(recorded.level)
 			}
 			// The exact team-library version this conversation ran with (issue
@@ -2781,7 +2805,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			: { recorded: false, invalid: recovered.state === 'invalid' }
 		setActiveConversationClassification(recovered)
 		if (complianceEnabled && (recovered.state === 'classified' || recovered.state === 'unclassified')) {
-			noteLocalContextChangeRef.current()
+			noteLocalContextChangeRef.current(['compliance_level_filter'])
 			selections.setComplianceLevelFilter(recovered.level)
 		}
 		// Message.jsx renders an unrecognised system subtype from `content`, not
@@ -3545,7 +3569,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		refreshConfig: config.refreshConfig,
 		configReady: config.configReady,
 		saveMode,
-		setSaveMode,
+		setSaveMode: userSetSaveMode,
 		activeConversationId,
 		loadSavedConversation,
 		refreshJoinedConversation,

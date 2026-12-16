@@ -45,7 +45,17 @@ _STRING_KEYS = {
     "compliance_level_filter": MAX_SELECTION_KEY_LEN,
 }
 
-ALLOWED_KEYS = frozenset(_LIST_KEYS) | frozenset(_BOOL_KEYS) | frozenset(_STRING_KEYS)
+# key -> the values it may take. Absent or invalid values are dropped, never
+# stored; these keys have no "cleared" state.
+_ENUM_KEYS = {
+    # Where conversations are kept: a preference the user chooses, so it
+    # follows them like their selections.
+    "save_mode": ("none", "local", "server"),
+}
+
+ALLOWED_KEYS = (
+    frozenset(_LIST_KEYS) | frozenset(_BOOL_KEYS) | frozenset(_STRING_KEYS) | frozenset(_ENUM_KEYS)
+)
 
 
 class SettingsVersionConflict(Exception):
@@ -99,6 +109,9 @@ def normalize_settings(changes: Any) -> Dict[str, Any]:
             # value is dropped so it can never clear the stored value.
             if normalized is not _INVALID:
                 out[key] = normalized
+        elif key in _ENUM_KEYS:
+            if isinstance(value, str) and value in _ENUM_KEYS[key]:
+                out[key] = value
     return out
 
 

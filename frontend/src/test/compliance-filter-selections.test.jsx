@@ -492,6 +492,40 @@ describe('security-level choices and the account working context', () => {
       .toBeLessThan(h.setComplianceLevelFilter.mock.invocationCallOrder.at(-1))
   })
 
+  it('roams the save mode: the header choice is a local choice and part of the synced context', () => {
+    const { result } = renderChat()
+    expect(h.syncArgs.current.save_mode).toBe('none')
+    h.noteLocalChange.mockClear()
+    act(() => result.current.setSaveMode('server'))
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['save_mode'])
+  })
+
+  it('does not reset an upgrading browser\'s save mode, but does reset another account\'s', () => {
+    localStorage.removeItem('chatui-working-context-owner')
+    // A brand-new browser: nothing stored, so the default is not a choice.
+    localStorage.removeItem('chatui-save-mode')
+    renderChat()
+    expect(h.syncArgs.defaults.save_mode).toBe('none')
+    // No owner marker but a stored save mode: the cache predates roaming,
+    // so its save mode is kept.
+    localStorage.setItem('chatui-save-mode', JSON.stringify('server'))
+    renderChat()
+    expect(h.syncArgs.defaults).not.toHaveProperty('save_mode')
+    // Another account's cache starts from "not saved".
+    localStorage.setItem('chatui-working-context-owner', 'someone-else@example.com')
+    renderChat()
+    expect(h.syncArgs.defaults.save_mode).toBe('none')
+    localStorage.removeItem('chatui-working-context-owner')
+    localStorage.removeItem('chatui-save-mode')
+  })
+
+  it('holds back a saved "all levels" preference where a level is required', () => {
+    h.features = { compliance_levels: true, compliance_level_required: true }
+    renderChat()
+    expect(h.syncArgs.revalidate({ compliance_level_filter: null }).settings).not.toHaveProperty('compliance_level_filter')
+    h.features = { compliance_levels: true }
+  })
+
   it('does not restore the saved context until the level definitions have loaded', () => {
     h.fullConfigLoaded = true
     h.levelsLoaded = false

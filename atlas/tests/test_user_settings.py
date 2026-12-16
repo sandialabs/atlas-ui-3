@@ -535,3 +535,19 @@ def test_compliance_level_filter_roams_and_clears(api):
     )
     assert cleared.json()["version"] == 2
     assert cleared.json()["settings"]["compliance_level_filter"] is None
+
+
+def test_save_mode_roams_and_rejects_unknown_values():
+    assert normalize_settings({"save_mode": "server"}) == {"save_mode": "server"}
+    # An unknown, mistyped or null value is ignored, never stored or cleared.
+    for bad in ("cloud", "", None, 1, " server"):
+        assert normalize_settings({"save_mode": bad}) == {}
+
+
+def test_save_mode_round_trips_through_the_api(api):
+    saved = api.patch("/api/user-settings", json={"changes": {"save_mode": "local"}, "expected_version": 0})
+    assert saved.status_code == 200
+    assert saved.json()["settings"]["save_mode"] == "local"
+    ignored = api.patch("/api/user-settings", json={"changes": {"save_mode": "cloud"}, "expected_version": 1})
+    assert ignored.status_code == 200
+    assert api.get("/api/user-settings").json()["settings"]["save_mode"] == "local"

@@ -131,6 +131,23 @@ describe('working context helpers', () => {
       .settings.active_prompt_key).toBe('userprompt:p1')
   })
 
+  it('holds back an "all levels" preference where a level is required', () => {
+    const complianceLevels = [{ name: 'UUR' }, { name: 'CUI' }]
+    expect(revalidateWorkingContext({ compliance_level_filter: null }, { complianceLevels, complianceRequired: true }).settings)
+      .not.toHaveProperty('compliance_level_filter')
+    expect(revalidateWorkingContext({ compliance_level_filter: 'CUI' }, { complianceLevels, complianceRequired: true }).settings)
+      .toEqual({ compliance_level_filter: 'CUI' })
+  })
+
+  it('restores a save mode only when it is one of ours and usable here', () => {
+    expect(revalidateWorkingContext({ save_mode: 'server' }, { chatHistoryEnabled: true }).settings).toEqual({ save_mode: 'server' })
+    expect(revalidateWorkingContext({ save_mode: 'local' }, { chatHistoryEnabled: false }).settings).toEqual({ save_mode: 'local' })
+    // Server saving where chat history is off: held back, kept for the account.
+    expect(revalidateWorkingContext({ save_mode: 'server' }, { chatHistoryEnabled: false }).settings).not.toHaveProperty('save_mode')
+    expect(revalidateWorkingContext({ save_mode: 'cloud' }, {}).settings).not.toHaveProperty('save_mode')
+    expect(diffWorkingContext({ save_mode: 'server' }, { save_mode: 'none' })).toEqual({ save_mode: 'server' })
+  })
+
   it('restores the security-level filter only when this deployment defines it', () => {
     const complianceLevels = [{ name: 'UUR' }, { name: 'CUI' }]
     expect(revalidateWorkingContext({ compliance_level_filter: 'CUI' }, { complianceLevels }).settings)

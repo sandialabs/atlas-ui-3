@@ -4,7 +4,8 @@ Last updated: 2026-12-15
 
 Saved workspaces and each user's current working context (active workspace,
 selected tools, prompts and data sources, the RAG toggle, the active prompt,
-the selected model, agent mode and the security-level filter) are stored per user in ATLAS's persistent
+the selected model, agent mode, the security-level filter and where
+conversations are saved) are stored per user in ATLAS's persistent
 database, so they follow the user across browsers, devices, logins and server
 restarts. Browser storage is only a cache of them. Issue #1306.
 
@@ -100,7 +101,14 @@ Failures are never reported as success:
   selections and save the pruned set over the account. A level this
   deployment does not define is not applied; the browser keeps its own.
   Likewise, a saved custom or team-library active prompt is not applied while
-  that feature is off, and it stays saved for when the feature is back.
+  that feature is off, a saved "All levels" is not applied where a level is
+  required, and a saved "Saved to server" mode is not applied where chat
+  history is off; each stays saved for the devices that can use it.
+- The conversation save mode (not saved, this browser, server) roams like the
+  selections. A browser that stored a save mode before roaming settings
+  existed keeps it and saves it to the account, so upgrading never silently
+  stops saving conversations; a brand-new browser, or one last used by
+  another account, starts from "not saved" without saving that as a choice.
 - Signing out stops all pending saves and retries for that account, and the
   browser's cached selections are marked as the signed-in account's as soon as
   it is known, so another account never inherits them, even during an outage.

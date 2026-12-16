@@ -55,6 +55,8 @@ class UserSettingsChanges(BaseModel):
     selected_model: Optional[str] = None
     compliance_level_filter: Optional[str] = None
     agent_mode_enabled: Optional[bool] = None
+    # "none", "local" or "server"; any other value is ignored, not stored.
+    save_mode: Optional[str] = None
 
 
 class UpdateUserSettingsRequest(BaseModel):

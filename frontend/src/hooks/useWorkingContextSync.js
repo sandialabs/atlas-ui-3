@@ -1,12 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { diffWorkingContext, describeDropped, rebaseEdits } from '../utils/workingContext'
+import { diffWorkingContext, describeDropped, rebaseEdits, WORKING_CONTEXT_OWNER_KEY } from '../utils/workingContext'
 import { isKnownUser } from '../utils/userStorage'
 import { calculateBackoffDelay } from './usePollingWithBackoff'
 
-// Which account the browser's cached working context belongs to. Selection
-// keys in localStorage are shared by everyone on a browser profile, so a new
-// account must not inherit the previous one's tools and sources.
-export const WORKING_CONTEXT_OWNER_KEY = 'chatui-working-context-owner'
+export { WORKING_CONTEXT_OWNER_KEY }
 
 const WRITE_DEBOUNCE_MS = 700
 // A failed save is retried on its own schedule, with exponential backoff and

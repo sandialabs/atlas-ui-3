@@ -11,6 +11,12 @@
 import { parseGatewayModelKey } from './gatewayModels'
 import { isNonMcpPromptKey, isLibraryDraftKey, isUserPromptKey, isLibraryPromptKey } from '../hooks/chat/useSelections'
 import { CANVAS_TOOL } from '../constants/atlasTools'
+import { SAVE_MODES } from './saveModeConfig'
+
+// Which account the browser's cached working context belongs to. Selection
+// keys in localStorage are shared by everyone on a browser profile, so a new
+// account must not inherit the previous one's tools and sources.
+export const WORKING_CONTEXT_OWNER_KEY = 'chatui-working-context-owner'
 
 // Every key the server stores. Adding a user setting that should roam means
 // adding it here, to the server's closed shape (user_settings_repository.py)
@@ -28,6 +34,8 @@ export const WORKING_CONTEXT_KEYS = [
   // used, so it roams with them: a browser pruning restored selections by
   // its own remembered level would otherwise save the pruned set back.
   'compliance_level_filter',
+  // Where conversations are kept ('none', 'local' or 'server').
+  'save_mode',
 ]
 
 const LIST_KEYS = new Set(['selected_tools', 'selected_prompts', 'selected_data_sources'])
@@ -205,6 +213,19 @@ export function revalidateWorkingContext(settings, cfg) {
     } else if (typeof level === 'string' && Array.isArray(cfg?.complianceLevels) && cfg.complianceLevels.length
         && !cfg.complianceLevels.some(l => l?.name === level)) {
       delete out.compliance_level_filter
+    } else if (level === null && cfg?.complianceRequired) {
+      // "All levels" does not exist where a level is required: the browser
+      // keeps its required level, and the account keeps its preference.
+      delete out.compliance_level_filter
+    }
+  }
+
+  // A save mode is only applied if it is one of ours and usable here: server
+  // saving where chat history is off is held back (the account keeps it).
+  if ('save_mode' in out) {
+    if (!SAVE_MODES.includes(out.save_mode)
+        || (out.save_mode === 'server' && cfg?.chatHistoryEnabled === false)) {
+      delete out.save_mode
     }
   }
 
