@@ -1,6 +1,6 @@
 # Configuration Architecture
 
-Last updated: 2026-12-11
+Last updated: 2026-12-15
 
 The application uses a layered configuration system that loads settings from two primary sources in the following order of precedence:
 
@@ -68,7 +68,17 @@ FEATURE_RETRO_THEMES_ENABLED=true
 ATLAS_ALLOWED_THEMES=light,dark,windows-xp-luna,dos-cga
 ```
 
-Unlisted or unrecognized theme IDs are never selectable. If a user's saved
+The modern and accessibility themes (issue #1308: OLED Black, Warm Paper,
+Focus Minimal, Nord, Catppuccin, Tokyo Night, Gruvbox, Solarized, Rose Pine,
+High Contrast and Colorblind-Safe) are not governed by these settings: like
+Light and Dark they are always bundled and always offered, and listing them in
+`ATLAS_ALLOWED_THEMES` has no effect. They are generated palettes applied
+through the same CSS custom properties as Light/Dark, with no extra
+stylesheet, remote asset or window chrome. Users can also pick an accent
+preset, density, message width and body font; these are fixed enum choices
+stored in the browser, never free-form CSS.
+
+Unlisted or unrecognized retro theme IDs are never selectable. If a user's saved
 choice is revoked, Atlas shows that theme's safe Light/Dark base instead of
 rendering a restricted stylesheet. The saved choice and favorites remain in
 local storage so re-authorizing the theme restores the prior preference.

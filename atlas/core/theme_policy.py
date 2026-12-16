@@ -1,9 +1,11 @@
-"""Administrator-controlled allowlist of Atlas themes.
+"""Administrator-controlled allowlist of Atlas retro themes.
 
 The base Light/Dark themes always remain permitted so disabled build/runtime
 feature gates and revoked retro choices have an unambiguous safe fallback.
 Only exact known local theme IDs can enter policy; no remote assets or code.
 Keep the static retro ID catalog in sync with the frontend generated modes.
+The modern/accessibility themes (issue #1308) are always permitted by the
+frontend, like Light/Dark, so they never need to appear in this policy.
 """
 from __future__ import annotations
 

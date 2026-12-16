@@ -1,6 +1,6 @@
 # Tools and Settings Panel (issue #836)
 
-Last updated: 2026-12-12
+Last updated: 2026-12-15
 
 The top bar used to carry three separate entry points -- a wrench for tools and
 integrations, a gear for settings, and a sun/moon for the theme. They are now
@@ -75,10 +75,42 @@ the retro preset and only change its base mode.
 
 ## Theme gallery
 
-When your administrator has turned retro themes on, **General** also shows a
-**Theme gallery** below Appearance with the 53 Retro Design System themes plus
-the classic Light and Dark. Picking a theme applies it immediately and it is
-saved per browser.
+**General** shows a **Theme gallery** below Appearance. It is grouped into
+sections (issue #1308):
+
+- **Standard**: the classic Light and Dark.
+- **Modern**: OLED Black (pure black for night and mobile use), Warm Paper (a
+  low-glare sepia for long reading), Focus Minimal (slate and navy), and the
+  developer palettes Nord, Catppuccin Mocha and Latte, Tokyo Night, Gruvbox
+  Dark, Solarized Dark and Light, and Rose Pine.
+- **Accessibility**: High Contrast Dark and Light (WCAG AAA 7:1 text, explicit
+  borders, heavier focus rings, colorblind-safe status colors) and
+  Colorblind-Safe Dark and Light (blue/orange status colors instead of
+  red/green pairs).
+- **Retro**: the 53 Retro Design System themes, shown only when your
+  administrator has turned retro themes on.
+
+Standard, Modern and Accessibility themes are always available. Picking a
+theme applies it immediately and it is saved per browser.
+
+### Personalize
+
+Above the gallery, **Personalize** layers your own preferences over the theme.
+Each is a fixed list of choices, saved per browser next to your theme:
+
+- **Accent color**: Theme default, Blue, Emerald, Amber, Violet or Rose. Changes
+  links, header accents, focus rings, the send button and your message
+  bubbles. Each preset is tuned per theme so text stays readable. Retro themes
+  keep their own accents, so the control is disabled while one is applied.
+- **Density**: Comfortable or Compact (slightly smaller text and spacing
+  everywhere).
+- **Message width**: Full width, or a Narrow reading column for long answers.
+- **Body font**: Theme default, System sans, Editorial serif, Monospace, or
+  Readable (relaxed letter and line spacing, using a hyperlegible font if
+  one is installed on your computer). Code blocks stay monospace.
+
+Classification banners and security badges never change with any of these
+options.
 
 - **Find a theme** searches names, eras, and tags (for example `windows`,
   `terminal`, or `1995`). **Design category** narrows the list to one era.
@@ -95,7 +127,7 @@ saved per browser.
 Every theme keeps message, tool, approval, and log text at WCAG AA contrast
 (4.5:1), and classification and security badges look the same in every theme.
 
-### When the gallery is missing
+### When the Retro section is missing
 
 Retro themes are controlled by two administrator flags (see
 [Configuration](../../admin/configuration.md#retro-themes)):
@@ -105,7 +137,8 @@ Retro themes are controlled by two administrator flags (see
 - `FEATURE_RETRO_THEMES_ENABLED` (run time, default off) decides whether it is
   offered.
 
-When either is off, General shows only the Light/Dark toggle. If you had picked
+When either is off, the gallery shows only its Standard, Modern and
+Accessibility sections. If you had picked
 a retro theme earlier, Atlas shows its base Light or Dark mode instead, from the
 first paint, and keeps your choice: it comes back if the administrator turns
 the themes on again.

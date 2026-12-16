@@ -14,7 +14,7 @@ import SettingsPanel from '../components/SettingsPanel'
 import { ThemeProvider, useTheme } from '../contexts/ThemeContext'
 import { useChat } from '../contexts/ChatContext'
 import {
-  THEME_REGISTRY, effectiveThemeId, isKnownThemeId, RETRO_THEMES_IN_BUILD,
+  MODERN_THEMES, THEME_REGISTRY, effectiveThemeId, isKnownThemeId, RETRO_THEMES_IN_BUILD,
 } from '../themes/themeRegistry'
 import { RETRO_THEME_MODES } from '../themes/retroThemeModes.generated'
 import * as disabledModule from '../themes/retro/retroThemes.disabled'
@@ -146,9 +146,9 @@ describe('VITE_FEATURE_RETRO_THEMES build flag', () => {
     expect(readFileSync('src/main.jsx', 'utf8')).toContain("import './themes/baseThemes.generated.css'")
   })
 
-  it('this test build includes the catalog (55 registered themes)', () => {
+  it('this test build includes the catalog (70 registered themes: 2 base, 15 modern, 53 retro)', () => {
     expect(RETRO_THEMES_IN_BUILD).toBe(true)
-    expect(THEME_REGISTRY).toHaveLength(55)
+    expect(THEME_REGISTRY).toHaveLength(70)
   })
 })
 
@@ -177,10 +177,15 @@ describe('FEATURE_RETRO_THEMES_ENABLED run-time flag', () => {
     expect(screen.getByRole('button', { name: /Switch to light mode/ })).toBeInTheDocument()
   })
 
-  it('hides the gallery but keeps the Light/Dark toggle when the server disables it', () => {
+  it('hides the retro section but keeps Light/Dark and the modern tier when the server disables it', () => {
     renderSettings(false)
-    expect(screen.queryByRole('group', { name: 'Registered interface themes' })).not.toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Registered interface themes' })).toBeInTheDocument()
     expect(screen.queryByRole('radio', { name: 'Windows 95' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('group', { name: 'Retro' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'NovusGFX Retro Design System' })).not.toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Nord' })).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'High Contrast Dark' })).toBeInTheDocument()
+    expect(screen.getAllByRole('radio')).toHaveLength(2 + MODERN_THEMES.length)
     expect(screen.getByRole('button', { name: /Switch to light mode/ })).toBeInTheDocument()
   })
 
@@ -271,7 +276,8 @@ describe('ATLAS_ALLOWED_THEMES run-time administrator policy', () => {
     expect(document.documentElement.getAttribute('data-atlas-theme')).toBe('light')
     expect(screen.queryByRole('radio', { name: 'Windows 95' })).not.toBeInTheDocument()
     expect(screen.getByRole('radio', { name: 'Windows XP Luna' })).toBeInTheDocument()
-    expect(screen.getAllByRole('radio')).toHaveLength(3)
+    // Light, Dark, the always-available modern tier and the one allowed retro theme.
+    expect(screen.getAllByRole('radio')).toHaveLength(3 + MODERN_THEMES.length)
     expect(localStorage.getItem('atlas-theme')).toBe('win95')
   })
 

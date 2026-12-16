@@ -4,6 +4,9 @@ import {
   isThemePermitted, normalizeAllowedThemes,
 } from '../themes/themeRegistry'
 import { forgetFailedRetroThemeCss, loadRetroThemeCss, retroThemeCssStatus } from '../themes/retroThemeCss'
+import {
+  applyCustomization, readCustomization, sanitizeCustomization, themeSupportsAccent, writeCustomization,
+} from '../themes/themeCustomization'
 
 const ThemeContext = createContext()
 
@@ -72,6 +75,8 @@ export function ThemeProvider({ children }) {
   // The saved choice, kept even while retro themes are unavailable so that
   // re-enabling the feature restores it.
   const [selectedTheme, setSelectedTheme] = useState(getInitialTheme)
+  // Accent/density/width/font (issue #1308): validated enums only.
+  const [customization, setCustomizationState] = useState(readCustomization)
   const [retroRuntime, setRetroRuntime] = useState(getCachedRetroRuntime)
   // The backend's stamp is the live value for this page load. useChat's
   // features start from the same localStorage cache, so until /api/config
@@ -118,6 +123,21 @@ export function ThemeProvider({ children }) {
       localStorage.setItem('atlas-theme', isKnownThemeId(selectedTheme) ? selectedTheme : theme)
     } catch { /* ignore */ }
   }, [theme, definition.mode, selectedTheme])
+
+  useEffect(() => {
+    applyCustomization(document.documentElement, customization, theme)
+  }, [customization, theme])
+
+  useEffect(() => {
+    writeCustomization(customization)
+  }, [customization])
+
+  // Accepts a partial update; unknown keys and non-enum values are dropped.
+  const setCustomization = useCallback(update => {
+    setCustomizationState(current => sanitizeCustomization({
+      ...current, ...(typeof update === 'function' ? update(current) : update),
+    }))
+  }, [])
 
   const setTheme = useCallback(id => {
     const next = typeof id === 'function' ? id(selectedTheme) : id
@@ -167,6 +187,9 @@ export function ThemeProvider({ children }) {
       allowedThemeIds,
       setAllowedThemes,
       setRetroThemesEnabled,
+      customization,
+      setCustomization,
+      accentAvailable: themeSupportsAccent(theme),
     }}>
       {children}
     </ThemeContext.Provider>

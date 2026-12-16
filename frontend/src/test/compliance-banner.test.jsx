@@ -143,7 +143,10 @@ describe('ComplianceBanner', () => {
 // The shell classification marking must remain independent of every themed
 // desktop/background, including saturated and highly decorative presets.
 describe('classification marking is independent of the active UI theme', () => {
-  it.each(['dark', 'light', 'windows-xp-luna', 'dos-cga', 'vaporwave', 'maximalist-banners'])(
+  it.each(['dark', 'light', 'windows-xp-luna', 'dos-cga', 'vaporwave', 'maximalist-banners',
+    // Modern tier and accessibility themes (issue #1308).
+    'oled-black', 'warm-paper', 'nord', 'catppuccin-latte', 'high-contrast-dark',
+    'high-contrast-light', 'colorblind-safe-light'])(
     'keeps the same CUI marking and solid contrast region under %s', id => {
       document.documentElement.setAttribute('data-atlas-theme', id)
       setChat({ activeComplianceFilter: 'CUI' })
@@ -159,4 +162,31 @@ describe('classification marking is independent of the active UI theme', () => {
       document.documentElement.removeAttribute('data-atlas-theme')
     },
   )
+})
+
+// User customization (accent, density, width, font) must not recolor or
+// resize the classification marking either (issue #1308).
+describe('classification marking is independent of user theme customization', () => {
+  it.each([
+    ['nord', { 'data-atlas-accent': 'rose', 'data-atlas-density': 'compact' }],
+    ['dark', { 'data-atlas-accent': 'amber', 'data-atlas-width': 'narrow', 'data-atlas-font': 'mono' }],
+    ['high-contrast-light', { 'data-atlas-accent': 'violet', 'data-atlas-font': 'readable' }],
+  ])('keeps the CUI marking under %s with %o', (id, attrs) => {
+    const root = document.documentElement
+    root.setAttribute('data-atlas-theme', id)
+    for (const [name, value] of Object.entries(attrs)) root.setAttribute(name, value)
+    try {
+      setChat({ activeComplianceFilter: 'CUI' })
+      const { unmount } = render(<ComplianceBanner />)
+      const el = banner()
+      expect(el.style.backgroundColor).toBe('rgb(80, 43, 133)')
+      const label = screen.getByText('CONTROLLED UNCLASSIFIED INFORMATION')
+      expect(label.style.color).toBe('rgb(255, 255, 255)')
+      // Fixed pixel sizes: compact density (a root font-size change) cannot shrink it.
+      expect(label.className).toContain('text-[10px]')
+      unmount()
+    } finally {
+      for (const name of ['data-atlas-theme', ...Object.keys(attrs)]) root.removeAttribute(name)
+    }
+  })
 })
