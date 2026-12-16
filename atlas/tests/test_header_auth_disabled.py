@@ -313,7 +313,6 @@ class TestStartupValidation:
             "PROXY_SECRET_HEADER": "X-Proxy-Secret",
             "AUTH_USER_HEADER": "X-User-Email",
             "AUTH_USER_HEADER_TYPE": "email-string",
-            "FEATURE_DOMAIN_WHITELIST_ENABLED": "false",
             "DEBUG_MODE": "false",
         })
         assert result.returncode == 0, result.stderr

@@ -1235,12 +1235,6 @@ class AppSettings(BaseSettings):
                     "otherwise the first defined level is used",
         validation_alias=AliasChoices("COMPLIANCE_DEFAULT_LEVEL"),
     )
-    # Email domain whitelist feature gate
-    feature_domain_whitelist_enabled: bool = Field(
-        False,
-        description="Enable email domain whitelist restriction (configured in domain-whitelist.json)",
-        validation_alias=AliasChoices("FEATURE_DOMAIN_WHITELIST_ENABLED", "FEATURE_DOE_LAB_CHECK_ENABLED"),
-    )
     # File content extraction feature gate
     feature_file_content_extraction_enabled: bool = Field(
         False,
