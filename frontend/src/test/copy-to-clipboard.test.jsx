@@ -35,7 +35,7 @@ vi.mock('../contexts/ChatContext', () => ({
 const mockWriteText = vi.fn()
 
 beforeEach(() => {
-  vi.useFakeTimers()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
   vi.clearAllMocks()
   // Reset implementations too, so no test inherits a resolved/rejected
   // writeText from an earlier one (tests must pass when run alone with -t).
@@ -274,7 +274,7 @@ describe('full-content copying for long code blocks (#1151)', () => {
     await flush()
 
     expect(mockWriteText.mock.calls[0][0]).toBe(longCode)
-  })
+  }, 20000) // Language autodetection for 1000 lines is CPU-intensive under parallel CI.
 })
 
 describe('sticky code-block toolbar (#1151)', () => {

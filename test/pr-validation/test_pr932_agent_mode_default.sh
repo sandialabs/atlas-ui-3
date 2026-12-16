@@ -158,7 +158,7 @@ print_header "Check 5: frontend handler tests pin the new behavior"
 # ==========================================
 cd frontend && npx vitest run src/test/agent-mode-default.test.jsx \
   src/test/agent-status-marker-render.test.jsx src/handlers/chat/websocketHandlers.test.js \
-  src/test/print-and-debug-mode.test.jsx --reporter=basic > /tmp/pr932_vitest.log 2>&1
+  src/test/print-and-debug-mode.test.jsx --reporter=dot > /tmp/pr932_vitest.log 2>&1
 VITEST_RC=$?
 cd "$PROJECT_ROOT"
 tail -4 /tmp/pr932_vitest.log

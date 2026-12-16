@@ -84,7 +84,7 @@ describe('ChatArea - Paste text vs image handling', () => {
 
   it('should default to text paste when clipboard has both text and image (Office docs)', () => {
     const mockFileReader = { readAsDataURL: vi.fn(), onload: null, onerror: null }
-    vi.spyOn(global, 'FileReader').mockImplementation(() => mockFileReader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return mockFileReader })
 
     render(<BrowserRouter><ChatArea /></BrowserRouter>)
 
@@ -105,7 +105,7 @@ describe('ChatArea - Paste text vs image handling', () => {
 
   it('should upload image when clipboard has only an image (screenshots)', () => {
     const mockFileReader = { readAsDataURL: vi.fn(), onload: null, onerror: null }
-    vi.spyOn(global, 'FileReader').mockImplementation(() => mockFileReader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return mockFileReader })
 
     render(<BrowserRouter><ChatArea /></BrowserRouter>)
 
@@ -123,7 +123,7 @@ describe('ChatArea - Paste text vs image handling', () => {
 
   it('should not block non-image file paste that includes text/uri-list', () => {
     const mockFileReader = { readAsDataURL: vi.fn(), onload: null, onerror: null }
-    vi.spyOn(global, 'FileReader').mockImplementation(() => mockFileReader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return mockFileReader })
 
     render(<BrowserRouter><ChatArea /></BrowserRouter>)
 
@@ -143,7 +143,7 @@ describe('ChatArea - Paste text vs image handling', () => {
 
   it('should not block image paste when text/uri-list is the only text item', () => {
     const mockFileReader = { readAsDataURL: vi.fn(), onload: null, onerror: null }
-    vi.spyOn(global, 'FileReader').mockImplementation(() => mockFileReader)
+    vi.spyOn(global, 'FileReader').mockImplementation(function () { return mockFileReader })
 
     render(<BrowserRouter><ChatArea /></BrowserRouter>)
 
