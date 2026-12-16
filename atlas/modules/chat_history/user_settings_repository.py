@@ -26,7 +26,7 @@ from atlas.core.user_identity import normalize_user_email
 
 from .models import UserSettingsRecord
 from .prompt_library_storage import is_transient_conflict
-from .workspace_repository import MAX_SELECTION_KEY_LEN, _normalize_key_list
+from .workspace_repository import MAX_SELECTION_KEY_LEN, StorageCommitUncertain, _normalize_key_list
 
 logger = logging.getLogger(__name__)
 
@@ -209,7 +209,6 @@ class UserSettingsRepository:
                 if len(result.fetchall()) != 1:
                     session.rollback()
                     raise SettingsVersionConflict(self.get_settings(user_email))
-                session.commit()
             except SQLAlchemyError as exc:
                 if not is_transient_conflict(exc):
                     raise
@@ -217,6 +216,20 @@ class UserSettingsRepository:
                 # PostgreSQL serialization failure): someone else wrote first.
                 session.rollback()
                 raise SettingsVersionConflict(self.get_settings(user_email)) from None
+            try:
+                session.commit()
+            except SQLAlchemyError as exc:
+                try:
+                    session.rollback()
+                except Exception:
+                    logger.warning("Rollback after failed settings commit also failed", exc_info=True)
+                if is_transient_conflict(exc):
+                    # Refused at commit: definitely not stored.
+                    raise SettingsVersionConflict(self.get_settings(user_email)) from None
+                # Any other commit failure leaves the outcome unknown (the
+                # connection may have dropped after the server committed), so
+                # it must not be reported as "not saved".
+                raise StorageCommitUncertain("Settings commit outcome is unknown") from exc
             return {
                 "settings": merged,
                 "version": expected_version + 1,

@@ -217,9 +217,16 @@ describe('useWorkingContextSync', () => {
     vi.stubGlobal('fetch', fetchMock)
     const { result } = renderHook(() => useHarness({ toast }))
     await waitFor(() => expect(result.current.ctx.selected_tools).toEqual([]))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    // The defaults it now shows are not this account's choices: nothing is
+    // saved, so a later change of a default still reaches the user.
+    await new Promise(r => setTimeout(r, 900))
+    expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')).toHaveLength(0)
+    // Only what the user then changes is written.
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
     await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
-    expect(body.changes.selected_tools).toEqual([])
+    expect(body).toEqual({ changes: { rag_enabled: true }, expected_version: 0 })
   })
 
   it('on a stale write adopts the newer server values and re-sends only its own change', async () => {
@@ -792,5 +799,145 @@ describe('useWorkingContextSync', () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([, i]) => i?.method === 'PATCH')).toBe(true), { timeout: 5000 })
     const body = JSON.parse(fetchMock.mock.calls.find(([, i]) => i?.method === 'PATCH')[1].body)
     expect(body).toEqual({ changes: { selected_model: 'model-a' }, expected_version: 3 })
+  })
+
+  // Revalidation that hides tools this device does not offer.
+  const hideRemote = s => ({
+    settings: Array.isArray(s.selected_tools)
+      ? { ...s, selected_tools: s.selected_tools.filter(t => !t.startsWith('remote')) }
+      : s,
+    dropped: { tools: 0, prompts: 0, sources: 0, model: false },
+  })
+  const patchBodies = fetchMock => fetchMock.mock.calls
+    .filter(([, i]) => i?.method === 'PATCH').map(([, i]) => JSON.parse(i.body))
+  const uncertain = () => ({
+    ok: false,
+    status: 503,
+    headers: { get: h => (h === 'X-Atlas-Commit-Uncertain' ? 'true' : null) },
+    json: async () => ({ detail: 'Settings storage did not confirm your change; it may have been saved.' }),
+  })
+
+  it('keeps saved list entries this device cannot use when it saves the list', async () => {
+    const fetchMock = vi.fn(async (url, init) => (init?.method === 'PATCH'
+      ? json(200, { settings: {}, version: 5 })
+      : json(200, { settings: { selected_tools: ['a', 'remote_x'] }, version: 4 })))
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast, revalidate: hideRemote }))
+    await waitFor(() => expect(result.current.ctx.selected_tools).toEqual(['a']))
+    act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['a', 'b'] })))
+    await waitFor(() => expect(patchBodies(fetchMock)).toHaveLength(1), { timeout: 5000 })
+    const [body] = patchBodies(fetchMock)
+    expect(body.expected_version).toBe(4)
+    expect(body.changes.selected_tools).toEqual(['a', 'b', 'remote_x'])
+  })
+
+  it('keeps unusable entries from a newer record adopted after a conflict', async () => {
+    let patches = 0
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method !== 'PATCH') return json(200, { settings: { selected_tools: ['a'] }, version: 1 })
+      patches += 1
+      return patches === 1
+        ? json(409, { detail: { current: { settings: { selected_tools: ['a', 'remote_y'] }, version: 2 } } })
+        : json(200, { settings: {}, version: 3 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast, revalidate: hideRemote }))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['a', 'b'] })))
+    await waitFor(() => expect(patchBodies(fetchMock)).toHaveLength(2), { timeout: 5000 })
+    const resent = patchBodies(fetchMock)[1]
+    expect(resent.expected_version).toBe(2)
+    expect(resent.changes.selected_tools).toEqual(['a', 'b', 'remote_y'])
+  })
+
+  it('re-reads after an unconfirmed save and does not report a save that landed', async () => {
+    let gets = 0
+    let patches = 0
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') {
+        patches += 1
+        return patches === 1 ? uncertain() : json(200, { settings: {}, version: 3 })
+      }
+      gets += 1
+      return gets === 1
+        ? json(200, { settings: { selected_tools: ['a'] }, version: 1 })
+        : json(200, { settings: { selected_tools: ['a'], rag_enabled: true }, version: 2 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    await waitFor(() => expect(gets).toBe(2), { timeout: 5000 })
+    await new Promise(r => setTimeout(r, 900))
+    expect(patchBodies(fetchMock)).toHaveLength(1)
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(result.current.sync.status).toBe('ready')
+    // Later saves build on the version the re-read found.
+    act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['a', 'b'] })))
+    await waitFor(() => expect(patchBodies(fetchMock)).toHaveLength(2), { timeout: 5000 })
+    expect(patchBodies(fetchMock)[1].expected_version).toBe(2)
+  })
+
+  it('re-sends an unconfirmed save that did not land, without calling it lost', async () => {
+    let patches = 0
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') {
+        patches += 1
+        return patches === 1 ? uncertain() : json(200, { settings: {}, version: 2 })
+      }
+      return json(200, { settings: { selected_tools: ['a'] }, version: 1 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    await waitFor(() => expect(patchBodies(fetchMock)).toHaveLength(2), { timeout: 5000 })
+    expect(patchBodies(fetchMock)[1]).toEqual({ changes: { rag_enabled: true }, expected_version: 1 })
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('reports an unconfirmed save it cannot re-read as unconfirmed, not as lost', async () => {
+    let gets = 0
+    const fetchMock = vi.fn(async (url, init) => {
+      if (init?.method === 'PATCH') return uncertain()
+      gets += 1
+      return gets === 1 ? json(200, { settings: {}, version: 1 }) : json(503, { detail: 'down' })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    await waitFor(() => expect(toast.error).toHaveBeenCalled(), { timeout: 5000 })
+    const message = toast.error.mock.calls[0][0]
+    expect(message).toMatch(/not confirmed/)
+    expect(message).toMatch(/may have been saved/)
+    expect(message).not.toMatch(/could not be saved/)
+  })
+
+  it('sends an edit made while a save is in flight once that save returns, when the page is hidden', async () => {
+    const pending = []
+    const fetchMock = vi.fn((url, init) => {
+      if (init?.method === 'PATCH') {
+        if (pending.length === 0) return new Promise(r => { pending.push(r) })
+        return Promise.resolve(json(200, { settings: {}, version: 3 }))
+      }
+      return Promise.resolve(json(200, { settings: { selected_tools: ['a'] }, version: 1 }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { result } = renderHook(() => useHarness({ toast }))
+    await waitFor(() => expect(result.current.sync.status).toBe('ready'))
+    act(() => result.current.setCtx(prev => ({ ...prev, rag_enabled: true })))
+    await waitFor(() => expect(pending).toHaveLength(1), { timeout: 5000 })
+    // A second edit, then the tab is hidden while the first save is out.
+    act(() => result.current.setCtx(prev => ({ ...prev, selected_tools: ['a', 'b'] })))
+    act(() => { window.dispatchEvent(new Event('pagehide')) })
+    expect(patchBodies(fetchMock)).toHaveLength(1)
+    await act(async () => pending[0](json(200, { settings: {}, version: 2 })))
+    await waitFor(() => expect(patchBodies(fetchMock)).toHaveLength(2))
+    const second = fetchMock.mock.calls.filter(([, i]) => i?.method === 'PATCH')[1][1]
+    expect(second.keepalive).toBe(true)
+    expect(JSON.parse(second.body)).toEqual({ changes: { selected_tools: ['a', 'b'] }, expected_version: 2 })
+    await new Promise(r => setTimeout(r, 900))
+    expect(patchBodies(fetchMock)).toHaveLength(2)
   })
 })

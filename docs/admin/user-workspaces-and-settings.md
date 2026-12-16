@@ -1,6 +1,6 @@
 # Workspaces and Roaming User Settings
 
-Last updated: 2026-12-14
+Last updated: 2026-12-15
 
 Saved workspaces and each user's current working context (active workspace,
 selected tools, prompts and data sources, the RAG toggle, the active prompt,
@@ -74,11 +74,13 @@ Failures are never reported as success:
 - A database error during a request answers **503**, worded for what failed:
   a read says the workspaces or saved settings "could not be loaded", a write
   says "your change was not saved". The UI shows the message.
-- A workspace write whose commit raised (for example, the connection dropped
-  during `COMMIT`) may or may not have been stored. It answers **503** with
-  "did not confirm your change; it may have been saved" and the header
-  `X-Atlas-Commit-Uncertain: true`; the UI re-reads the workspace list instead
-  of inviting a retry that could create a duplicate.
+- A workspace or settings write whose commit raised (for example, the
+  connection dropped during `COMMIT`) may or may not have been stored. It
+  answers **503** with "did not confirm your change; it may have been saved"
+  and the header `X-Atlas-Commit-Uncertain: true`. The UI re-reads the
+  workspace list instead of inviting a retry that could create a duplicate,
+  and re-reads the saved settings: a change that did land is recognized, and
+  one that did not is sent again.
 - A settings value that is present but invalid (a blank or over-length model,
   workspace or prompt key) is ignored rather than stored as a clear; only an
   explicit `null` clears a saved value.
@@ -89,7 +91,10 @@ Failures are never reported as success:
   selection change), and a workspace list that failed to load is flagged on
   the closed workspace switcher, not only inside its menu.
 - An edit still waiting to be saved when the tab is closed or hidden is sent
-  at once (a `keepalive` request), so it is not lost.
+  at once (a `keepalive` request), so it is not lost. If another save is
+  still out at that moment, the edit is sent as soon as that save returns
+  (the tab must survive that long; a tab torn down first keeps the edit only
+  in its browser cache).
 - The security-level filter roams with the selections it governs, so a
   browser that remembers a different level does not prune restored
   selections and save the pruned set over the account. A level this
@@ -107,6 +112,9 @@ Failures are never reported as success:
   the browser keeps only what the current config offers this user (already
   filtered by group and compliance level) and tells the user what it could
   not restore; the server re-checks authorization on every chat turn anyway.
+  Saved list entries a device cannot use are kept in the account: when that
+  device saves a changed list, it sends them along, so they are still there
+  on the devices that can use them.
 - Each user can own at most 200 workspaces (a storage-growth guard); creating
   another answers 409 until one is deleted. The check is per request, so
   simultaneous creates on different replicas can exceed it by a few.
@@ -116,7 +124,8 @@ Failures are never reported as success:
   applying its own context. A cache with no owner record (for example one
   written before this feature) is treated the same way, so it never seeds an
   account; a user upgrading from browser-only selections starts from the
-  defaults once. Loads and saves are bound to the signed-in account, and a
+  defaults once. Those defaults are not saved as the account's choices; only
+  what the user changes is, so a later change of a default still applies. Loads and saves are bound to the signed-in account, and a
   late response for a previous account is discarded.
 
 ## Precedence

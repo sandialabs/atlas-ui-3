@@ -486,6 +486,37 @@ def test_non_transient_database_error_still_propagates(repo, monkeypatch):
         repo.update_settings("a@x.com", {"selected_model": "m"}, 1)
 
 
+def test_failed_commit_of_an_update_is_reported_as_uncertain(repo, monkeypatch):
+    """A commit that raised may still have been stored: it is not "not saved"."""
+    from sqlalchemy.orm import Session
+
+    from atlas.modules.chat_history.workspace_repository import StorageCommitUncertain
+
+    repo.update_settings("a@x.com", {"rag_enabled": True}, 0)
+
+    def lost(self):
+        raise OperationalError("COMMIT", {}, Exception("connection lost"))
+
+    monkeypatch.setattr(Session, "commit", lost)
+    with pytest.raises(StorageCommitUncertain):
+        repo.update_settings("a@x.com", {"selected_model": "m"}, 1)
+
+
+def test_uncertain_settings_commit_is_a_distinct_503(api, monkeypatch):
+    from atlas.modules.chat_history.workspace_repository import StorageCommitUncertain
+
+    def uncertain(*_args, **_kwargs):
+        raise StorageCommitUncertain("unknown")
+
+    monkeypatch.setattr(api.user_settings, "update_settings", uncertain)
+    resp = api.patch("/api/user-settings", json={"changes": {"rag_enabled": True}, "expected_version": 0})
+    assert resp.status_code == 503
+    assert resp.headers.get("X-Atlas-Commit-Uncertain") == "true"
+    detail = resp.json()["detail"]
+    assert "may have been saved" in detail
+    assert "not saved" not in detail
+
+
 def test_compliance_level_filter_roams_and_clears(api):
     saved = api.patch(
         "/api/user-settings",

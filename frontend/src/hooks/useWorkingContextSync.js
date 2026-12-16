@@ -15,6 +15,8 @@ const RETRY_BASE_MS = 2000
 const RETRY_MAX_MS = 120000
 const MAX_CONFLICT_ROUNDS = 3
 const ENDPOINT = '/api/user-settings'
+const COMMIT_UNCERTAIN_HEADER = 'X-Atlas-Commit-Uncertain'
+const LIST_KEYS = ['selected_tools', 'selected_prompts', 'selected_data_sources']
 
 function readOwner() {
   try { return localStorage.getItem(WORKING_CONTEXT_OWNER_KEY) } catch { return null }
@@ -34,6 +36,37 @@ function heldBackKeys(server, applied, current) {
   return Object.fromEntries(Object.keys(server)
     .filter(k => !(k in applied) && k in current)
     .map(k => [k, current[k]]))
+}
+
+/**
+ * Saved list entries this device could not use (revalidation filtered them
+ * out, e.g. a tool or source not offered here). They are invisible on this
+ * device, so the user cannot have removed them: every list this device saves
+ * carries them along, or the next save would delete them for the devices
+ * that can use them.
+ */
+function heldListItems(server, usable) {
+  const out = {}
+  for (const k of LIST_KEYS) {
+    if (!Array.isArray(server[k])) continue
+    const kept = new Set(Array.isArray(usable[k]) ? usable[k] : [])
+    const held = server[k].filter(x => !kept.has(x))
+    if (held.length) out[k] = held
+  }
+  return out
+}
+
+function withHeldItems(changes, held) {
+  const out = { ...changes }
+  for (const [k, items] of Object.entries(held)) {
+    if (!Array.isArray(out[k])) continue
+    out[k] = [...out[k], ...items.filter(x => !out[k].includes(x))]
+  }
+  return out
+}
+
+function isCommitUncertain(res) {
+  return !!res && res.status === 503 && !!res.headers?.get?.(COMMIT_UNCERTAIN_HEADER)
 }
 
 async function errorMessage(res) {
@@ -107,6 +140,11 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   // The owner marker is moved to this account at once (see below), so
   // hydration reads this instead of the marker.
   const foreignCacheRef = useRef(false)
+  // Per list key, saved entries this device cannot use (see heldListItems).
+  const heldItemsRef = useRef({})
+  // The tab was hidden while a save was out: send what is left the moment
+  // that save returns, without waiting for the debounce.
+  const flushPendingRef = useRef(false)
   const statusRef = useRef(status)
   statusRef.current = status
   const [writeTick, setWriteTick] = useState(0)
@@ -116,13 +154,15 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   const latest = useRef({ current, apply, revalidate, defaults, toast, active, user })
   latest.current = { current, apply, revalidate, defaults, toast, active, user }
 
-  const reportError = useCallback((message, { loading = false } = {}) => {
+  const reportError = useCallback((message, { loading = false, uncertain = false } = {}) => {
     setStatus('error')
     if (errorShownRef.current) return
     errorShownRef.current = true
     latest.current.toast?.error?.(loading
       ? `Your saved selections could not be loaded from your account: ${message}. This browser's selections are used and are not saved to your account until loading succeeds.`
-      : `Your selections could not be saved to your account: ${message}. They are kept in this browser only until saving succeeds.`
+      : uncertain
+        ? `Saving your selections to your account was not confirmed: ${message} They are kept in this browser, and saving is retried.`
+        : `Your selections could not be saved to your account: ${message}. They are kept in this browser only until saving succeeds.`
     )
   }, [])
 
@@ -165,6 +205,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     // it is treated like another account's: it never seeds this one.
     const foreignCache = foreignCacheRef.current || readOwner() !== forUser
     const { settings: usable, dropped } = latest.current.revalidate(server)
+    heldItemsRef.current = heldListItems(server, usable)
 
     const target = foreignCache ? { ...latest.current.defaults, ...usable } : usable
     if (localChangeRef.current) {
@@ -182,8 +223,9 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       const held = heldBackKeys(server, target, Object.fromEntries(Object.entries(live).filter(([k]) => !(k in edited))))
       baselineRef.current = { ...server, ...untouched, ...held }
       // Nothing saved yet: the untouched rest of the cache is a migration,
-      // which yields if another browser saves first.
-      seedRef.current = versionRef.current > 0 ? null : { ...before, ...untouched }
+      // which yields if another browser saves first. Another account's cache
+      // was replaced by the defaults, which are not a migration.
+      seedRef.current = versionRef.current > 0 || foreignCache ? null : { ...before, ...untouched }
     } else {
       const held = heldBackKeys(server, target, latest.current.current)
       latest.current.apply(target)
@@ -193,8 +235,20 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // baseline is empty, so the first write seeds the account from this
       // browser (a one-time, non-overwriting migration of the local cache:
       // it is sent with version 0 and loses to a concurrent first save).
-      baselineRef.current = versionRef.current > 0 ? { ...server, ...target, ...held } : {}
-      seedRef.current = versionRef.current > 0 ? null : { ...latest.current.current, ...target }
+      // Another account's cache is not migrated: it was replaced by the
+      // defaults, which are recorded as the baseline so they are never saved
+      // as this account's choices (a later change of a default still reaches
+      // the user); only what the user then changes is written.
+      if (versionRef.current > 0) {
+        baselineRef.current = { ...server, ...target, ...held }
+        seedRef.current = null
+      } else if (foreignCache) {
+        baselineRef.current = { ...target }
+        seedRef.current = null
+      } else {
+        baselineRef.current = {}
+        seedRef.current = { ...latest.current.current, ...target }
+      }
       const note = describeDropped(dropped)
       if (note) latest.current.toast?.info?.(note)
     }
@@ -223,6 +277,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     failuresRef.current = 0
     inFlightRef.current = null
     errorShownRef.current = false
+    heldItemsRef.current = {}
+    flushPendingRef.current = false
     if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null }
     if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
     if (loadRetryTimerRef.current) { clearTimeout(loadRetryTimerRef.current); loadRetryTimerRef.current = null }
@@ -275,6 +331,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     pristineRef.current = null
     explicitKeysRef.current = new Set()
     foreignCacheRef.current = false
+    heldItemsRef.current = {}
+    flushPendingRef.current = false
     if (retryTimerRef.current) { clearTimeout(retryTimerRef.current); retryTimerRef.current = null }
     if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
     if (loadRetryTimerRef.current) { clearTimeout(loadRetryTimerRef.current); loadRetryTimerRef.current = null }
@@ -305,7 +363,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     const send = (expected) => fetch(ENDPOINT, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ changes, expected_version: expected }),
+      body: JSON.stringify({ changes: withHeldItems(changes, heldItemsRef.current), expected_version: expected }),
       // Lets a write started as the page is hidden outlive the page.
       ...(keepalive ? { keepalive: true } : {}),
     })
@@ -315,11 +373,21 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // Another device saved first. Each refusal carries the newer record,
       // so a few rounds settle even while other devices keep saving; after
       // that the refusal is reported and retried with backoff like any error.
-      for (let round = 0; res && res.status === 409 && round < MAX_CONFLICT_ROUNDS; round += 1) {
+      // A save whose commit was not confirmed may have been stored: the
+      // record is re-read and handled the same way, so a save that did land
+      // is recognized instead of being reported as lost.
+      for (let round = 0; res && (res.status === 409 || isCommitUncertain(res)) && round < MAX_CONFLICT_ROUNDS; round += 1) {
         // Adopt the saved values for keys this tab did not change, then
         // re-send only this tab's own changes.
         let current = null
-        try { current = (await res.json())?.detail?.current } catch { /* ignore */ }
+        if (res.status === 409) {
+          try { current = (await res.json())?.detail?.current } catch { /* ignore */ }
+        } else {
+          try {
+            const reread = await fetch(ENDPOINT)
+            if (reread.ok) current = await reread.json()
+          } catch { /* reported below as unconfirmed */ }
+        }
         if (stale()) return
         if (current && typeof current === 'object') {
           versionRef.current = Number(current.version) || 0
@@ -332,7 +400,12 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
           const since = seedRef.current
             ? { ...baselineRef.current, ...seedRef.current }
             : baselineRef.current
-          const local = diffWorkingContext(latest.current.current, since)
+          heldItemsRef.current = heldListItems(server, latest.current.revalidate(server).settings)
+          const edits = diffWorkingContext(latest.current.current, since)
+          // An edit the record already holds (this tab's own save that did
+          // land, or the same choice made elsewhere) needs no re-send.
+          const unsaved = diffWorkingContext(withHeldItems(edits, heldItemsRef.current), server)
+          const local = Object.fromEntries(Object.entries(edits).filter(([k]) => k in unsaved))
           const others = Object.fromEntries(Object.entries(server).filter(([k]) => !(k in local)))
           const { settings: usable } = latest.current.revalidate(others)
           const held = heldBackKeys(others, usable, latest.current.current)
@@ -359,7 +432,7 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
         const message = await errorMessage(res)
         if (stale()) return
         failed = true
-        reportError(message)
+        reportError(message, { uncertain: isCommitUncertain(res) })
         return
       }
       const state = await res.json()
@@ -382,6 +455,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
         // The account changed while this was out: its retry and follow-up
         // belong to the previous account and are not scheduled.
       } else if (failed) {
+        // The retry sends everything still unsaved, a queued flush included.
+        flushPendingRef.current = false
         failuresRef.current += 1
         const delay = calculateBackoffDelay(failuresRef.current, RETRY_BASE_MS, RETRY_MAX_MS)
         if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
@@ -391,8 +466,16 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
         }, delay)
       } else {
         failuresRef.current = 0
-        // Anything changed while the request was out is picked up next.
-        setWriteTick(t => t + 1)
+        if (flushPendingRef.current) {
+          // The tab was hidden while this save was out: what changed since
+          // goes now, kept alive past the page, not after the debounce.
+          flushPendingRef.current = false
+          if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+          writeRef.current({ keepalive: true })
+        } else {
+          // Anything changed while the request was out is picked up next.
+          setWriteTick(t => t + 1)
+        }
       }
     }
   }, [reportError])
@@ -430,6 +513,14 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
   useEffect(() => {
     if (!active) return undefined
     const flush = () => {
+      if (inFlightRef.current !== null) {
+        // A save is out, and a second one now would be refused (it is based
+        // on the same version). Queue the rest and send it as soon as that
+        // save returns, instead of dropping it with the debounce timer.
+        if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+        flushPendingRef.current = true
+        return
+      }
       if (!timerRef.current) return
       clearTimeout(timerRef.current)
       timerRef.current = null

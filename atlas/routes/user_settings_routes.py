@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from atlas.core.log_sanitizer import get_current_user
 from atlas.modules.chat_history.user_settings_repository import SettingsVersionConflict
+from atlas.modules.chat_history.workspace_repository import StorageCommitUncertain
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,11 @@ STORAGE_READ_UNAVAILABLE_DETAIL = (
     "Settings storage is unavailable; your saved settings could not be loaded. "
     "Try again, or contact your administrator if this persists."
 )
+COMMIT_UNCERTAIN_DETAIL = (
+    "Settings storage did not confirm your change; it may have been saved. "
+    "Reload your settings before trying again."
+)
+COMMIT_UNCERTAIN_HEADER = "X-Atlas-Commit-Uncertain"
 CONFLICT_MESSAGE = "Settings were changed elsewhere; reload them before saving."
 
 
@@ -98,6 +104,13 @@ def update_user_settings(
         raise HTTPException(
             status_code=409,
             detail={"message": CONFLICT_MESSAGE, "current": conflict.current_state},
+        ) from None
+    except StorageCommitUncertain:
+        logger.exception("User settings commit outcome unknown")
+        raise HTTPException(
+            status_code=503,
+            detail=COMMIT_UNCERTAIN_DETAIL,
+            headers={COMMIT_UNCERTAIN_HEADER: "true"},
         ) from None
     except SQLAlchemyError:
         logger.exception("User settings write failed")
