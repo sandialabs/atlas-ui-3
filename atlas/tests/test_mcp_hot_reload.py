@@ -689,6 +689,132 @@ class TestMCPReconnection:
         assert "test-server" in result["attempted"]
         manager._initialize_single_client.assert_called_once()
 
+    @staticmethod
+    def _tool(name):
+        tool = MagicMock()
+        tool.name = name
+        return tool
+
+    def _failed_server_manager(self, mock_config_manager, discover):
+        """A manager whose 'srv' failed earlier and offered 'kept' and 'removed'."""
+        mock_settings = MagicMock()
+        mock_settings.mcp_reconnect_interval = 60
+        mock_settings.mcp_reconnect_max_interval = 300
+        mock_settings.mcp_reconnect_backoff_multiplier = 2.0
+        mock_config_manager.app_settings = mock_settings
+
+        manager = MCPToolManager.__new__(MCPToolManager)
+        manager.servers_config = {"srv": {"description": "Test"}}
+        manager.clients = {}
+        manager.available_tools = {
+            "srv": {"tools": [self._tool("kept"), self._tool("removed")], "config": {}}
+        }
+        manager.available_prompts = {}
+        manager._tool_index = {
+            "srv_kept": {"server": "srv", "tool": self._tool("kept")},
+            "srv_removed": {"server": "srv", "tool": self._tool("removed")},
+            "other_tool": {"server": "other", "tool": self._tool("tool")},
+        }
+        manager._failed_servers = {
+            "srv": {"last_attempt": time.time() - 120, "attempt_count": 1, "error": "timed out"}
+        }
+        manager._initialize_single_client = AsyncMock(return_value=AsyncMock())
+        manager._discover_tools_for_server = discover
+        manager._discover_prompts_for_server = AsyncMock(return_value={"prompts": [], "config": {}})
+        return manager
+
+    @patch('atlas.modules.mcp_tools.client.config_manager')
+    async def test_reconnect_drops_tools_the_server_no_longer_offers(self, mock_config_manager):
+        """Tools gone from a reconnected server leave the routing index and per-user caches."""
+        routable_during_discovery = []
+
+        async def discover(server_name, client):
+            routable_during_discovery.append("srv_kept" in manager._tool_index)
+            return {"tools": [self._tool("kept")], "config": {}}
+
+        manager = self._failed_server_manager(mock_config_manager, discover)
+        manager._user_available_tools = {
+            ("user@example.gov", "srv"): {
+                "tools": [self._tool("kept"), self._tool("removed")],
+                "discovered_at": time.time(),
+            }
+        }
+
+        result = await manager.reconnect_failed_servers(force=True)
+
+        assert result["reconnected"] == ["srv"]
+        assert routable_during_discovery == [True], "tools must stay routable while discovery is awaited"
+        assert set(manager._tool_index) == {"srv_kept", "other_tool"}
+        assert manager.get_server_for_tool("srv_removed") is None
+        assert manager.get_user_tools_for_server("user@example.gov", "srv") is None, (
+            "the per-user catalogue from before the outage must not be served again"
+        )
+
+    @patch('atlas.modules.mcp_tools.client.config_manager')
+    async def test_reconnect_with_empty_discovery_offers_no_stale_tools(self, mock_config_manager):
+        """When discovery comes back empty, none of the server's old tools stay routable."""
+        async def discover(server_name, client):
+            manager._record_server_failure(server_name, "ConnectionError: tools/list failed")
+            return {"tools": [], "config": {}}
+
+        manager = self._failed_server_manager(mock_config_manager, discover)
+
+        await manager.reconnect_failed_servers(force=True)
+
+        assert manager.available_tools["srv"]["tools"] == []
+        assert set(manager._tool_index) == {"other_tool"}
+        assert "srv" in manager._failed_servers, "the failure discovery recorded is kept"
+
+    @patch('atlas.modules.mcp_tools.client.config_manager')
+    async def test_reconnect_with_raising_discovery_leaves_the_catalogue_as_it_was(self, mock_config_manager):
+        """An exception from discovery is logged; the catalogue and index are not half-replaced."""
+        async def discover(server_name, client):
+            raise RuntimeError("tools/list exploded")
+
+        manager = self._failed_server_manager(mock_config_manager, discover)
+        before_tools = list(manager.available_tools["srv"]["tools"])
+        before_index = dict(manager._tool_index)
+
+        await manager.reconnect_failed_servers(force=True)
+
+        assert manager.available_tools["srv"]["tools"] == before_tools
+        assert manager._tool_index == before_index
+
+    @patch('atlas.modules.mcp_tools.client.config_manager')
+    async def test_reconnect_still_discovers_when_clearing_user_caches_fails(self, mock_config_manager):
+        """A failing per-user cache clear is logged and does not stop re-discovery."""
+        async def discover(server_name, client):
+            return {"tools": [self._tool("kept")], "config": {}}
+
+        manager = self._failed_server_manager(mock_config_manager, discover)
+        manager.clear_user_tool_cache = MagicMock(side_effect=RuntimeError("cache broke"))
+
+        result = await manager.reconnect_failed_servers(force=True)
+
+        assert result["reconnected"] == ["srv"]
+        assert set(manager._tool_index) == {"srv_kept", "other_tool"}
+
+    @patch('atlas.modules.mcp_tools.client.config_manager')
+    async def test_empty_sweep_keeps_a_catalogue_promoted_during_discovery(self, mock_config_manager):
+        """A user's catalogue published while the anonymous sweep ran stays routable."""
+        promoted = self._tool("promoted")
+
+        async def discover(server_name, client):
+            # A per-user-auth server: the sweep sees nothing, and a user's own
+            # discovery publishes its catalogue while the sweep is awaited.
+            manager._promote_user_tools("srv", [promoted], "user@example.gov")
+            return {"tools": [], "config": {}}
+
+        manager = self._failed_server_manager(mock_config_manager, discover)
+        manager.available_tools["srv"] = {"tools": [], "config": {}}
+        manager._tool_index = {"other_tool": {"server": "other", "tool": self._tool("tool")}}
+
+        result = await manager.reconnect_failed_servers(force=True)
+
+        assert result["reconnected"] == ["srv"]
+        assert manager.available_tools["srv"]["user_scoped"] is True
+        assert manager.get_server_for_tool("srv_promoted") == "srv"
+
 
 @pytest.mark.asyncio
 class TestMCPServerRefresh:
