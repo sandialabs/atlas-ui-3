@@ -166,6 +166,7 @@ from atlas.routes.session_check_routes import router as session_check_router
 from atlas.routes.suggestion_routes import suggestion_router
 from atlas.routes.telemetry_routes import telemetry_router
 from atlas.routes.user_prompt_routes import router as user_prompt_router
+from atlas.routes.user_settings_routes import router as user_settings_router
 from atlas.routes.workspace_routes import router as workspace_router
 from atlas.version import VERSION
 
@@ -1856,6 +1857,7 @@ app.include_router(user_prompt_router)
 app.include_router(prompt_library_router)
 app.include_router(persona_router)
 app.include_router(workspace_router)
+app.include_router(user_settings_router)
 app.include_router(suggestion_router)
 app.include_router(audio_router)
 # Globus OAuth routes (browser-facing login/callback + JSON API)

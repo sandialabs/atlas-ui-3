@@ -10,8 +10,8 @@ Fail early on configurations that cannot work. Included from deployment.yaml.
 {{- if not (include "atlas.redis.enabled" .) -}}
 {{- fail "More than one ATLAS replica needs a shared session store: set redis.enabled=true or externalRedis.url/existingSecret (AGENTS.md \"Horizontal Scaling\")." -}}
 {{- end -}}
-{{- if and (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) (not (include "atlas.database.enabled" .)) -}}
-{{- fail "More than one ATLAS replica with chat history needs PostgreSQL: set postgresql.enabled=true or externalDatabase.url/existingSecret (the DuckDB fallback is per pod)." -}}
+{{- if and (or (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_CHAT_HISTORY_ENABLED")) (include "atlas.envTrue" (dict "ctx" . "key" "FEATURE_WORKSPACES_ENABLED"))) (not (include "atlas.database.enabled" .)) -}}
+{{- fail "More than one ATLAS replica with chat history or workspaces needs PostgreSQL: set postgresql.enabled=true or externalDatabase.url/existingSecret (the DuckDB fallback is per pod)." -}}
 {{- end -}}
 {{- if not (include "atlas.secretProvided" (dict "ctx" . "key" "CAPABILITY_TOKEN_SECRET")) -}}
 {{- fail "More than one ATLAS replica needs one shared CAPABILITY_TOKEN_SECRET (otherwise each pod signs file-download tokens with its own key): set secrets.generate=true or supply it in secrets.values / secrets.existingSecretKeys." -}}

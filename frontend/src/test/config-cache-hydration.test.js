@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { renderHook, waitFor } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { useChatConfig, CONFIG_CACHE_KEY } from '../hooks/chat/useChatConfig'
 
 // Sample full config response
@@ -409,5 +409,90 @@ describe('Full Config Reconciliation', () => {
 
     const cached = JSON.parse(storage[CONFIG_CACHE_KEY])
     expect(cached.app_name).toBe('Updated Atlas')
+  })
+})
+
+describe('full config retry after a failure (issue #1306 review)', () => {
+  let storage = {}
+
+  beforeEach(() => {
+    storage = {}
+    vi.stubGlobal('localStorage', {
+      getItem: vi.fn((key) => storage[key] ?? null),
+      setItem: vi.fn((key, value) => { storage[key] = value }),
+      removeItem: vi.fn((key) => { delete storage[key] })
+    })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('retries a failed /api/config while a cached config is shown, so fullConfigLoaded can still turn true', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    storage[CONFIG_CACHE_KEY] = JSON.stringify(FULL_CONFIG)
+    let fullCalls = 0
+    vi.stubGlobal('fetch', vi.fn((url) => {
+      if (url.includes('/api/config/shell')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve(SHELL_CONFIG) })
+      }
+      fullCalls += 1
+      return fullCalls === 1
+        ? Promise.reject(new Error('config fetch failed'))
+        : Promise.resolve({ ok: true, json: () => Promise.resolve(FULL_CONFIG) })
+    }))
+    const { result } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(fullCalls).toBe(1))
+    // The cache keeps the UI up, but the live lists have not loaded.
+    expect(result.current.configReady).toBe(true)
+    expect(result.current.fullConfigLoaded).toBe(false)
+    await act(async () => { vi.advanceTimersByTime(5000) })
+    await waitFor(() => expect(result.current.fullConfigLoaded).toBe(true))
+    expect(fullCalls).toBe(2)
+  })
+
+  it('is not loaded for a new account until that account\'s full config arrives', async () => {
+    let who = 'alice@example.com'
+    let releaseFull = null
+    let fullCalls = 0
+    vi.stubGlobal('fetch', vi.fn((url) => {
+      if (url.includes('/api/config/shell')) {
+        return Promise.resolve({ ok: true, json: () => Promise.resolve({ ...SHELL_CONFIG, user: who }) })
+      }
+      fullCalls += 1
+      const body = { ...FULL_CONFIG, user: who }
+      if (fullCalls === 1) return Promise.resolve({ ok: true, json: () => Promise.resolve(body) })
+      return new Promise(r => { releaseFull = () => r({ ok: true, json: () => Promise.resolve(body) }) })
+    }))
+    const { result } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(result.current.fullConfigLoaded).toBe(true))
+    expect(result.current.user).toBe('alice@example.com')
+    // Another account signs in: its shell arrives, its full config is slow.
+    who = 'bob@example.com'
+    act(() => { result.current.refreshConfig() })
+    await waitFor(() => expect(result.current.user).toBe('bob@example.com'))
+    // The lists shown are still alice's: not loaded for bob.
+    expect(result.current.fullConfigLoaded).toBe(false)
+    await waitFor(() => expect(releaseFull).toBeTypeOf('function'))
+    await act(async () => { releaseFull() })
+    await waitFor(() => expect(result.current.fullConfigLoaded).toBe(true))
+  })
+
+  it('stops retrying once unmounted', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let fullCalls = 0
+    vi.stubGlobal('fetch', vi.fn((url) => {
+      if (url.includes('/api/config/shell')) return Promise.resolve({ ok: false, status: 500 })
+      fullCalls += 1
+      return Promise.reject(new Error('config fetch failed'))
+    }))
+    const { unmount } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(fullCalls).toBe(1))
+    unmount()
+    await act(async () => { vi.advanceTimersByTime(300000) })
+    expect(fullCalls).toBe(1)
   })
 })

@@ -141,6 +141,25 @@ class UserWorkspaceRecord(Base):
     )
 
 
+class UserSettingsRecord(Base):
+    """Per-user working-context preferences, one row per user.
+
+    ``settings_json`` holds a closed, server-normalized document (active
+    workspace, selections, model, agent mode). ``version`` is the optimistic
+    concurrency token: every write bumps it and conditions on the version the
+    client last read, so concurrent writers on different replicas cannot
+    silently overwrite each other.
+    """
+
+    __tablename__ = "user_settings"
+
+    user_email = Column(String(255), primary_key=True)
+    settings_json = Column(Text, nullable=False, default="{}")
+    version = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=_now_utc, onupdate=_now_utc, nullable=False)
+
+
 # ---------------------------------------------------------------------------
 # Team-shared prompt library (issue #1169)
 #

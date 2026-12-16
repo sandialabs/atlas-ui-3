@@ -9,20 +9,48 @@ The prompt is a first-class part of a workspace, not an afterthought: switching
 workspaces changes which system prompt the model actually runs under, alongside
 the tools and sources.
 
-Workspaces are stored per user in the chat-history database (DuckDB locally,
-PostgreSQL in production) and exposed via `/api/workspaces`.
+Workspaces are stored per user in ATLAS's persistent database (DuckDB
+locally, PostgreSQL in production) and exposed via `/api/workspaces`, so they
+are the same in every browser and on every device you sign in from, and they
+survive a server restart. They do not depend on conversation history.
 
 ## Enabling it
 
 ```bash
 FEATURE_WORKSPACES_ENABLED=true
-FEATURE_CHAT_HISTORY_ENABLED=true   # required: workspaces live in that database
+# Optional: conversation history is independent of workspaces.
+# FEATURE_CHAT_HISTORY_ENABLED=false
 ```
 
-Both must be on. With chat history off there is nowhere to persist a workspace,
-so the config payload reports `features.workspaces: false`, the switcher stays
-hidden, and `/api/workspaces` returns 404 — the same "disabled features expose
-no surface" rule the custom prompt library follows.
+With workspaces on and chat history off, the database stores workspaces (and
+your working context, below) but no conversations. With the flag off the
+switcher is hidden and `/api/workspaces` returns 404. Operators: see
+[Workspaces and Roaming User Settings](../../admin/user-workspaces-and-settings.md).
+
+## Your selections follow you
+
+Separately from named workspaces, ATLAS remembers your **current** working
+context on your account: the active workspace, the selected tools, prompts
+and data sources, the RAG toggle, the active prompt, the model, agent
+mode, (where security levels are offered) the security-level filter,
+where your conversations are saved, and whether tools are auto-approved.
+Choose a workspace and tools on one computer, sign in on another, and
+the same context is there (as long as the same tools and sources are
+available to you there). Change it on the second computer, reload the first,
+and it picks up the change.
+
+- Selections that are not available where you sign in (a tool your groups or
+  the security level do not allow there, a source that is gone) are not
+  restored, and a notification says what was left out. Restoring never grants
+  access to anything.
+- If your context cannot be saved, an error says so; the change is kept in
+  this browser only until a later save succeeds.
+- Opening a saved conversation still restores that conversation's workspace;
+  that becomes your current context.
+- Changing selections never edits a saved workspace. Use **Update "<name>"
+  with current context** for that.
+- Another account signing in on the same browser starts from its own saved
+  context, not yours.
 
 ## Using it
 
@@ -162,13 +190,24 @@ no longer exists is simply inert.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `GET` | `/api/workspaces` | List your workspaces, most recently updated first |
-| `POST` | `/api/workspaces` | `{name, description?, config?}` |
+| `GET` | `/api/workspaces` | List your workspaces, most recently updated first; 503 (never an empty list) when storage is unavailable |
+| `POST` | `/api/workspaces` | `{name, description?, config?}`; 409 once you own 200 workspaces (delete one first) |
 | `PUT` | `/api/workspaces/{id}` | Any of `name`, `description`, `config`; `config` is replaced wholesale, never merged |
 | `DELETE` | `/api/workspaces/{id}` | |
 
-Every query is scoped to the authenticated user, so another user's id returns
-404 rather than their data.
+Each user can own at most 200 workspaces. Every query is scoped to the authenticated user, so another user's id returns
+404 rather than their data. A database failure returns 503 with a message that
+says what failed: the list could not be loaded, or the change was not saved.
+If the database could not confirm a save, the message says it may have been
+saved, and the workspace list is reloaded so you can check before trying
+again.
+
+The working context has its own endpoint:
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| `GET` | `/api/user-settings` | `{settings, version, updated_at}`; `version` 0 and `{}` when nothing is saved yet |
+| `PATCH` | `/api/user-settings` | `{changes, expected_version}`; merges the given keys. A stale `expected_version` answers 409 with `detail.current` |
 
 ## Where the code lives
 
@@ -177,7 +216,8 @@ Every query is scoped to the authenticated user, so another user's id returns
 | Table | `atlas/modules/chat_history/models.py` (`UserWorkspaceRecord`), migration `alembic/versions/003_add_user_workspaces.py` |
 | Persistence | `atlas/modules/chat_history/workspace_repository.py` |
 | REST | `atlas/routes/workspace_routes.py` |
-| Gate | `AppSettings.workspaces_effective` in `atlas/modules/config/settings.py` |
+| Gate | `AppSettings.workspaces_effective` / `user_settings_sync_effective` in `atlas/modules/config/settings.py` |
+| Working context | `atlas/modules/chat_history/user_settings_repository.py`, `atlas/routes/user_settings_routes.py`, `frontend/src/hooks/useWorkingContextSync.js`, `frontend/src/utils/workingContext.js` |
 | Selection snapshot/apply | `frontend/src/hooks/chat/useSelections.js` |
 | CRUD hook | `frontend/src/hooks/useWorkspaces.js` |
 | UI | `frontend/src/components/WorkspaceSelector.jsx` (rendered from `Header.jsx`) |
