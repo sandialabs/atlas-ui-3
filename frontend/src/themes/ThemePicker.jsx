@@ -170,24 +170,26 @@ export default function ThemePicker() {
           </p>
         )}
       </div>
-      {retroVisible && (<>
-      <p className="text-xs text-gray-400">
-        Retro palettes from{' '}
-        <a
-          href="https://github.com/NovusGFX/retro-design-system"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="atlas-theme-source-link underline"
-        >
-          NovusGFX Retro Design System
-        </a>{' '}
-        (MIT). Themes are bundled by Atlas developers, not installed by users.
-      </p>
-      <details className="atlas-retro-workbench-details">
-        <summary>Try live retro controls</summary>
-        <RetroWorkbench />
-      </details>
-      </>)}
+      {retroVisible && (
+        <>
+        <p className="text-xs text-gray-400">
+          Retro palettes from{' '}
+          <a
+            href="https://github.com/NovusGFX/retro-design-system"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="atlas-theme-source-link underline"
+          >
+            NovusGFX Retro Design System
+          </a>{' '}
+          (MIT). Themes are bundled by Atlas developers, not installed by users.
+        </p>
+        <details className="atlas-retro-workbench-details">
+          <summary>Try live retro controls</summary>
+          <RetroWorkbench />
+        </details>
+        </>
+      )}
     </fieldset>
   )
 }
