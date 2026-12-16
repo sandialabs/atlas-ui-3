@@ -6,7 +6,8 @@ import {
   EDGE_STRIPE_BAND_HEIGHT,
 } from '../utils/complianceBanner'
 
-const CLASSIFICATION_FONT = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+// The Atlas base body stack from index.css (a drift test keeps them equal).
+export const CLASSIFICATION_FONT = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', sans-serif"
 
 // Persistent, full-width compliance classification banner (issue #1045).
 //
@@ -43,7 +44,8 @@ function ComplianceBanner() {
   // Sizes are in px and the font is fixed so the marking is identical under
   // every theme and user customization (density scales rem, the body-font
   // choice sets --atlas-font-ui; issue #1308).
-  const textStyle = { color: banner.text_color || '#FFFFFF', fontFamily: CLASSIFICATION_FONT }
+  // word-spacing is reset too: the Readable preset sets it on <body>.
+  const textStyle = { color: banner.text_color || '#FFFFFF', fontFamily: CLASSIFICATION_FONT, wordSpacing: 'normal' }
   if (striped && pattern.type !== 'edge_stripes') {
     // Keep the label legible over a fully striped background by haloing it in
     // the banner's base color.

@@ -7,6 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
 import React from 'react'
 import { render, screen, cleanup } from '@testing-library/react'
 
@@ -14,7 +15,7 @@ vi.mock('../contexts/ChatContext', () => ({
   useChat: vi.fn(),
 }))
 
-import ComplianceBanner from '../components/ComplianceBanner'
+import ComplianceBanner, { CLASSIFICATION_FONT } from '../components/ComplianceBanner'
 import { useChat } from '../contexts/ChatContext'
 
 const LEVELS = [
@@ -191,9 +192,20 @@ describe('classification marking is independent of user theme customization', ()
       expect(el.className).not.toMatch(/rem\]/)
       expect(label.style.fontFamily).toContain('Inter')
       expect(label.style.fontFamily).not.toContain('var(')
+      // The Readable preset's body word-spacing must not reach the marking.
+      expect(label.style.wordSpacing).toBe('normal')
       unmount()
     } finally {
       for (const name of ['data-atlas-theme', ...Object.keys(attrs)]) root.removeAttribute(name)
     }
+  })
+})
+
+describe('classification marking font stack', () => {
+  it('matches the Atlas base body font stack in index.css', () => {
+    const indexCss = readFileSync('src/index.css', 'utf8')
+    const body = indexCss.match(/body \{\s*font-family: ([^;]+);/)
+    expect(body).not.toBeNull()
+    expect(CLASSIFICATION_FONT).toBe(body[1].trim())
   })
 })

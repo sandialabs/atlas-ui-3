@@ -144,6 +144,17 @@ describe('security and status indicators stay theme-invariant', () => {
     expect(customization).not.toMatch(/atlas-status-|compliance-banner|classification/i)
   })
 
+  it('keeps hover feedback on enabled accent-filled header toggles only', () => {
+    const customization = readFileSync('src/themes/theme-customization.css', 'utf8')
+    // The accent rule outranks Tailwind's hover:bg-blue-700, so it must ship its own hover shade.
+    expect(customization).toMatch(
+      /:root\[data-atlas-accent\] \.atlas-theme-header \[class\*="bg-blue-600"\]:not\(:disabled\):hover \{\s*background-color: color-mix\(in srgb, var\(--atlas-accent-fill-bg\) 85%, #000000\);/)
+    // Darkening is only safe because every preset fill carries white text.
+    const fills = [...css.matchAll(/data-atlas-accent="[a-z]+"\] \{[^}]*--atlas-accent-fill-fg: (#[0-9a-f]{6});/g)].map(m => m[1])
+    expect(fills.length).toBe(ACCENT_THEME_IDS.length * ACCENT_PRESETS.length)
+    expect(new Set(fills)).toEqual(new Set(['#ffffff']))
+  })
+
   it('loads no remote or executable styling', () => {
     for (const file of ['src/themes/modernThemes.generated.css', 'src/themes/theme-customization.css']) {
       const text = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')

@@ -54,6 +54,6 @@ html[data-atlas-font="readable"] body {
   background-color: var(--atlas-accent-fill-bg);
   color: var(--atlas-accent-fill-fg);
 }
-:root[data-atlas-accent] .atlas-theme-header [class*="bg-blue-600"]:hover {
+:root[data-atlas-accent] .atlas-theme-header [class*="bg-blue-600"]:not(:disabled):hover {
   background-color: color-mix(in srgb, var(--atlas-accent-fill-bg) 85%, #000000);
 }
