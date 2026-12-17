@@ -89,7 +89,7 @@ describe('the complete theme catalog favorites and selection recovery', () => {
     render(<Gallery />)
     expect(readThemeFavorites()).toEqual(['win95', 'mac7'])
     expect(screen.getByRole('checkbox', { name: 'Favorites only (2)' })).toBeInTheDocument()
-    expect(screen.getAllByRole('radio')).toHaveLength(55)
+    expect(screen.getAllByRole('radio')).toHaveLength(70)
     localStorage.setItem(FAVORITES_STORAGE_KEY, '{not-json')
     expect(readThemeFavorites()).toEqual([])
   })

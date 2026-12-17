@@ -1,0 +1,59 @@
+/*
+ * Layout and reading preferences (issue #1308). Orthogonal to the color
+ * theme: each rule keys off a validated enum attribute that ThemeContext and
+ * the first-paint bootstrap set on <html> (see themes/themeCustomization.js).
+ * Only local font stacks are named; nothing is fetched.
+ */
+
+/* Density. Tailwind spacing and type are rem-based, so scaling the root size
+ * tightens the whole interface proportionally. Fixed-pixel elements such as
+ * the compliance banner label are deliberately unaffected. */
+html[data-atlas-density="compact"] {
+  font-size: 87.5%;
+}
+html[data-atlas-density="compact"] body {
+  line-height: 1.45;
+}
+
+/* Message column width. The default is the full chat column; the narrow
+ * reading column centres each transcript row at a comfortable measure. */
+html[data-atlas-width="narrow"] .chat-messages > * {
+  max-width: 48rem;
+  margin-inline: auto;
+}
+
+/* Body typography. Higher specificity than the per-theme --atlas-font-ui so
+ * an explicit choice wins over a theme's own stack. Code stays monospace. */
+html[data-atlas-font="sans"] {
+  --atlas-font-ui: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+}
+html[data-atlas-font="serif"] {
+  --atlas-font-ui: 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'Times New Roman', serif;
+}
+html[data-atlas-font="mono"] {
+  --atlas-font-ui: ui-monospace, 'SFMono-Regular', 'Cascadia Mono', 'DejaVu Sans Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+}
+html[data-atlas-font="readable"] {
+  --atlas-font-ui: 'Atkinson Hyperlegible', Verdana, 'DejaVu Sans', Tahoma, system-ui, sans-serif;
+}
+html[data-atlas-font] body {
+  font-family: var(--atlas-font-ui);
+}
+html[data-atlas-font="readable"] body {
+  line-height: 1.75;
+  letter-spacing: 0.02em;
+  word-spacing: 0.08em;
+}
+
+/* With an accent preset, header actions drawn as solid Atlas blue follow the
+ * accent fill too (retro and modern themes already route them through
+ * --atlas-accent-fill-*; this covers Light and Dark). This selector outranks
+ * Tailwind's hover:bg-blue-700, so it supplies its own hover shade: every
+ * preset fill carries white text, and darkening only raises its contrast. */
+:root[data-atlas-accent] .atlas-theme-header [class*="bg-blue-600"] {
+  background-color: var(--atlas-accent-fill-bg);
+  color: var(--atlas-accent-fill-fg);
+}
+:root[data-atlas-accent] .atlas-theme-header [class*="bg-blue-600"]:not(:disabled):hover {
+  background-color: color-mix(in srgb, var(--atlas-accent-fill-bg) 85%, #000000);
+}
