@@ -271,6 +271,96 @@ def test_ranked_search_is_capped_and_reports_it(service, monkeypatch):
     assert {r["id"] for r in result["results"]} <= {m["id"] for m in written}
 
 
+def test_search_matches_words_in_any_script(service):
+    from atlas.modules.memory.memory_search import candidate_terms
+
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    german = service.write(p, summary="Die Ölwanne wird jeden Montag geprüft.", body="b",
+                           topics=["ops-notes", "network-facts"])
+    russian = service.write(p, summary="Сервер перезапускается каждую ночь.", body="Журнал в /var/log.",
+                            topics=["ops-notes", "network-facts"])
+    service.write(p, summary="The deploy port is 8443 on staging.", body="b",
+                  topics=["ops-notes", "network-facts"])
+    assert [r["id"] for r in service.search(p, "Ölwanne")["results"]] == [german["id"]]
+    assert [r["id"] for r in service.search(p, "geprüft montag")["results"]] == [german["id"]]
+    # Case-insensitive outside ASCII too, and body words in full scope.
+    assert [r["id"] for r in service.search(p, "СЕРВЕР")["results"]] == [russian["id"]]
+    assert service.search(p, "журнал")["results"] == []
+    assert [r["id"] for r in service.search(p, "журнал", scope="full")["results"]] == [russian["id"]]
+    # Non-ASCII terms skip the SQL pre-filter (backends lowercase them
+    # differently) rather than risk dropping a match; ASCII terms keep it.
+    assert candidate_terms("Ölwanne") is None
+    assert candidate_terms('"geprüft"') is None
+    assert candidate_terms("ports") == ["port"]
+
+
+def test_model_write_loses_to_a_disable_that_lands_first(service, monkeypatch):
+    """Disabling does not bump the revision, so the write itself must check it."""
+    from sqlalchemy import update as sql_update
+
+    from atlas.modules.chat_history.memory_models import MemoryRecord
+    from atlas.modules.memory.memory_repository import MemoryRepository
+
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    m = _write(service, p)
+    original_get = MemoryRepository._get
+
+    def get_then_user_disables(self, session, partition, memory_id, for_model):
+        record = original_get(self, session, partition, memory_id, for_model)
+        # The user disables it after the model's read, before its write.
+        session.execute(
+            sql_update(MemoryRecord).where(MemoryRecord.id == memory_id).values(disabled_at=utcnow())
+        )
+        return record
+
+    monkeypatch.setattr(MemoryRepository, "_get", get_then_user_disables)
+    with pytest.raises(MemoryConflict, match="no longer available"):
+        service.append(p, m["id"], text="Model text for a memory the user just disabled.")
+    with pytest.raises(MemoryConflict):
+        service.invalidate(p, m["id"], reason="Outdated now.", actor="model")
+    monkeypatch.setattr(MemoryRepository, "_get", original_get)
+    current = service.read(p, m["id"], for_model=False)
+    assert current["revision"] == 1 and current["body"] == "Seen in the runbook."
+    assert current["status"] == "active"
+
+
+def test_export_streams_in_bounded_batches(service, factory):
+    from sqlalchemy import event
+
+    from atlas.modules.chat_history.database import get_engine
+
+    p = MemoryPartition("a@x.com", "Internal")
+    other = MemoryPartition("a@x.com", "HIPAA")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    _seed_topics(service, other, "ops-notes", "network-facts")
+    written = [
+        service.write(p, summary=f"Fact number {i} is recorded here.", body=f"Body {i}.",
+                      topics=["ops-notes", "network-facts"])
+        for i in range(5)
+    ]
+    _write(service, other)
+    selects = []
+
+    def hook(conn, cursor, statement, params, context, executemany):
+        if statement.lstrip().upper().startswith("SELECT") and "FROM memories" in statement:
+            selects.append(statement)
+
+    engine = get_engine()
+    event.listen(engine, "before_cursor_execute", hook)
+    try:
+        exported = list(service.memories.iter_export(p, batch_size=2))
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+    assert sorted(m["id"] for m in exported) == sorted(m["id"] for m in written)
+    assert len({m["id"] for m in exported}) == 5
+    assert all(m["body"].startswith("Body ") for m in exported)
+    # Three batches of at most two rows each; bodies come with each batch.
+    assert len(selects) == 3
+    assert all("LIMIT" in sql.upper() for sql in selects)
+
+
 def test_concurrent_edit_has_one_winner(service):
     p = MemoryPartition("a@x.com", "Internal")
     _seed_topics(service, p, "ops-notes", "network-facts")

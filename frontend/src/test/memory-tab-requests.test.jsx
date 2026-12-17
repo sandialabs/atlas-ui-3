@@ -202,3 +202,81 @@ describe('MemoryEditor before the record loads', () => {
     expect(api.read).not.toHaveBeenCalled()
   })
 })
+
+describe('MemoryEditor actions', () => {
+  const setup = async ({ memory, dialog }) => {
+    const { default: MemoryEditor } = await import('../components/MemoryEditor')
+    const { DialogContext } = await import('../components/ui/toastContext')
+    let record = { ...memory }
+    const api = {
+      read: vi.fn(async () => ({ ...record })),
+      disable: vi.fn(async () => { record = { ...record, disabled: true } }),
+      enable: vi.fn(async () => { record = { ...record, disabled: false } }),
+      invalidate: vi.fn(async (_id, reason) => {
+        record = { ...record, status: 'invalidated', invalidation_reason: reason }
+      }),
+      remove: vi.fn(async () => {}),
+      update: vi.fn(),
+    }
+    const onClose = vi.fn()
+    render(
+      <DialogContext.Provider value={dialog}>
+        <MemoryEditor memory={memory} topics={[]} api={api} onClose={onClose} />
+      </DialogContext.Provider>,
+    )
+    await waitFor(() => expect(api.read).toHaveBeenCalled())
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+    return { api, onClose }
+  }
+  const memory = { ...row('m1', 'A durable fact here.'), body: 'b', confidence: 'stated' }
+  const click = async (name) => {
+    await act(async () => { screen.getByRole('button', { name }).click() })
+  }
+
+  it('disables and re-enables, reloading the record each time', async () => {
+    const { api } = await setup({ memory, dialog: { prompt: vi.fn(), confirm: vi.fn() } })
+    await click(/Disable/)
+    expect(api.disable).toHaveBeenCalledWith('m1')
+    await waitFor(() => expect(screen.getByText(/hidden from the assistant/)).toBeInTheDocument())
+    await click(/Enable/)
+    expect(api.enable).toHaveBeenCalledWith('m1')
+    await waitFor(() => expect(screen.queryByText(/hidden from the assistant/)).toBeNull())
+    expect(api.read).toHaveBeenCalledTimes(3)
+  })
+
+  it('retires only with a reason of at least 10 characters, then locks the memory', async () => {
+    const prompt = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce('short')
+      .mockResolvedValueOnce('Replaced by the new runbook.')
+    const { api } = await setup({ memory, dialog: { prompt, confirm: vi.fn() } })
+    await click(/Retire/)
+    expect(api.invalidate).not.toHaveBeenCalled()
+    await click(/Retire/)
+    expect(api.invalidate).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert')).toHaveTextContent(/at least 10 characters/)
+    await click(/Retire/)
+    expect(api.invalidate).toHaveBeenCalledWith('m1', 'Replaced by the new runbook.')
+    await waitFor(() => expect(screen.getByText(/Kept for history only/)).toBeInTheDocument())
+    expect(screen.queryByRole('button', { name: /Save/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Retire/ })).toBeNull()
+  })
+
+  it('deletes only after confirmation, then closes', async () => {
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const { api, onClose } = await setup({ memory, dialog: { prompt: vi.fn(), confirm } })
+    await click(/Delete/)
+    expect(api.remove).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    await click(/Delete/)
+    expect(confirm.mock.calls[1][0]).toMatchObject({ destructive: true })
+    expect(api.remove).toHaveBeenCalledWith('m1')
+    expect(onClose).toHaveBeenCalled()
+  })
+
+  it('shows a failed action inline and keeps the editor open', async () => {
+    const { api, onClose } = await setup({ memory, dialog: { prompt: vi.fn(), confirm: vi.fn() } })
+    api.disable.mockRejectedValueOnce(new Error('memory m1 was not found'))
+    await click(/Disable/)
+    expect(screen.getByRole('alert')).toHaveTextContent('memory m1 was not found')
+    expect(onClose).not.toHaveBeenCalled()
+  })
+})

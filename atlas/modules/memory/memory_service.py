@@ -14,7 +14,7 @@ valid expiry) and both are confined to the partition they were handed.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from .memory_partition import MemoryPartition
 from .memory_policy import (
@@ -227,3 +227,7 @@ class MemoryService:
 
     def export(self, partition) -> List[dict]:
         return self.memories.export(partition)
+
+    def iter_export(self, partition) -> Iterator[dict]:
+        """Like ``export`` but in bounded batches, for streaming responses."""
+        return self.memories.iter_export(partition)

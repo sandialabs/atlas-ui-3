@@ -117,8 +117,13 @@ def topic_names_by_memory(
     return out
 
 
+# Words of free text (descriptions, suggestion queries) in any script; letters
+# and digits only, so "ops_notes" still splits like "ops-notes".
+_DESC_WORD_RE = re.compile(r"[^\W_]+")
+
+
 def _desc_tokens(text: str) -> set:
-    return {t for t in re.findall(r"[a-z0-9]+", (text or "").lower()) if t not in STOPWORDS}
+    return {t for t in _DESC_WORD_RE.findall((text or "").lower()) if t not in STOPWORDS}
 
 
 def similar_topics(
@@ -245,7 +250,7 @@ class MemoryTopicStore:
     def suggest_topics(self, partition: MemoryPartition, text: str, limit: int = 5) -> List[dict]:
         """Existing topics whose name or description share words with ``text``."""
         seen: Dict[str, str] = {}
-        for tok in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        for tok in _DESC_WORD_RE.findall((text or "").lower()):
             if tok not in STOPWORDS and len(tok) > 1:
                 seen.setdefault(stem(tok), tok)
         if not seen:

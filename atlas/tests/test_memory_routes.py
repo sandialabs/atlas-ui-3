@@ -87,8 +87,12 @@ def test_crud_disable_retire_delete(env):
     m = _create(c, "Internal")
     assert c.get("/api/memory?classification=Internal").json()["results"][0]["id"] == m["id"]
 
-    bad = c.patch(f"/api/memory/{m['id']}?classification=Internal", json={"summary": "two. sentences here."})
+    bad = c.patch(f"/api/memory/{m['id']}?classification=Internal",
+                  json={"summary": "two. sentences here.", "expected_revision": 1})
     assert bad.status_code == 400 and "one" in bad.json()["detail"]
+    # Without the revision it was read at, an edit could overwrite a newer one.
+    blind = c.patch(f"/api/memory/{m['id']}?classification=Internal", json={"body": "Blind write."})
+    assert blind.status_code == 422
 
     edited = c.patch(f"/api/memory/{m['id']}?classification=Internal",
                      json={"body": "Updated by the user.", "expected_revision": 1})
@@ -182,3 +186,50 @@ def test_inactive_memories_hidden_when_the_tab_asks(env):
     shown = env.client.get(base).json()["results"]
     hidden = env.client.get(base + "&include_invalidated=false&include_expired=false").json()["results"]
     assert [x["id"] for x in shown] == [m["id"]] and hidden == []
+
+
+def test_export_streams_valid_json_and_never_passes_off_a_partial_file(env, monkeypatch):
+    import json
+
+    c = env.client
+    empty = c.get("/api/memory/export?classification=Internal")
+    assert empty.status_code == 200 and empty.headers["content-type"].startswith("application/json")
+    assert empty.json()["memories"] == [] and empty.json()["classification"] == "Internal"
+
+    _topics(c, "Internal")
+    _create(c, "Internal", "The Internal codeword is falcon.")
+    _create(c, "Internal", "The Internal fallback codeword is osprey.")
+    service = memory_routes._factory().memory_service
+    whole = service.memories.export(memory_routes.MemoryPartition("alice@x.com", "Internal"))
+    monkeypatch.setattr(service.memories, "iter_export", lambda partition: _first_then_fail(whole))
+    cut = c.get("/api/memory/export?classification=Internal")
+    assert cut.status_code == 200
+    assert f'"id": "{whole[0]["id"]}"' in cut.text and whole[1]["id"] not in cut.text
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(cut.text)
+
+
+def _first_then_fail(memories):
+    yield memories[0]
+    raise RuntimeError("database went away")
+
+
+def test_topic_delete_refuses_used_topics_and_stays_in_partition(env):
+    c = env.client
+    _topics(c, "Internal")
+    _topics(c, "HIPAA")
+    m = _create(c, "Internal")
+    in_use = c.delete("/api/memory/topics/ops-notes?classification=Internal")
+    assert in_use.status_code == 400 and "still has memories" in in_use.json()["detail"]
+    assert c.delete(f"/api/memory/{m['id']}?classification=Internal").status_code == 200
+    # Unused now: it goes, from this level only.
+    assert c.delete("/api/memory/topics/ops-notes?classification=Internal").status_code == 200
+    names = lambda level: [t["name"] for t in c.get(f"/api/memory/topics?classification={level}").json()["topics"]]  # noqa: E731
+    assert names("Internal") == ["network-facts"]
+    assert names("HIPAA") == ["network-facts", "ops-notes"]
+    assert c.delete("/api/memory/topics/ops-notes?classification=Internal").status_code == 404
+    # Another user's identical topic name is untouched too.
+    env.user = "bob@x.com"
+    assert c.delete("/api/memory/topics/network-facts?classification=Internal").status_code == 404
+    env.user = "alice@x.com"
+    assert names("Internal") == ["network-facts"]

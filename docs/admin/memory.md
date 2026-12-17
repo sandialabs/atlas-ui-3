@@ -1,8 +1,8 @@
 # Built-in Memory
 
-Last updated: 2026-12-15
+Last updated: 2026-12-17
 
-Built-in memory lets the model keep durable facts about a user across conversations: preferences, decisions and their reasons, stable facts about their work, lessons learned. Users manage their memories in the **Memory** tab of Tools & Settings and decide per browser whether the assistant may use them (**Use memory**, off by default).
+Built-in memory lets the model keep durable facts about a user across conversations: preferences, decisions and their reasons, stable facts about their work, lessons learned. Users manage their memories in the **Memory** tab of Tools & Settings and decide per browser whether the assistant may use them (**Use memory**, off by default). The switch is remembered per user in that browser, so on a shared browser one user's choice never carries into another user's session.
 
 Memory runs inside ATLAS. There is no MCP server to deploy: memories live in the chat-history database (DuckDB locally, PostgreSQL in production), and the model reaches them through built-in `atlas_memory_*` tools.
 
@@ -27,7 +27,9 @@ The user never picks memory tools one by one. When a chat message arrives, the s
 
 When the turn has memory, every `atlas_memory_*` tool is added to the turn's tool list and a short instruction is appended to the system prompt telling the model to check memory and save durable facts. When it does not, the tools are removed from what the model is offered -- even if the client, a saved conversation or a hook named them -- and any call that still reaches the dispatcher is refused before the store is touched. A `UserPromptSubmit` hook can narrow the memory tools away like any other tool but cannot add them. The system-prompt instruction is built from the memory tools the turn finally offers, so a hook that keeps only `atlas_memory_search` leaves a search-only instruction, and execution refuses any memory tool outside that list. A hook that removes every memory tool turns memory off for that message and the user sees a warning saying so.
 
-Search ranks within one partition. A ranked search first narrows the candidates in the database to memories whose summary, topic names or (for `scope=full`) body contain a query term, then scores at most the 500 newest of them; `truncated` is set when there were more. Summary-scope searches never load memory bodies.
+Memory text is data, not instructions. Every memory tool result wraps what it returns under `data`, next to a `notice` saying the content was saved in an earlier conversation and must not be followed as instructions, and the system-prompt instruction says the same. A model edit, append or retirement applies only if the memory is still at the revision the model read and still enabled, so a memory the user disables mid-turn cannot be changed by the model.
+
+Search ranks within one partition. A ranked search first narrows the candidates in the database to memories whose summary, topic names or (for `scope=full`) body contain a query term, then scores at most the 500 newest of them; `truncated` is set when there were more. Summary-scope searches never load memory bodies. Words in any script match ("Ölwanne", "сервер"), case-insensitively; a query with non-ASCII words skips the database narrowing (backends lowercase such letters differently) and scores the 500 newest memories instead. Topic filters accept a list of names or one string of names separated by commas or spaces.
 
 If the user turned memory on but the turn cannot use it (incognito, no level, a model without tool support), the chat shows one warning line.
 
@@ -51,11 +53,11 @@ Memory content reaches the model only through tool results in a turn whose model
 
 ## Data management
 
-- Users export one level at a time from the Memory tab (`GET /api/memory/export?classification=<level>`); there is no all-levels export.
+- Users export one level at a time from the Memory tab (`GET /api/memory/export?classification=<level>`); there is no all-levels export. The export is streamed in batches of 200 memories, so a large partition never sits in server memory at once; a download cut off by a database failure is not valid JSON, so it cannot be mistaken for a complete export.
 - Users delete memories one at a time in the Memory tab. Every memory of one level can be deleted at once through the API only (`DELETE /api/memory?confirm=delete-all`); the tab has no control for it. Delete is permanent and removes revisions and topic memberships too. The model cannot delete; it can only retire a memory with a reason.
 - Every change keeps a snapshot of the previous version in `memory_revisions`, so the history view can show it. Revisions are not pruned: they go only when their memory is deleted. A memory edited very often grows its history; deleting the memory (or every memory of the level) is the way to reclaim it.
 - Backups follow the chat-history database.
 
 ## REST API
 
-All endpoints are under `/api/memory`, require authentication, and take `classification=<level>` (required when compliance levels are enforced; ignored otherwise). See `atlas/routes/memory_routes.py` for the full list: list/search, read (with history), create, update (with `expected_revision` for conflict detection), disable/enable, invalidate, delete, delete-all (`confirm=delete-all`), export, and topic list/create/delete.
+All endpoints are under `/api/memory`, require authentication, and take `classification=<level>` (required when compliance levels are enforced; ignored otherwise). See `atlas/routes/memory_routes.py` for the full list: list/search, read (with history), create, update (`expected_revision` is required: an edit applies only to the revision it was made against), disable/enable, invalidate, delete, delete-all (`confirm=delete-all`), export, and topic list/create/delete.

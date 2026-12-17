@@ -18,10 +18,10 @@ Invariants this module upholds (and the tests check):
 from __future__ import annotations
 
 import json
-from typing import List, Optional
+from typing import Iterator, List, Optional
 
-from sqlalchemy import func, or_, select, update
-from sqlalchemy.orm import defer
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.orm import defer, undefer
 
 from atlas.modules.chat_history.memory_models import (
     MemoryRecord,
@@ -31,13 +31,15 @@ from atlas.modules.chat_history.memory_models import (
 )
 
 from .memory_partition import MemoryPartition
-from .memory_policy import MemoryPolicyError, as_utc, iso, utcnow
+from .memory_policy import MemoryPolicyError, as_utc, iso, normalize_topic_list, utcnow
 from .memory_search import candidate_terms, score_memory
 from .memory_topics import resolve_topics, topic_names_by_memory
 
 DEFAULT_MAX_PER_PARTITION = 5000
 # Most candidates a relevance-ranked search scores (newest first).
 RANKED_CANDIDATE_CAP = 500
+# Memories an export holds in memory at once (bodies are up to 64 KB each).
+EXPORT_BATCH_SIZE = 200
 
 
 def _in_partition(model, partition: MemoryPartition):
@@ -146,22 +148,40 @@ class MemoryRepository:
             ))
 
     @staticmethod
-    def _bump(session, record: MemoryRecord, expected_revision: int, values: dict) -> None:
-        """Apply ``values`` only if the row is still at ``expected_revision``."""
+    def _bump(
+        session, record: MemoryRecord, expected_revision: int, values: dict, for_model: bool
+    ) -> None:
+        """Apply ``values`` only if the row is still at ``expected_revision``.
+
+        For the model the row must also still be enabled: disabling does not
+        bump the revision (the content is unchanged), so without this a memory
+        the user disabled between the model's read and its write would still
+        take the write.
+        """
         values = dict(values, revision=expected_revision + 1)
+        conditions = [
+            MemoryRecord.id == record.id,
+            MemoryRecord.user_email == record.user_email,
+            MemoryRecord.classification == record.classification,
+            MemoryRecord.revision == expected_revision,
+        ]
+        if for_model:
+            conditions.append(MemoryRecord.disabled_at.is_(None))
         # RETURNING rather than rowcount: DuckDB reports -1 for UPDATE.
         updated = session.execute(
             update(MemoryRecord)
-            .where(
-                MemoryRecord.id == record.id,
-                MemoryRecord.user_email == record.user_email,
-                MemoryRecord.classification == record.classification,
-                MemoryRecord.revision == expected_revision,
-            )
+            .where(*conditions)
             .values(**values)
             .returning(MemoryRecord.id)
         ).fetchall()
         if len(updated) != 1:
+            if for_model:
+                # Disabled meanwhile, or changed: either way the model sees
+                # what a fresh read would show it, never that it was disabled.
+                raise MemoryConflict(
+                    f"memory {record.id} changed or is no longer available; "
+                    "search or read again before retrying"
+                )
             raise MemoryConflict(
                 f"memory {record.id} changed since it was read; read it again and retry"
             )
@@ -169,7 +189,9 @@ class MemoryRepository:
         session.refresh(record)
 
     @staticmethod
-    def _lock_successor(session, partition: MemoryPartition, successor_id: str) -> None:
+    def _lock_successor(
+        session, partition: MemoryPartition, successor_id: str, for_model: bool
+    ) -> None:
         """Row-lock the successor until commit, refusing if it is gone or retired.
 
         A concurrent hard delete removes the memory row before clearing inbound
@@ -182,13 +204,14 @@ class MemoryRepository:
                 *_in_partition(MemoryRecord, partition),
                 MemoryRecord.id == successor_id,
                 MemoryRecord.invalidated_at.is_(None),
+                *((MemoryRecord.disabled_at.is_(None),) if for_model else ()),
             )
             .values(revision=MemoryRecord.revision)
             .returning(MemoryRecord.id)
         ).fetchall()
         if len(locked) != 1:
             raise MemoryNotFound(
-                f"superseded_by memory {successor_id} was deleted or retired meanwhile"
+                f"superseded_by memory {successor_id} was deleted, retired or disabled meanwhile"
             )
 
     def _to_dict(self, record: MemoryRecord, topics: List[str], now, full: bool) -> dict:
@@ -273,7 +296,7 @@ class MemoryRepository:
             raise MemoryPolicyError("scope must be 'summary' or 'full'")
         limit = max(1, min(int(limit or 20), 200))
         now = utcnow()
-        wanted_topics = [t.strip().lower() for t in topics or [] if isinstance(t, str) and t.strip()]
+        wanted_topics = normalize_topic_list(topics)
         with self._session_factory() as session:
             rows = session.query(MemoryRecord).filter(*_in_partition(MemoryRecord, partition))
             if not include_disabled:
@@ -342,16 +365,44 @@ class MemoryRepository:
         return {"query": query or None, "results": results, "truncated": truncated, "ranking": ranking}
 
     def export(self, partition: MemoryPartition) -> List[dict]:
-        now = utcnow()
-        with self._session_factory() as session:
-            records = (
-                session.query(MemoryRecord)
-                .filter(*_in_partition(MemoryRecord, partition))
-                .order_by(MemoryRecord.created_at)
-                .all()
-            )
-            names = topic_names_by_memory(session, partition, [r.id for r in records])
-            return [self._to_dict(r, names.get(r.id, []), now, full=True) for r in records]
+        return list(self.iter_export(partition))
+
+    def iter_export(
+        self, partition: MemoryPartition, batch_size: int = EXPORT_BATCH_SIZE
+    ) -> Iterator[dict]:
+        """One partition's memories, oldest first, with bodies, in bounded batches.
+
+        Each batch is a short session reading at most ``batch_size`` rows
+        (bodies loaded in the same query), paged by ``(created_at, id)``, so
+        memory use is bounded by the batch rather than the partition. Rows
+        written while an export runs may or may not appear in it.
+        """
+        after = None
+        while True:
+            now = utcnow()
+            with self._session_factory() as session:
+                rows = (
+                    session.query(MemoryRecord)
+                    .options(undefer(MemoryRecord.body))
+                    .filter(*_in_partition(MemoryRecord, partition))
+                )
+                if after is not None:
+                    created, last_id = after
+                    rows = rows.filter(or_(
+                        MemoryRecord.created_at > created,
+                        and_(MemoryRecord.created_at == created, MemoryRecord.id > last_id),
+                    ))
+                records = (
+                    rows.order_by(MemoryRecord.created_at, MemoryRecord.id).limit(batch_size).all()
+                )
+                if not records:
+                    return
+                names = topic_names_by_memory(session, partition, [r.id for r in records])
+                batch = [self._to_dict(r, names.get(r.id, []), now, full=True) for r in records]
+                after = (records[-1].created_at, records[-1].id)
+            yield from batch
+            if len(records) < batch_size:
+                return
 
     # -- writes --------------------------------------------------------------
 
@@ -442,7 +493,7 @@ class MemoryRepository:
             if confidence is not None:
                 values["confidence"] = confidence
             topic_rows = resolve_topics(session, partition, topics) if topics is not None else None
-            self._bump(session, record, record.revision, values)
+            self._bump(session, record, record.revision, values, for_model)
             if topic_rows is not None:
                 self._set_topics(session, record, topic_rows)
             current = topics if topics is not None else (
@@ -471,13 +522,13 @@ class MemoryRepository:
                     raise MemoryPolicyError(
                         f"superseded_by memory {superseded_by} is itself invalidated"
                     )
-                self._lock_successor(session, partition, successor.id)
+                self._lock_successor(session, partition, successor.id, for_model)
             self._bump(session, record, record.revision, {
                 "invalidated_at": now,
                 "invalidation_reason": reason,
                 "superseded_by_id": superseded_by,
                 "updated_at": now,
-            })
+            }, for_model)
             topics = topic_names_by_memory(session, partition, [record.id])[record.id]
             self._record_revision(session, record, "invalidate", actor, reason, topics, now)
             session.commit()

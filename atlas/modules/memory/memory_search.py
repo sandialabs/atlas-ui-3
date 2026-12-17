@@ -16,13 +16,25 @@ from __future__ import annotations
 import re
 from typing import Iterable, List, Optional, Sequence
 
-from .memory_policy import query_terms, stem
+from .memory_policy import WORD_RE, query_terms, stem
 
 SUMMARY_WEIGHT = 10.0
 TOPIC_WEIGHT = 6.0
 BODY_WEIGHT = 1.0
 
-_WORD_RE = re.compile(r"[a-z0-9_]+")
+_ASCII_RUN_RE = re.compile(r"[a-z0-9_]+")
+
+
+def _filter_term(text: str) -> Optional[str]:
+    """``text`` itself when it is safe to filter on in SQL, else ``None``.
+
+    The database filter compares ``lower(field)`` with the term. Every backend
+    lowercases ASCII the same way, but not every one lowercases other letters
+    (PostgreSQL under the C collation leaves "Ä" as is), and Python's
+    ``lower()`` can even turn a non-ASCII letter into ASCII ("İ" -> "i̇"). A
+    term that is not pure ASCII therefore cannot safely narrow the candidates.
+    """
+    return text if text and text.isascii() else None
 
 
 def candidate_terms(query: str) -> Optional[List[str]]:
@@ -38,21 +50,29 @@ def candidate_terms(query: str) -> Optional[List[str]]:
       spaces and their hyphens are what the phrase's spaces matched.
 
     Returns ``[]`` when nothing in the query can score (only stopwords), and
-    ``None`` when a phrase has no ASCII word run to filter on.
+    ``None`` when some term cannot be filtered on safely (a phrase with no
+    ASCII word run, or a non-ASCII word): the search then scores the newest
+    candidates in Python instead, which handles any script.
     """
     phrases, tokens = query_terms(query)
     terms: List[str] = []
     for phrase in phrases:
-        runs = _WORD_RE.findall(phrase)
+        if not phrase.isascii():
+            return None
+        runs = _ASCII_RUN_RE.findall(phrase)
         if not runs:
             return None
         terms.append(max(runs, key=len))
-    terms.extend(stem(token) for token in tokens)
+    for token in tokens:
+        term = _filter_term(stem(token))
+        if term is None:
+            return None
+        terms.append(term)
     return list(dict.fromkeys(terms))
 
 
 def _words(text: str) -> List[str]:
-    return _WORD_RE.findall((text or "").lower())
+    return WORD_RE.findall((text or "").lower())
 
 
 def _token_hits(token: str, words: Sequence[str]) -> bool:

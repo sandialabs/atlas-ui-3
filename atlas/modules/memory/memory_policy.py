@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, List, Optional
+from typing import Any, Iterable, List, Optional
 
 MIN_TOPICS_PER_MEMORY = 2
 TOPIC_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -194,8 +194,32 @@ def validate_confidence(confidence: Optional[str]) -> str:
     return value
 
 
+def split_topic_string(text: str) -> List[str]:
+    """Topic names from one string: names never hold commas or spaces, so
+    ``"ops"``, ``"ops, deploy"`` and ``"ops deploy"`` all mean what they say,
+    rather than being iterated character by character."""
+    return [part for part in re.split(r"[\s,]+", text) if part]
+
+
+def topic_list_arg(value: Any, field: str) -> Optional[List[str]]:
+    """A model-supplied topic list, as a list of strings (``None`` if absent).
+
+    Accepts a list of names or one string of names; anything else is refused
+    with a message the model can act on.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return split_topic_string(value)
+    if isinstance(value, (list, tuple)) and all(isinstance(v, str) for v in value):
+        return list(value)
+    raise MemoryPolicyError(f"{field} must be a list of topic names, e.g. [\"deploy\", \"ops\"]")
+
+
 def normalize_topic_list(names: Optional[Iterable[str]]) -> List[str]:
     """Lower-cased, de-duplicated topic names in the order given."""
+    if isinstance(names, str):
+        names = split_topic_string(names)
     wanted: List[str] = []
     for name in names or []:
         if not isinstance(name, str):
@@ -223,13 +247,18 @@ def stem(token: str) -> str:
     return token
 
 
+# A word: a run of Unicode letters, digits or underscores, so "café", "Ölwanne"
+# and "設定" are words, not separators.
+WORD_RE = re.compile(r"[^\W]+")
+
+
 def query_terms(query: Optional[str]) -> tuple:
     """(phrases, tokens) from free text: quoted phrases kept, stopwords dropped."""
     text = str(query or "")
     phrases = [p.strip().lower() for p in re.findall(r'"([^"]+)"', text) if p.strip()]
     rest = re.sub(r'"[^"]+"', " ", text)
     tokens = []
-    for tok in re.findall(r"[a-z0-9_]+", rest.lower()):
+    for tok in WORD_RE.findall(rest.lower()):
         if tok in STOPWORDS or len(tok) <= 1 or tok in tokens:
             continue
         tokens.append(tok)

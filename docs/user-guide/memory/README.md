@@ -1,12 +1,12 @@
 # Memory
 
-Last updated: 2026-12-07
+Last updated: 2026-12-17
 
 When your administrator has turned it on, ATLAS can remember durable facts about you across conversations -- preferences, decisions and why you made them, stable facts about your work -- so you do not have to repeat them.
 
 ## Turning it on
 
-Open **Tools & Settings** and choose the **Memory** tab. Switch on **Use memory**. It is off until you turn it on, and the choice is remembered in this browser.
+Open **Tools & Settings** and choose the **Memory** tab. Switch on **Use memory**. It is off until you turn it on, and the choice is remembered in this browser for your account only: someone else signing in on the same browser starts with it off.
 
 While it is on, the assistant can search your memories and save new ones in your chats. It is never used in incognito chats.
 

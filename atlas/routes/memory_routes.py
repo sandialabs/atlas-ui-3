@@ -13,11 +13,12 @@ field directly, and delete. Memory text is never logged.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from atlas.core.log_sanitizer import get_current_user
@@ -54,7 +55,9 @@ class UpdateMemoryRequest(BaseModel):
     topics: Optional[List[str]] = Field(default=None, max_length=20)
     expires_at: Optional[str] = Field(default=None, max_length=64)
     confidence: Optional[str] = Field(default=None, max_length=20)
-    expected_revision: Optional[int] = None
+    # Required: an edit applies only to the revision the editor last read, so
+    # a stale tab can never silently overwrite a newer change.
+    expected_revision: int = Field(..., ge=1)
 
 
 class InvalidateRequest(BaseModel):
@@ -132,18 +135,35 @@ def export_memories(
     classification: Optional[str] = _CLASSIFICATION,
     current_user: str = Depends(get_current_user),
 ):
-    """One partition's memories and topics as a JSON download, labelled with its level."""
+    """One partition's memories and topics as a JSON download, labelled with its level.
+
+    Streamed: a partition may hold thousands of memories of up to 64 KB each,
+    so memories are read and written out in bounded batches rather than built
+    into one response in memory. If the database fails part-way, the body is
+    cut off and is not valid JSON, so a partial file cannot pass for a whole one.
+    """
     service = _service()
     partition = _partition(current_user, classification)
-    payload = {
+    head = {
         "export_date": utcnow().isoformat(),
         **_scope(partition),
         "topics": service.list_topics(partition),
-        "memories": service.export(partition),
     }
+
+    def body():
+        yield json.dumps(head, ensure_ascii=False)[:-1] + ', "memories": ['
+        try:
+            for index, memory in enumerate(service.iter_export(partition)):
+                yield ("," if index else "") + json.dumps(memory, ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001 - headers are sent; end the body unfinished
+            logger.error("Memory export failed part-way (%s)", type(exc).__name__)
+            return
+        yield "]}"
+
     label = "".join(c if c.isalnum() else "-" for c in partition.describe()).strip("-").lower()
-    return JSONResponse(
-        payload,
+    return StreamingResponse(
+        body(),
+        media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="memories-{label or "export"}.json"'},
     )
 
@@ -276,7 +296,7 @@ def update_memory(
     service = _service()
     partition = _partition(current_user, classification)
     fields = body.model_dump(exclude_unset=True)
-    expected = fields.pop("expected_revision", None)
+    expected = fields.pop("expected_revision")
     memory = _call(service.user_update, partition, memory_id, fields, expected)
     return {**_scope(partition), "memory": memory}
 
