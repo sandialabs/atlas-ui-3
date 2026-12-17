@@ -167,7 +167,7 @@ describe('SettingsPanel as the combined Tools and Settings panel', () => {
     fireEvent.click(screen.getByRole('radio', { name: 'Mac System 7' }))
     expect(document.documentElement).toHaveAttribute('data-atlas-theme', 'mac7')
     fireEvent.click(screen.getByRole('button', { name: 'Clear theme filter' }))
-    expect(screen.getAllByRole('radio')).toHaveLength(55)
+    expect(screen.getAllByRole('radio')).toHaveLength(70)
     expect(document.documentElement).toHaveAttribute('data-atlas-theme', 'mac7')
   })
 

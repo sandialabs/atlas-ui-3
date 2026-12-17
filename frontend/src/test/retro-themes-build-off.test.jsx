@@ -22,7 +22,7 @@ vi.mock('../components/DataSourcesSelector', () => ({ default: () => <div>source
 vi.mock('../components/admin/AdminQuickPanel', () => ({ default: () => <div>admin</div> }))
 vi.mock('../components/PromptManager', () => ({ default: () => <div>prompts</div> }))
 
-const { THEME_REGISTRY, RETRO_THEMES_IN_BUILD } = await import('../themes/themeRegistry')
+const { MODERN_THEMES, THEME_REGISTRY, RETRO_THEMES_IN_BUILD } = await import('../themes/themeRegistry')
 const { ThemeProvider, useTheme } = await import('../contexts/ThemeContext')
 const { default: SettingsPanel } = await import('../components/SettingsPanel')
 const { default: ThemePicker } = await import('../themes/ThemePicker')
@@ -47,12 +47,13 @@ beforeEach(() => {
 })
 
 describe('build with VITE_FEATURE_RETRO_THEMES=false', () => {
-  it('registers only Light and Dark', () => {
+  it('registers only Light, Dark and the modern tier', () => {
     expect(RETRO_THEMES_IN_BUILD).toBe(false)
-    expect(THEME_REGISTRY.map(t => t.id)).toEqual(['dark', 'light'])
+    expect(THEME_REGISTRY.map(t => t.id)).toEqual(['dark', 'light', ...MODERN_THEMES.map(t => t.id)])
+    expect(THEME_REGISTRY.some(t => t.reference)).toBe(false)
   })
 
-  it('falls a saved retro ID back to its base mode and hides the gallery', () => {
+  it('falls a saved retro ID back to its base mode and hides the retro section', () => {
     localStorage.setItem('atlas-theme', 'aqua-osx')
     localStorage.setItem('chatui-config-cache', JSON.stringify({ features: { retro_themes: true } }))
     render(
@@ -66,7 +67,10 @@ describe('build with VITE_FEATURE_RETRO_THEMES=false', () => {
     expect(active).toHaveAttribute('data-available', 'false')
     expect(active).toHaveAttribute('data-in-build', 'false')
     expect(document.documentElement.getAttribute('data-atlas-theme')).toBe('light')
-    expect(screen.queryByRole('group', { name: 'Registered interface themes' })).not.toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Registered interface themes' })).toBeInTheDocument()
+    expect(screen.queryByRole('group', { name: 'Retro' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'NovusGFX Retro Design System' })).not.toBeInTheDocument()
+    expect(screen.getAllByRole('radio')).toHaveLength(2 + MODERN_THEMES.length)
     expect(screen.getByRole('button', { name: /Switch to dark mode/ })).toBeInTheDocument()
   })
   it('preserves favorite retro IDs on picker mount with the catalog disabled', () => {

@@ -54,7 +54,7 @@ MAX_QUERY_TERMS = 16
 BODY_MAX = 3.0
 BODY_HALF = 2.0
 
-# Hyphens split tokens so "domain-whitelist" matches "whitelist".
+# Hyphens split tokens so "host-allowlist" matches "allowlist".
 _TOKEN_RE = re.compile(r"[a-z0-9_]+")
 # CommonMark ATX heading: up to 3 spaces of indent; 4+ is an indented code block.
 _HEADING_RE = re.compile(r" {0,3}#{1,6}\s")

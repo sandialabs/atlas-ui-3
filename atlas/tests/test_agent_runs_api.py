@@ -341,33 +341,30 @@ async def test_a_workspace_with_no_tools_the_user_may_use_is_refused():
     assert response.json()["detail"]["code"] == "no_authorized_tools"
 
 
-async def test_the_domain_whitelist_applies_to_the_target_user(monkeypatch):
-    from atlas.application.chat.runs import external_runs
-
-    whitelist = SimpleNamespace(is_domain_allowed=lambda email: email.endswith("@example.com"))
-    monkeypatch.setattr(external_runs, "_domain_whitelist", lambda: whitelist)
+async def test_any_target_user_domain_is_launched_without_a_domain_gate():
+    # The email domain whitelist was removed (#1331): the target user's email
+    # domain alone neither admits nor refuses a run, even with the obsolete
+    # flag still present in the settings. The service key and the user's own
+    # ACLs remain the controls.
+    outsider = "someone@elsewhere.org"
     factory = _Factory(settings=_settings(feature_domain_whitelist_enabled=True))
+    factory.workspace_repository = _Workspaces(owner=outsider)
     async with _client(factory) as client:
-        refused = await client.post(
-            "/api/agent-runs", json={**LAUNCH, "user": "intruder@elsewhere.org"}, headers=AUTH
-        )
-        options = await client.get("/api/agent-runs/options?user=intruder@elsewhere.org", headers=AUTH)
-        allowed = await client.post("/api/agent-runs", json=LAUNCH, headers=AUTH)
+        options = await client.get(f"/api/agent-runs/options?user={outsider}", headers=AUTH)
+        launched = await client.post("/api/agent-runs", json={**LAUNCH, "user": outsider}, headers=AUTH)
+        unauthenticated = await client.post("/api/agent-runs", json={**LAUNCH, "user": outsider})
     factory.release_all()
-    assert refused.status_code == 403
-    assert refused.json()["detail"]["code"] == "user_not_allowed"
-    assert options.status_code == 403
-    assert allowed.status_code == 202
+    assert options.status_code == 200
+    assert [w["name"] for w in options.json()["workspaces"]] == ["Research"]
+    assert launched.status_code == 202
+    assert launched.json()["user"] == outsider
+    assert unauthenticated.status_code == 401
 
 
-async def test_the_whitelist_middleware_lets_the_service_through_to_its_key_check(factory):
-    from atlas.core.domain_whitelist_middleware import DomainWhitelistMiddleware
+def test_user_not_allowed_is_no_longer_a_refusal_code():
+    from atlas.routes import agent_run_routes
 
-    app = _app(factory)
-    app.add_middleware(DomainWhitelistMiddleware, auth_redirect_url="/auth")
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
-        assert (await client.get("/api/agent-runs", headers=AUTH)).status_code == 200
-        assert (await client.get("/api/agent-runs")).status_code == 401
+    assert "user_not_allowed" not in agent_run_routes._STATUS_FOR_CODE
 
 
 async def test_missing_persistence_is_refused(factory):

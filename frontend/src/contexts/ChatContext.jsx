@@ -5,6 +5,7 @@ import { useToast } from '../components/ui/toastContext'
 import { useChatConfig } from '../hooks/chat/useChatConfig'
 import { useSelections, isUserPromptKey, userPromptIdFromKey, isPersonaKey, personaIdFromKey, personaSurvivesComplianceFilter, isLibraryPromptKey, isLibraryDraftKey, libraryPromptKey } from '../hooks/chat/useSelections'
 import { useComplianceLevels } from '../hooks/chat/useComplianceLevels'
+import { withGatewayModel } from '../utils/gatewayModels'
 import { isComplianceAccessible, classificationsOf, complianceLevelsReady, keysExcludedByCompliance, isModelComplianceAccessible, firstCompliantModel, COMPLIANCE_EXEMPT } from '../utils/complianceAccess'
 import { complianceDisplayName } from '../utils/complianceDisplay'
 import { useUserPrompts } from '../hooks/useUserPrompts'
@@ -12,6 +13,8 @@ import { usePromptLibrary } from '../hooks/usePromptLibrary'
 import { resolveLibrarySelection } from '../utils/libraryPromptSelection'
 import { usePersonas } from '../hooks/usePersonas'
 import { useWorkspaces, isStaleWorkspacePointer } from '../hooks/useWorkspaces'
+import { useWorkingContextSync } from '../hooks/useWorkingContextSync'
+import { revalidateWorkingContext, selectionWorkingContext, WORKING_CONTEXT_OWNER_KEY, WORKSPACE_CONTEXT_KEYS } from '../utils/workingContext'
 import { useAgentMode } from '../hooks/chat/useAgentMode'
 import { useMessages } from '../hooks/chat/useMessages'
 import { useFiles } from '../hooks/chat/useFiles'
@@ -33,7 +36,7 @@ import { findServerConfigForMcpKey } from '../utils/mcpKeys'
 import { userMessageSliceIndex } from '../utils/userMessageOrdinal'
 import { classificationOf, classificationRefusal } from '../utils/conversationClassification'
 import { resolveTurnDataSources } from '../utils/ragSources'
-import { SEARCH_TOOL, ATLAS_SERVER, migrateToolName } from '../constants/atlasTools'
+import { SEARCH_TOOL, ATLAS_SERVER, CANVAS_TOOL, migrateToolName } from '../constants/atlasTools'
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import { clientMayAutoApprove } from '../utils/toolApproval'
@@ -173,6 +176,29 @@ const MUTATING_SELECTION_ACTIONS = [
 	'setRagEnabled', 'toggleRagEnabled',
 ]
 
+// The working-context keys each selection action decides (issue #1306). They
+// are named as explicit choices, so re-picking what is already shown (say,
+// "Default Prompt" while it is active) still outranks a late load of the
+// account's saved context.
+const SELECTION_ACTION_KEYS = {
+	toggleTool: ['selected_tools'],
+	addTools: ['selected_tools'],
+	removeTools: ['selected_tools'],
+	togglePrompt: ['selected_prompts'],
+	addPrompts: ['selected_prompts'],
+	removePrompts: ['selected_prompts'],
+	setSinglePrompt: ['selected_prompts', 'active_prompt_key'],
+	makePromptActive: ['active_prompt_key'],
+	clearActivePrompt: ['active_prompt_key'],
+	clearToolsAndPrompts: ['selected_tools', 'selected_prompts', 'active_prompt_key'],
+	toggleDataSource: ['selected_data_sources'],
+	addDataSources: ['selected_data_sources'],
+	removeDataSources: ['selected_data_sources'],
+	clearDataSources: ['selected_data_sources'],
+	setRagEnabled: ['rag_enabled'],
+	toggleRagEnabled: ['rag_enabled'],
+}
+
 // Reconnect announcements of the auto-approve switch retry with backoff up to
 // this many sends; the next connection owes the announcement again.
 const AUTO_APPROVE_ANNOUNCE_MAX_TRIES = 8
@@ -185,7 +211,7 @@ export const ChatProvider = ({ children }) => {
 	const selectionsRef = useRef(selections)
 	selectionsRef.current = selections
 	const complianceEnabled = !!config.features?.compliance_levels
-	const { complianceLevels, complianceMode, defaultComplianceLevel } = useComplianceLevels(complianceEnabled)
+	const { complianceLevels, complianceMode, defaultComplianceLevel, loaded: complianceLevelsLoaded = true } = useComplianceLevels(complianceEnabled)
 	// Required-level mode: there is no "All Levels" state; a session always
 	// carries a defined level and the server refuses a turn without one.
 	const complianceRequired = complianceEnabled && !!config.features?.compliance_level_required
@@ -202,7 +228,8 @@ export const ChatProvider = ({ children }) => {
 	const personas = usePersonas()
 	// Workspaces: saved bundles of prompt + RAG source + tool selections
 	const workspacesEnabled = !!config.features?.workspaces
-	const workspaces = useWorkspaces(workspacesEnabled)
+	// Scoped to the signed-in account: a switch drops the previous list.
+	const workspaces = useWorkspaces(workspacesEnabled, config.user)
 	// Pass through dynamic availability from backend config
 		const agent = useAgentMode(config.agentModeAvailable)
 	const files = useFiles()
@@ -542,6 +569,9 @@ export const ChatProvider = ({ children }) => {
 					: null
 				conversationLibraryPinRef.current = key
 				setConversationTeamPin(pin)
+				// The conversation's stored pin is a local context change, even
+				// when it is already the active prompt.
+				noteLocalContextChangeRef.current(['active_prompt_key'])
 				if (key) selectionsRef.current?.makePromptActive?.(key)
 				else selectionsRef.current?.clearActivePrompt?.()
 				libraryPinRevisionRef.current = data.prompt_library_pin_revision
@@ -606,6 +636,13 @@ export const ChatProvider = ({ children }) => {
 	// (switching, clearing or deleting a workspace, starting a new chat) cancels
 	// it, so a late restore can never overwrite a deliberate choice.
 	const pendingWorkspaceRestoreRef = useRef(null)
+	// Set below once the working-context sync exists: tells it the user (or a
+	// conversation restore) chose something, so a late server copy is not
+	// applied over that choice (issue #1306).
+	const noteLocalContextChangeRef = useRef(() => {})
+	// Set once publishAutoApprove is defined below; restoring the saved context
+	// announces a restored auto-approval choice through it.
+	const publishAutoApproveRef = useRef(null)
 	// The team-library prompt key pinned by the conversation being opened
 	// (issue #1169), or null. A workspace restore triggered by that load --
 	// immediate or deferred until the workspace list arrives -- re-asserts it
@@ -676,6 +713,7 @@ export const ChatProvider = ({ children }) => {
 		if (!ws) return false
 		// An explicit switch supersedes any queued restore.
 		pendingWorkspaceRestoreRef.current = null
+		noteLocalContextChangeRef.current(WORKSPACE_CONTEXT_KEYS)
 		applyWorkspace(ws.config)
 		setActiveWorkspaceId(ws.id)
 		return true
@@ -683,7 +721,12 @@ export const ChatProvider = ({ children }) => {
 
 	const saveCurrentAsWorkspace = useCallback(async (name, description = null) => {
 		const created = await workspaces.createWorkspace(name, snapshotSelections(), description)
-		if (created) setActiveWorkspaceId(created.id)
+		if (created) {
+			// Activating the new workspace is the user's choice: a slow load of
+			// the saved context must not replace it.
+			noteLocalContextChangeRef.current(['active_workspace_id'])
+			setActiveWorkspaceId(created.id)
+		}
 		return created
 	}, [workspaces, snapshotSelections, setActiveWorkspaceId])
 
@@ -713,6 +756,7 @@ export const ChatProvider = ({ children }) => {
 		// Explicitly dropping the workspace also cancels a restore that has not
 		// fired yet, which would otherwise re-apply it moments later.
 		pendingWorkspaceRestoreRef.current = null
+		noteLocalContextChangeRef.current(['active_workspace_id'])
 		setActiveWorkspaceId(null)
 	}, [setActiveWorkspaceId])
 
@@ -754,6 +798,9 @@ export const ChatProvider = ({ children }) => {
 			pendingWorkspaceRestoreRef.current = null
 			return
 		}
+		// A conversation's own workspace outranks the account's saved context,
+		// even when it is already the active one (nothing changes value then).
+		noteLocalContextChangeRef.current(WORKSPACE_CONTEXT_KEYS)
 		// `workspacesEnabled` reads a config that is fetched asynchronously and is
 		// false for everyone until it lands, so "config not ready" means "not known
 		// yet" -- defer, or an early open would throw the id away permanently.
@@ -790,12 +837,13 @@ export const ChatProvider = ({ children }) => {
 	// it waits. Workspace actions already cancel it; so must editing the tools,
 	// prompt, or RAG sources directly, or a slow config/workspace fetch would
 	// silently overwrite those picks seconds later.
-	const cancelPendingWorkspaceRestore = useCallback(() => {
+	const cancelPendingWorkspaceRestore = useCallback((keys) => {
 		pendingWorkspaceRestoreRef.current = null
+		noteLocalContextChangeRef.current(keys)
 	}, [])
 
-	const withRestoreCancelled = useCallback(fn => (...args) => {
-		cancelPendingWorkspaceRestore()
+	const withRestoreCancelled = useCallback((fn, keys) => (...args) => {
+		cancelPendingWorkspaceRestore(keys)
 		return fn(...args)
 	}, [cancelPendingWorkspaceRestore])
 
@@ -809,10 +857,252 @@ export const ChatProvider = ({ children }) => {
 		() => Object.fromEntries(
 			MUTATING_SELECTION_ACTIONS
 				.filter(name => typeof selections[name] === 'function')
-				.map(name => [name, withRestoreCancelled(selections[name])])
+				.map(name => [name, withRestoreCancelled(selections[name], SELECTION_ACTION_KEYS[name])])
 		),
 		[selections, withRestoreCancelled]
 	)
+
+	// Account-level working context (issue #1306): the active workspace and
+	// the current selections are saved per user on the server so they follow
+	// the user to another browser or device. See useWorkingContextSync for
+	// the precedence between defaults, the saved context and local choices.
+	const workingContextSyncEnabled = !!config.features?.user_settings_sync
+	const workingContext = useMemo(() => {
+		// A library draft under test is left out (see selectionWorkingContext).
+		const ctx = selectionWorkingContext({
+			selectedTools: selections.selectedTools,
+			selectedPrompts: selections.selectedPrompts,
+			selectedDataSources: selections.selectedDataSources,
+			ragEnabled: selections.ragEnabled,
+			activePromptKey: selections.activePromptKey,
+		})
+		// Only what this deployment lets the user choose here is synced from
+		// it: a hidden control must not overwrite another device's choice.
+		if (workspacesEnabled) ctx.active_workspace_id = activeWorkspaceId || null
+		// Only a model the user picked roams; one Atlas chose (a configured
+		// default or fallback) keeps following the deployment's default.
+		if (config.currentModel && !config.currentModelAuto) ctx.selected_model = config.currentModel
+		if (agent.agentModeAvailable) ctx.agent_mode_enabled = !!agent.agentModeEnabled
+		// The level that decides which of these selections may be used roams
+		// with them (only where the deployment offers levels).
+		if (complianceEnabled) ctx.compliance_level_filter = selections.complianceLevelFilter || null
+		// Where conversations are kept is the user's choice and roams too.
+		ctx.save_mode = saveMode
+		ctx.auto_approve_tools = settings?.autoApproveTools === true
+		return ctx
+	}, [saveMode, settings?.autoApproveTools, selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
+	const { applyWorkingContext } = selections
+	const autoApproveOnRef = useRef(false)
+	autoApproveOnRef.current = settings?.autoApproveTools === true
+	const { setCurrentModel: setConfigModel, resetCurrentModelToDefault, currentModelAuto } = config
+	const { setAgentModeEnabled, agentModeAvailable } = agent
+	const applyServerWorkingContext = useCallback(incoming => {
+		// A draft under test is not part of the synced context, so a saved or
+		// adopted active prompt must not end the test from under the user.
+		const ctx = { ...incoming }
+		if (isLibraryDraftKey(selectionsRef.current.activePromptKey)) delete ctx.active_prompt_key
+		applyWorkingContext(ctx)
+		if (workspacesEnabled && 'active_workspace_id' in ctx) setActiveWorkspaceId(ctx.active_workspace_id || null)
+		// Applied even when it equals the shown model: a saved model is an
+		// explicit choice, and an automatic default must not replace it later.
+		if (typeof ctx.selected_model === 'string' && ctx.selected_model) {
+			setConfigModel(ctx.selected_model)
+		} else if (ctx.selected_model === null && !currentModelAuto) {
+			// The account's preference was cleared: follow the deployment
+			// default again rather than re-saving this browser's old pick.
+			resetCurrentModelToDefault?.()
+		}
+		if (agentModeAvailable && typeof ctx.agent_mode_enabled === 'boolean') setAgentModeEnabled(ctx.agent_mode_enabled)
+		// Applied in the same update as the selections, so the compliance
+		// pruning effect sees the account's level, not this browser's old one.
+		// A required level has no "all levels" state to restore.
+		if (complianceEnabled && 'compliance_level_filter' in ctx) {
+			const level = ctx.compliance_level_filter
+			if (typeof level === 'string' && level) storeComplianceFilter(level)
+			else if (level === null && !complianceRequired) storeComplianceFilter(null)
+		}
+		if (typeof ctx.save_mode === 'string') setSaveMode(ctx.save_mode)
+		if (typeof ctx.auto_approve_tools === 'boolean') {
+			updateSettings({ autoApproveTools: ctx.auto_approve_tools })
+			// The server-side run state follows the restored choice at once.
+			publishAutoApproveRef.current?.(ctx.auto_approve_tools)
+		}
+	}, [updateSettings, applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode])
+	const revalidateServerWorkingContext = useCallback(ctx => {
+		const result = revalidateWorkingContext(ctx, {
+			tools: config.tools,
+			prompts: config.prompts,
+			ragServers: config.ragServers,
+			models: config.models,
+			llmGateways: config.llmGateways,
+			complianceLevels,
+			complianceRequired,
+			customPromptsEnabled,
+			promptLibraryEnabled,
+			chatHistoryEnabled: !!config.features?.chat_history,
+		})
+		// Tool auto-approval runs tools without asking. A saved "on" never
+		// turns it on by itself on a browser where it is off (a shared or
+		// unattended session would start approving tools silently): it is held
+		// back, the user is told, and it goes on here only when they turn it
+		// on in Settings. A saved "off" always applies.
+		if (result.settings.auto_approve_tools === true && !autoApproveOnRef.current) {
+			delete result.settings.auto_approve_tools
+			result.dropped = { ...result.dropped, autoApprove: true }
+		}
+		// Selections the level in effect here excludes would be pruned right
+		// after the restore, and that shorter list saved over the account. They
+		// are left out now instead, so they are held back like any other entry
+		// this device cannot use (and stay saved for devices that can). The
+		// level in effect is the restored one, or, when that is held back, the
+		// one this browser keeps.
+		// A saved persona is judged against this deployment's catalog. Until
+		// the catalog has loaded it is held back silently (and restored once it
+		// loads, see reconsiderHeldBack); a persona the loaded catalog does not
+		// offer is held back too, so the stale-persona clear never runs on it
+		// and is never saved over the account.
+		const savedPrompt = result.settings.active_prompt_key
+		if (typeof savedPrompt === 'string' && isPersonaKey(savedPrompt)) {
+			if (personas.loaded === false) {
+				delete result.settings.active_prompt_key
+			} else if (!personas.personas.some(p => p.id === personaIdFromKey(savedPrompt))) {
+				delete result.settings.active_prompt_key
+				result.dropped = { ...result.dropped, prompts: (result.dropped?.prompts || 0) + 1 }
+			}
+		}
+		if (!complianceEnabled) return result
+		const settings = result.settings
+		const level = 'compliance_level_filter' in settings
+			? settings.compliance_level_filter
+			: selectionsRef.current?.complianceLevelFilter
+		if (!level || !complianceLevelsReady(complianceLevels, level)) return result
+		const dropped = { ...result.dropped }
+		const keep = (key, levelOf, counter) => {
+			if (!Array.isArray(settings[key])) return
+			const excluded = new Set(keysExcludedByCompliance(settings[key], complianceLevels, level, levelOf))
+			if (!excluded.size) return
+			settings[key] = settings[key].filter(k => !excluded.has(k))
+			dropped[counter] += excluded.size
+		}
+		keep('selected_tools', mcpKeyLevel(config.tools || []), 'tools')
+		keep('selected_prompts', mcpKeyLevel(config.prompts || []), 'prompts')
+		keep('selected_data_sources', ragKeyLevel, 'sources')
+		// The active prompt and the model the same way, with the prune effect's
+		// rules: left out, so this device keeps its own and the account keeps
+		// the saved one.
+		const allowed = l => isComplianceAccessible(complianceLevels, level, l)
+		const prompt = settings.active_prompt_key
+		if (typeof prompt === 'string' && prompt && !isUserPromptKey(prompt)
+				&& !isLibraryPromptKey(prompt) && !isLibraryDraftKey(prompt)) {
+			// Until the persona list has loaded its level is unknown: held back
+			// rather than restored on a guess.
+			const hidden = isPersonaKey(prompt)
+				? (personas.loaded === false || !personaSurvivesComplianceFilter(personas.personas.find(p => p.id === personaIdFromKey(prompt)), level, allowed))
+				: keysExcludedByCompliance([prompt], complianceLevels, level, mcpKeyLevel(config.prompts || [])).length > 0
+			if (hidden) {
+				delete settings.active_prompt_key
+				dropped.prompts += 1
+			}
+		}
+		// A saved gateway model is not in the model list unless it is the one
+		// shown, and an unknown model passes the check: its entry (with the
+		// gateway's level for it) is built first, so an excluded one is held
+		// back rather than applied and then replaced by the pruning effect.
+		if (typeof settings.selected_model === 'string' && settings.selected_model
+				&& !isModelComplianceAccessible(
+					withGatewayModel(config.models || [], settings.selected_model, config.llmGateways, config.user),
+					complianceLevels, level, settings.selected_model)) {
+			delete settings.selected_model
+			dropped.model = true
+		}
+		return { settings, dropped }
+	}, [config.tools, config.prompts, config.ragServers, config.models, config.llmGateways, config.user, complianceLevels, complianceRequired, customPromptsEnabled, promptLibraryEnabled, config.features?.chat_history, complianceEnabled, mcpKeyLevel, ragKeyLevel, personas.personas, personas.loaded])
+	// A save mode stored by a browser with no owner marker predates roaming
+	// settings: it is kept (and saved as the account's) rather than reset,
+	// which would silently stop saving conversations for every upgrading
+	// user. A brand-new browser (nothing stored) and a cache marked as another
+	// account's start from "not saved", which is never saved as a choice.
+	// The legacy value belongs to the first account this tab signs in as
+	// (decided during render, before sync marks the cache as that account's):
+	// another account signing in later in the same tab starts from "not
+	// saved" instead of inheriting it.
+	const legacySaveModeOwnerRef = useRef(undefined)
+	if (legacySaveModeOwnerRef.current === undefined && isKnownUser(config.user)) {
+		let legacy = false
+		try {
+			legacy = localStorage.getItem(WORKING_CONTEXT_OWNER_KEY) === null
+				&& localStorage.getItem('chatui-save-mode') !== null
+		} catch { legacy = false }
+		legacySaveModeOwnerRef.current = legacy ? config.user : null
+	} else if (legacySaveModeOwnerRef.current && isKnownUser(config.user)
+			&& legacySaveModeOwnerRef.current !== config.user) {
+		// Once another account has used this tab, the browser's save mode is
+		// no longer the legacy one: it is never handed back either.
+		legacySaveModeOwnerRef.current = null
+	}
+	const legacyWorkingContextCache = !!legacySaveModeOwnerRef.current
+		&& legacySaveModeOwnerRef.current === config.user
+	const workingContextDefaults = useMemo(() => ({
+		active_workspace_id: null,
+		selected_tools: [CANVAS_TOOL],
+		selected_prompts: [],
+		selected_data_sources: [],
+		rag_enabled: false,
+		active_prompt_key: null,
+		agent_mode_enabled: true,
+		compliance_level_filter: null,
+		// Off unless this account turned it on: a cache from before roaming
+		// settings (or another account) never carries it over.
+		auto_approve_tools: false,
+		...(legacyWorkingContextCache ? {} : { save_mode: 'none' }),
+	}), [legacyWorkingContextCache])
+	const workingContextSync = useWorkingContextSync({
+		enabled: workingContextSyncEnabled,
+		user: config.user,
+		// The saved security level is checked against the deployment's level
+		// definitions, which load separately: wait for them, or an undefined
+		// saved level would be applied, normalized away, and written back.
+		ready: config.fullConfigLoaded && (!complianceEnabled || complianceLevelsLoaded),
+		current: workingContext,
+		apply: applyServerWorkingContext,
+		revalidate: revalidateServerWorkingContext,
+		defaults: workingContextDefaults,
+		toast,
+	})
+	noteLocalContextChangeRef.current = workingContextSync.noteLocalChange
+	// Saved values this device held back are looked at again whenever what it
+	// can use changes: the persona list loading (a saved persona's level is
+	// unknown before then), the security level changing, or the catalogs
+	// reloading. One usable now is restored, unless the user has picked
+	// another value for that key in the meantime; a held tool, prompt or
+	// source goes back into the selection, so deselecting it is then saved.
+	const reconsiderHeldBack = workingContextSync.reconsiderHeldBack
+	useEffect(() => {
+		if (workingContextSync.status === 'ready') reconsiderHeldBack?.()
+	}, [personas.loaded, activeComplianceFilter, revalidateServerWorkingContext, workingContextSync.status, reconsiderHeldBack])
+	// The user-facing model and agent-mode setters count as local choices, so
+	// a slow load of the saved context cannot undo them; applying the server
+	// copy above uses the raw setters.
+	const userSetCurrentModel = useCallback(model => {
+		noteLocalContextChangeRef.current(['selected_model'])
+		setConfigModel(model)
+	}, [setConfigModel])
+	// The header's security-level picker is a local choice too; restoring the
+	// saved context uses the raw setter (storeComplianceFilter).
+	const userSetComplianceLevelFilter = useCallback(level => {
+		noteLocalContextChangeRef.current(['compliance_level_filter'])
+		storeComplianceFilter(level)
+	}, [storeComplianceFilter])
+	// The header's save-mode choice is a local choice; a restore uses the raw
+	// setter.
+	const userSetSaveMode = useCallback(next => {
+		noteLocalContextChangeRef.current(['save_mode'])
+		setSaveMode(next)
+	}, [setSaveMode])
+	const userSetAgentModeEnabled = useCallback(value => {
+		noteLocalContextChangeRef.current(['agent_mode_enabled'])
+		setAgentModeEnabled(value)
+	}, [setAgentModeEnabled])
 
 	const triggerFileDownload = useCallback((filename, base64Content) => {
 		try {
@@ -973,6 +1263,9 @@ export const ChatProvider = ({ children }) => {
 					? libraryPromptKey(pin.prompt_id, pin.version_id)
 					: null
 				conversationLibraryPinRef.current = key
+				// The conversation's stored pin is a local context change, even
+				// when it is already the active prompt.
+				noteLocalContextChangeRef.current(['active_prompt_key'])
 				if (key) selections.makePromptActive(key)
 				else selections.clearActivePrompt()
 			},
@@ -1218,25 +1511,25 @@ export const ChatProvider = ({ children }) => {
 	// "Deselect All" with nothing selected is still the user saying what they
 	// want, and it should not be quietly undone by a restore a second later.
 	const selectAllServerTools = useCallback((server) => {
-		cancelPendingWorkspaceRestore()
+		cancelPendingWorkspaceRestore(['selected_tools'])
 		const group = config.tools.find(t => t.server === server); if (!group) return
 		group.tools.forEach(tool => { const key = `${server}_${tool}`; if (!selectedTools.has(key)) guarded.toggleTool(key) })
 	}, [config.tools, selectedTools, guarded, cancelPendingWorkspaceRestore])
 
 	const deselectAllServerTools = useCallback((server) => {
-		cancelPendingWorkspaceRestore()
+		cancelPendingWorkspaceRestore(['selected_tools'])
 		const group = config.tools.find(t => t.server === server); if (!group) return
 		group.tools.forEach(tool => { const key = `${server}_${tool}`; if (selectedTools.has(key)) guarded.toggleTool(key) })
 	}, [config.tools, selectedTools, guarded, cancelPendingWorkspaceRestore])
 
 	const selectAllServerPrompts = useCallback((server) => {
-		cancelPendingWorkspaceRestore()
+		cancelPendingWorkspaceRestore(['selected_prompts'])
 		const group = config.prompts.find(p => p.server === server); if (!group) return
 		group.prompts.forEach(p => { const key = `${server}_${p.name}`; if (!selectedPrompts.has(key)) guarded.togglePrompt(key) })
 	}, [config.prompts, selectedPrompts, guarded, cancelPendingWorkspaceRestore])
 
 	const deselectAllServerPrompts = useCallback((server) => {
-		cancelPendingWorkspaceRestore()
+		cancelPendingWorkspaceRestore(['selected_prompts'])
 		const group = config.prompts.find(p => p.server === server); if (!group) return
 		group.prompts.forEach(p => { const key = `${server}_${p.name}`; if (selectedPrompts.has(key)) guarded.togglePrompt(key) })
 	}, [config.prompts, selectedPrompts, guarded, cancelPendingWorkspaceRestore])
@@ -2053,6 +2346,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// level would show the conversation's level but keep refusing every
 			// continuation under the stale one.
 			if (complianceEnabled && recordedBound) {
+				// A conversation restore outranks a late load of the saved context,
+				// even when the recorded level equals the one already shown.
+				noteLocalContextChangeRef.current(['compliance_level_filter'])
 				selections.setComplianceLevelFilter(recorded.level)
 			}
 			// The exact team-library version this conversation ran with (issue
@@ -2068,6 +2364,11 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 				(pin && typeof pin.prompt_id === 'string' && typeof pin.version_id === 'string')
 					? libraryPromptKey(pin.prompt_id, pin.version_id)
 					: null
+			// The conversation's pinned prompt outranks the account's saved
+			// context too, with or without a workspace. Noted directly rather
+			// than through the guarded setter, which would also cancel the
+			// workspace restore queued just above.
+			if (conversationLibraryPinRef.current) noteLocalContextChangeRef.current(['active_prompt_key'])
 			restoreWorkspace(meta.workspace_id)
 			if (conversationLibraryPinRef.current) {
 				selections.makePromptActive(conversationLibraryPinRef.current)
@@ -2694,6 +2995,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			: { recorded: false, invalid: recovered.state === 'invalid' }
 		setActiveConversationClassification(recovered)
 		if (complianceEnabled && (recovered.state === 'classified' || recovered.state === 'unclassified')) {
+			noteLocalContextChangeRef.current(['compliance_level_filter'])
 			selections.setComplianceLevelFilter(recovered.level)
 		}
 		// Message.jsx renders an unrecognised system subtype from `content`, not
@@ -3212,11 +3514,14 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		if (sent) lastPublishedAutoApproveRef.current = enabled === true
 		return sent
 	}, [])
+	publishAutoApproveRef.current = publishAutoApprove
 	const updateSettingsAndPublish = useCallback((patch) => {
+		const autoApprove = patch && Object.prototype.hasOwnProperty.call(patch, 'autoApproveTools')
+		// The user's auto-approval choice roams with the account (#1306); a
+		// restore of the saved context uses the raw setter.
+		if (autoApprove) noteLocalContextChangeRef.current(['auto_approve_tools'])
 		const next = updateSettings(patch)
-		if (patch && Object.prototype.hasOwnProperty.call(patch, 'autoApproveTools')) {
-			publishAutoApprove(patch.autoApproveTools === true)
-		}
+		if (autoApprove) publishAutoApprove(patch.autoApproveTools === true)
 		return next
 	}, [updateSettings, publishAutoApprove])
 	useEffect(() => {
@@ -3306,7 +3611,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// Dictation and read-aloud availability and limits (issue #1251).
 		audio: config.audio,
 		currentModel: config.currentModel,
-		setCurrentModel: config.setCurrentModel,
+		setCurrentModel: userSetCurrentModel,
 		selectedTools: selections.selectedTools,
 		toggleTool: guarded.toggleTool,
 		selectAllServerTools,
@@ -3345,6 +3650,9 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		workspaces: workspaceList,
 		workspacesLoading: workspaces.loading,
 		workspacesError: workspaces.error,
+		workspacesLoaded: workspaces.loaded,
+		getWorkspacesError: workspaces.getLastError,
+		refreshWorkspaces: workspaces.fetchWorkspaces,
 		activeWorkspaceId,
 		switchWorkspace,
 		saveCurrentAsWorkspace,
@@ -3364,7 +3672,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		toggleRagEnabled: guarded.toggleRagEnabled,
 		clearToolsAndPrompts: guarded.clearToolsAndPrompts,
 		complianceLevelFilter: selections.complianceLevelFilter,
-		setComplianceLevelFilter: selections.setComplianceLevelFilter,
+		setComplianceLevelFilter: userSetComplianceLevelFilter,
 		// The level that actually applies (null when the feature is off), and
 		// whether levels are enforced -- for conversation classification checks.
 		activeComplianceFilter,
@@ -3384,7 +3692,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// header locks the classification selector only once it has (#1044).
 		conversationAccepted,
 		agentModeEnabled: agent.agentModeEnabled,
-		setAgentModeEnabled: agent.setAgentModeEnabled,
+		setAgentModeEnabled: userSetAgentModeEnabled,
 		agentMaxSteps: agent.agentMaxSteps,
 		setAgentMaxSteps: agent.setAgentMaxSteps,
 		agentModeAvailable: agent.agentModeAvailable,
@@ -3459,7 +3767,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		refreshConfig: config.refreshConfig,
 		configReady: config.configReady,
 		saveMode,
-		setSaveMode,
+		setSaveMode: userSetSaveMode,
 		activeConversationId,
 		loadSavedConversation,
 		refreshJoinedConversation,

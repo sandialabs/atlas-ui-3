@@ -41,6 +41,21 @@ const h = vi.hoisted(() => ({
   // local-save spy + the persisted save mode that gates it
   saveLocalConv: vi.fn(() => Promise.resolve()),
   saveMode: 'none',
+  // account settings sync (issue #1306): the local-change notification and
+  // the workspace create call, so tests can check the order of operations.
+  noteLocalChange: vi.fn(),
+  createWorkspace: vi.fn(),
+  makePromptActive: vi.fn(),
+  syncArgs: null,
+  resetModel: vi.fn(),
+  setModel: vi.fn(),
+}))
+
+vi.mock('../hooks/useWorkingContextSync', () => ({
+  useWorkingContextSync: (args) => {
+    h.syncArgs = args
+    return { status: 'ready', noteLocalChange: h.noteLocalChange }
+  },
 }))
 
 vi.mock('../contexts/WSContext', () => ({
@@ -69,6 +84,9 @@ vi.mock('../hooks/chat/useChatConfig', () => ({
     isInAdminGroup: false,
     fileExtraction: {},
     setIsCanvasOpen: vi.fn(),
+    currentModelAuto: false,
+    setCurrentModel: h.setModel,
+    resetCurrentModelToDefault: h.resetModel,
   }),
 }))
 
@@ -95,12 +113,13 @@ vi.mock('../hooks/chat/useSelections', async (importActual) => {
       toggleTool: vi.fn(),
       togglePrompt: vi.fn(),
       toggleDataSource: vi.fn(),
-      makePromptActive: vi.fn(),
+      makePromptActive: h.makePromptActive,
       setSinglePrompt: vi.fn(),
       clearToolsAndPrompts: vi.fn(),
       setComplianceLevelFilter: vi.fn(),
       setRagEnabled: vi.fn(),
       applyWorkspace: h.applyWorkspace,
+      applyWorkingContext: vi.fn(),
       snapshotSelections: h.snapshotSelections,
     }),
   }
@@ -158,7 +177,7 @@ vi.mock('../hooks/useWorkspaces', () => ({
     loaded: h.wsState.loaded,
     error: h.wsState.error,
     fetchWorkspaces: vi.fn(),
-    createWorkspace: vi.fn(),
+    createWorkspace: h.createWorkspace,
     updateWorkspace: vi.fn(),
     deleteWorkspace: vi.fn(),
   }),
@@ -235,6 +254,20 @@ describe('loadSavedConversation workspace restore (issue #829)', () => {
     // The backend restore frame is still sent.
     const restoreCall = h.sendMessage.mock.calls.find(c => c[0]?.type === 'restore_conversation')
     expect(restoreCall).toBeTruthy()
+  })
+
+  it('names the workspace keys as explicit choices, even when the workspace is already active', () => {
+    // Opened before the saved context loads, with its workspace already shown:
+    // no value changes, so the keys must be named or hydration would apply
+    // the account's saved workspace over the conversation's.
+    h.activeWorkspaceId = 'ws-work'
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    act(() => { result.current.loadSavedConversation(makeConversation({ metadata: { workspace_id: 'ws-work' } })) })
+    expect(h.applyWorkspace).not.toHaveBeenCalled()
+    expect(h.noteLocalChange).toHaveBeenCalledWith(expect.arrayContaining([
+      'active_workspace_id', 'selected_tools', 'selected_prompts', 'selected_data_sources', 'rag_enabled',
+    ]))
   })
 
   it('silently skips a workspace that has since been deleted (best effort)', () => {
@@ -620,5 +653,69 @@ describe('sending a turn cancels a queued restore (issue #829)', () => {
     rerender()
 
     expect(h.applyWorkspace).not.toHaveBeenCalled()
+  })
+})
+
+describe('account settings sync boundaries (issue #1306)', () => {
+  it('notes a conversation\'s pinned prompt as a local choice even without a workspace', () => {
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    act(() => {
+      result.current.loadSavedConversation(makeConversation({
+        metadata: { prompt_library: { prompt_id: 'p1', version_id: 'v1' } },
+      }))
+    })
+    expect(h.makePromptActive).toHaveBeenCalled()
+    // Named explicitly, so a pin equal to the cached active prompt still
+    // outranks a late load of the saved context.
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['active_prompt_key'])
+    // Noted before the pin is applied, so the pre-edit context is recorded.
+    expect(h.noteLocalChange.mock.invocationCallOrder[0])
+      .toBeLessThan(h.makePromptActive.mock.invocationCallOrder[0])
+  })
+
+  it('names the keys a selection action decides, so re-picking what is shown still counts', () => {
+    const { result } = renderChat()
+    const cases = [
+      ['clearActivePrompt', [], ['active_prompt_key']],
+      ['toggleTool', ['files_read'], ['selected_tools']],
+      ['toggleDataSource', ['docs:a'], ['selected_data_sources']],
+      ['toggleRagEnabled', [], ['rag_enabled']],
+      ['selectAllServerTools', ['files'], ['selected_tools']],
+    ]
+    for (const [action, args, keys] of cases) {
+      h.noteLocalChange.mockClear()
+      act(() => { result.current[action](...args) })
+      expect(h.noteLocalChange, action).toHaveBeenCalledWith(keys)
+    }
+  })
+
+  it('notes activating a newly saved workspace as a local choice', async () => {
+    h.createWorkspace.mockResolvedValue({ id: 'ws-new', name: 'New' })
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    await act(async () => { await result.current.saveCurrentAsWorkspace('New') })
+    expect(h.setActiveWorkspaceId).toHaveBeenCalledWith('ws-new')
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['active_workspace_id'])
+    expect(h.noteLocalChange.mock.invocationCallOrder[0])
+      .toBeLessThan(h.setActiveWorkspaceId.mock.invocationCallOrder.at(-1))
+  })
+
+  it('does not note a change when saving the workspace failed', async () => {
+    h.createWorkspace.mockResolvedValue(null)
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    await act(async () => { await result.current.saveCurrentAsWorkspace('New') })
+    expect(h.noteLocalChange).not.toHaveBeenCalled()
+  })
+
+  it('returns the model to the deployment default when the saved preference was cleared', () => {
+    renderChat()
+    act(() => { h.syncArgs.apply({ selected_model: null }) })
+    expect(h.resetModel).toHaveBeenCalledTimes(1)
+    expect(h.setModel).not.toHaveBeenCalled()
+    act(() => { h.syncArgs.apply({ selected_model: 'gpt' }) })
+    expect(h.setModel).toHaveBeenCalledWith('gpt')
+    expect(h.resetModel).toHaveBeenCalledTimes(1)
   })
 })

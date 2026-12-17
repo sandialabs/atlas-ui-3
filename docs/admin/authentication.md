@@ -1,6 +1,6 @@
 # Authentication & Authorization
 
-Last updated: 2026-12-04
+Last updated: 2026-12-16
 
 This page describes Atlas's **default** authentication mode: the application
 operates behind a reverse proxy and trusts an identity header injected by an
@@ -276,6 +276,29 @@ location / {
 In production mode (`DEBUG_MODE=false`), the application logs security messages at startup if:
 - `FEATURE_PROXY_SECRET_ENABLED=false` - warns that proxy secret validation is disabled and the auth header can be spoofed via direct access
 - `FEATURE_PROXY_SECRET_ENABLED=true` but `PROXY_SECRET` is empty - logs an error that all requests will be rejected (fail-closed)
+
+## Restricting Who May Sign In
+
+ATLAS does not restrict users by email domain. Every user who authenticates, through the
+trusted identity header or an OIDC login, is admitted; what they may then use is decided by the
+authorization groups described below (models, MCP servers, RAG sources, admin access).
+
+The email domain whitelist that used to do this was **removed** (issue #1331).
+`FEATURE_DOMAIN_WHITELIST_ENABLED`, its legacy alias `FEATURE_DOE_LAB_CHECK_ENABLED`, and
+`domain-whitelist.json` are no longer read: leaving them in `.env`, Helm values or `config/`
+has no effect, and they can be deleted. The agent-runs API no longer checks the target user's
+domain either, and its `403 user_not_allowed` refusal is gone.
+
+**Before upgrading**, a deployment that relied on the whitelist must enforce the same
+restriction upstream, or users from any domain the identity provider authenticates will be
+admitted:
+
+- **Identity provider:** limit which accounts may sign in to the ATLAS OIDC client or SSO
+  application (user or group assignment, conditional access, tenant restrictions).
+- **Reverse proxy:** reject requests whose authenticated identity is outside the allowed
+  domains before they reach ATLAS.
+- **Agent-runs API:** restrict which `user` values the calling service sends (see
+  [Agent Runs REST API](agent-runs-api.md)).
 
 ## Customizing Authorization
 

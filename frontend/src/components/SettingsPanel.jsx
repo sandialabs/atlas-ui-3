@@ -81,7 +81,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   // config fetch), but unmounting it on a tab switch throws away the save-result
   // notifications its cards raise.
   const [adminTabVisited, setAdminTabVisited] = useState(false)
-  const { toggleTheme, themeDefinition, retroThemesAvailable } = useTheme()
+  const { toggleTheme, themeDefinition } = useTheme()
   const darkBaseTheme = themeDefinition.mode === 'dark'
   // Only these keys belong to the General draft. Context-owned switches
   // (auto-approve, compact messages) are written immediately and must not be
@@ -679,10 +679,11 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
             )}
           </RetroWindow>
 
-          {/* The retro gallery is gated twice (issue #1119): the
-              VITE_FEATURE_RETRO_THEMES build flag and the run-time
-              FEATURE_RETRO_THEMES_ENABLED setting. Light/Dark stay above. */}
-          {retroThemesAvailable && <ThemePicker />}
+          {/* The gallery always offers Light/Dark and the modern tier
+              (issue #1308). Its Retro section stays gated twice (issue
+              #1119): the VITE_FEATURE_RETRO_THEMES build flag and the
+              run-time FEATURE_RETRO_THEMES_ENABLED setting. */}
+          <ThemePicker />
 
           {/* LLM Temperature Setting */}
           <div className="space-y-3">

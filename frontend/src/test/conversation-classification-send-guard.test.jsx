@@ -27,6 +27,14 @@ const h = vi.hoisted(() => ({
   saveMode: 'none',
   level: 'UUR',
   setComplianceLevelFilter: vi.fn(),
+  noteLocalChange: vi.fn(),
+}))
+
+// The account working-context sync is observed, not run: these tests check
+// what the chat context tells it.
+vi.mock('../hooks/useWorkingContextSync', async (importActual) => ({
+  ...(await importActual()),
+  useWorkingContextSync: () => ({ status: 'idle', noteLocalChange: h.noteLocalChange }),
 }))
 
 vi.mock('../contexts/WSContext', () => ({
@@ -225,6 +233,23 @@ describe('conversation classification in the chat context (issue #1042)', () => 
     act(() => { result.current.sendChatMessage('second synthetic prompt') })
     expect(chatFrames()).toHaveLength(1)
     expect(chatFrames()[0].compliance_level_filter).toBe('CUI')
+  })
+
+  it('marks the recorded level as an explicit restore even when it equals the shown level', () => {
+    // Opened before the saved context loads, with the same level already
+    // shown: a value comparison sees no edit, so the key must be named, or the
+    // account's level would replace the conversation's recorded one.
+    h.level = 'CUI'
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    act(() => { result.current.loadSavedConversation(cuiConversation) })
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['compliance_level_filter'])
+    // Undo after New chat restores it the same way.
+    act(() => { result.current.clearChat({ skipConfirm: false }) })
+    h.noteLocalChange.mockClear()
+    const offer = h.toastInfo.mock.calls.find(c => c[1]?.action?.label === 'Undo')
+    act(() => { offer[1].action.onClick() })
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['compliance_level_filter'])
   })
 
   it('keeps the recorded level across New chat -> Undo', () => {

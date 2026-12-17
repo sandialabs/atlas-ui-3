@@ -21,10 +21,12 @@ from .models import (
     PromptLibraryVersionRecord,
     TagRecord,
     UserPromptRecord,
+    UserSettingsRecord,
     UserWorkspaceRecord,
 )
 from .prompt_library_repository import PromptLibraryRepository
 from .user_prompt_repository import UserPromptRepository
+from .user_settings_repository import SettingsVersionConflict, UserSettingsRepository
 from .workspace_repository import WorkspaceRepository
 
 __all__ = [
@@ -35,6 +37,8 @@ __all__ = [
     "ConversationRepository",
     "PromptLibraryRepository",
     "UserPromptRepository",
+    "UserSettingsRepository",
+    "SettingsVersionConflict",
     "WorkspaceRepository",
     "Base",
     "ConversationRecord",
@@ -45,6 +49,7 @@ __all__ = [
     "PromptLibraryVersionRecord",
     "TagRecord",
     "UserPromptRecord",
+    "UserSettingsRecord",
     "UserWorkspaceRecord",
     "MemoryRecord",
     "MemoryRevisionRecord",

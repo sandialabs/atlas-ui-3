@@ -45,7 +45,6 @@ def main():
         "PROXY_SECRET": PROXY_SECRET,
         "AUTH_USER_HEADER": "X-User-Email",
         "AUTH_USER_HEADER_TYPE": "email-string",
-        "FEATURE_DOMAIN_WHITELIST_ENABLED": "false",
         "SKIP_AUTHORIZATION_CHECKS": "false",
     })
 

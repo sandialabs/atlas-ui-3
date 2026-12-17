@@ -1,3 +1,4 @@
+# ruff: noqa: F811  (pytest fixtures imported by name are used as test arguments)
 """Tests for the per-user workspace switcher.
 
 Covers repository CRUD, config normalization, user isolation (including email
@@ -6,6 +7,7 @@ database for fast, isolated tests.
 """
 
 import pytest
+from user_data_api_fixtures import api  # noqa: F401
 
 from atlas.modules.chat_history.database import reset_engine
 from atlas.modules.chat_history.workspace_repository import (
@@ -262,14 +264,14 @@ def test_routes_create_passes_full_config(monkeypatch):
 
 
 def test_routes_503_without_repository(monkeypatch):
-    """Writes fail loudly when chat history (the persistence layer) is absent."""
+    """Every route fails loudly when the persistence layer is absent (issue #1306)."""
     client = _client(monkeypatch, repo=None)
     created = client.post("/api/workspaces", json={"name": "W"})
     assert created.status_code == 503
-    # Listing degrades gracefully instead so the UI can render an empty state.
+    # A misleading 200 with an empty list would hide the outage from the UI.
     resp = client.get("/api/workspaces")
-    assert resp.status_code == 200
-    assert resp.json()["workspaces"] == []
+    assert resp.status_code == 503
+    assert "workspaces" not in resp.json()
 
 
 def test_routes_delete_missing_returns_404(monkeypatch):
@@ -286,15 +288,16 @@ def test_routes_delete_missing_returns_404(monkeypatch):
 @pytest.mark.parametrize(
     "workspaces,chat_history,expected",
     [
-        ("true", "false", False),  # nowhere to persist workspaces
+        ("true", "false", True),  # workspaces persist independently of chat history
         ("false", "true", False),
+        ("false", "false", False),
         ("true", "true", True),
     ],
 )
-def test_workspaces_effective_requires_chat_history(
+def test_workspaces_effective_follows_workspaces_flag(
     monkeypatch, workspaces, chat_history, expected
 ):
-    """Workspaces live in the chat-history DB, so the flag alone is not enough."""
+    """Workspaces no longer depend on chat history (issue #1306)."""
     from atlas.modules.config.settings import AppSettings
 
     monkeypatch.setenv("FEATURE_WORKSPACES_ENABLED", workspaces)
@@ -302,3 +305,49 @@ def test_workspaces_effective_requires_chat_history(
     # _env_file=None so a developer's local .env cannot flip the result.
     settings = AppSettings(_env_file=None)
     assert settings.workspaces_effective is expected
+
+
+# --- per-user cap ------------------------------------------------------------
+
+
+def test_repository_refuses_creation_at_the_cap(repo, monkeypatch):
+    from atlas.modules.chat_history import workspace_repository as wr
+
+    monkeypatch.setattr(wr, "MAX_WORKSPACES_PER_USER", 2)
+    repo.create_workspace("a@x.com", "one")
+    repo.create_workspace("a@x.com", "two")
+    with pytest.raises(wr.WorkspaceLimitReached):
+        repo.create_workspace("a@x.com", "three")
+    assert len(repo.list_workspaces("a@x.com")) == 2
+    # Other users are unaffected.
+    repo.create_workspace("b@x.com", "mine")
+
+
+def test_route_maps_the_cap_to_409_and_other_users_are_unaffected(api, monkeypatch):
+    from atlas.modules.chat_history import workspace_repository as wr
+
+    monkeypatch.setattr(wr, "MAX_WORKSPACES_PER_USER", 2)
+    for name in ("one", "two"):
+        resp = api.post("/api/workspaces", json={"name": name})
+        assert resp.status_code == 200
+    resp = api.post("/api/workspaces", json={"name": "three"})
+    assert resp.status_code == 409
+    assert resp.json()["detail"] == (
+        "You have reached the limit of 2 workspaces; delete one before creating another."
+    )
+    other = api.post(
+        "/api/workspaces", json={"name": "x"}, headers={"x-test-user": "bob@test.com"}
+    )
+    assert other.status_code == 200
+    # Deleting one frees a slot.
+    first = api.get("/api/workspaces").json()["workspaces"][0]["id"]
+    deleted = api.delete(f"/api/workspaces/{first}")
+    assert deleted.status_code == 200
+    created = api.post("/api/workspaces", json={"name": "four"})
+    assert created.status_code == 200
+
+
+def test_default_cap_is_200():
+    from atlas.modules.chat_history.workspace_repository import MAX_WORKSPACES_PER_USER
+
+    assert MAX_WORKSPACES_PER_USER == 200

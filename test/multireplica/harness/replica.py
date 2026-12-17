@@ -300,6 +300,9 @@ def replica_env(
         "FEATURE_AGENT_MODE_AVAILABLE": "true",
         "FEATURE_TOOLS_ENABLED": "true",
         "FEATURE_WORKSPACES_ENABLED": "true",
+        # Roaming user settings are opt-in (default off); the settings
+        # replica tests need /api/user-settings.
+        "FEATURE_USER_SETTINGS_SYNC_ENABLED": "true",
         "FEATURE_RAG_ENABLED": "false",
         "FEATURE_AGENT_RUNS_API_ENABLED": "true",
         # The sub-conversation tools (atlas_launch_subagent and its readers).

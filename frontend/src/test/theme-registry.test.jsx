@@ -40,7 +40,7 @@ describe('build-time theme registry', () => {
     expect(resolveThemeId('bbs-ansi')).toBe('bbs-ansi')
     expect(resolveThemeId('obsolete-theme')).toBe(DEFAULT_THEME_ID)
     expect(new Set(THEME_REGISTRY.map(t => t.id)).size).toBe(THEME_REGISTRY.length)
-    expect(THEME_REGISTRY).toHaveLength(55)
+    expect(THEME_REGISTRY).toHaveLength(70)
     expect(THEME_REGISTRY.filter(t => t.reference).map(t => t.reference)).toEqual(
       manifest.systems.map(system => system.slug),
     )
@@ -115,14 +115,14 @@ describe('build-time theme registry', () => {
     fireEvent.change(search, { target: { value: 'Windows XP' } })
     expect(screen.getAllByRole('radio')).toHaveLength(1)
     expect(screen.getByRole('radio', { name: 'Windows XP Luna' })).toBeInTheDocument()
-    expect(screen.getByText('Showing 1 of 55 themes')).toBeInTheDocument()
+    expect(screen.getByText('Showing 1 of 70 themes')).toBeInTheDocument()
     expect(screen.getByTestId('selected-theme')).toHaveTextContent('dark')
     fireEvent.change(search, { target: { value: 'no-such-desktop' } })
     expect(screen.queryAllByRole('radio')).toHaveLength(0)
     expect(screen.getByText(/No matching themes/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Clear theme filter' }))
     expect(search).toHaveValue('')
-    expect(screen.getAllByRole('radio')).toHaveLength(55)
+    expect(screen.getAllByRole('radio')).toHaveLength(70)
     expect(screen.getByTestId('selected-theme')).toHaveTextContent('dark')
   })
 
@@ -146,7 +146,7 @@ describe('build-time theme registry', () => {
     expect(screen.getByRole('radio', { name: 'Windows XP Luna' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Clear theme filter' }))
     expect(category).toHaveValue('all')
-    expect(screen.getAllByRole('radio')).toHaveLength(55)
+    expect(screen.getAllByRole('radio')).toHaveLength(70)
     expect(screen.getByTestId('selected-theme')).toHaveTextContent('dark')
   })
 
