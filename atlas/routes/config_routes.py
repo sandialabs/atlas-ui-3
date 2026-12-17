@@ -260,6 +260,7 @@ async def get_config_shell(
         "help": help_public,
         "features": {
             "workspaces": app_settings.workspaces_effective,
+            "user_settings_sync": app_settings.user_settings_sync_effective,
             "rag": app_settings.feature_rag_enabled,
             "tools": app_settings.feature_tools_enabled,
             "marketplace": app_settings.feature_marketplace_enabled,
@@ -595,6 +596,7 @@ async def get_config(
         },
         "features": {
             "workspaces": app_settings.workspaces_effective,
+            "user_settings_sync": app_settings.user_settings_sync_effective,
             "rag": app_settings.feature_rag_enabled,
             "tools": app_settings.feature_tools_enabled,
             "marketplace": app_settings.feature_marketplace_enabled,
