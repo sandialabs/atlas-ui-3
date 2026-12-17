@@ -40,6 +40,8 @@ DEFAULT_MAX_PER_PARTITION = 5000
 RANKED_CANDIDATE_CAP = 500
 # Memories an export holds in memory at once (bodies are up to 64 KB each).
 EXPORT_BATCH_SIZE = 200
+# Ids per IN list when deleting a whole partition.
+DELETE_CHUNK_SIZE = 1000
 
 
 def _in_partition(model, partition: MemoryPartition):
@@ -318,11 +320,13 @@ class MemoryRepository:
                     )
                 ))
             full_scope = scope == "full"
-            if not full_scope:
-                # Results never carry the body, and summary-scope ranking does
-                # not read it: leave the (up to 64 KB) bodies in the database.
-                rows = rows.options(defer(MemoryRecord.body))
             ranked = bool(query and query.strip())
+            if not (full_scope and ranked):
+                # Results never carry the body; only a full-scope ranked search
+                # reads it (to score). Otherwise -- including the Memory tab's
+                # unfiltered listing -- leave the (up to 64 KB) bodies in the
+                # database.
+                rows = rows.options(defer(MemoryRecord.body))
             terms = candidate_terms(query) if ranked else None
             if terms:
                 # Only rows that could score above zero are candidates: every
@@ -566,7 +570,11 @@ class MemoryRepository:
                 .filter(*_in_partition(MemoryRecord, partition))
                 .all()
             ]
-            self._delete_rows(session, partition, ids)
+            # In chunks: one IN list over a whole partition could pass the
+            # driver's bind-parameter limit (65535 on PostgreSQL). Still one
+            # transaction, so the partition is emptied all or nothing.
+            for start in range(0, len(ids), DELETE_CHUNK_SIZE):
+                self._delete_rows(session, partition, ids[start:start + DELETE_CHUNK_SIZE])
             session.commit()
         return len(ids)
 

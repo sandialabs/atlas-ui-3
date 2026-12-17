@@ -231,6 +231,45 @@ def test_summary_search_never_loads_bodies(service, factory):
     assert not any("body" in sql.split("FROM")[0] for sql in many_sql)
 
 
+@pytest.mark.parametrize("query, scope", [(None, "full"), ("", "full"), (None, "summary")])
+def test_unranked_listing_never_loads_bodies(service, factory, query, scope):
+    """The Memory tab's plain listing asks for scope=full but scores nothing."""
+    from sqlalchemy import event
+
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    for i in range(3):
+        service.write(p, summary=f"Kubernetes fact {i} is recorded here.",
+                      body="secret body text", topics=["ops-notes", "network-facts"])
+    engine, hook, seen = _count_statements(factory)
+    try:
+        result = service.search(p, query, scope=scope, for_model=False)
+    finally:
+        event.remove(engine, "before_cursor_execute", hook)
+    assert len(result["results"]) == 3
+    assert not any("body" in sql.split("FROM")[0] for sql in seen)
+
+
+def test_delete_all_works_in_chunks_and_stays_in_partition(service, monkeypatch):
+    from atlas.modules.memory import memory_repository
+
+    monkeypatch.setattr(memory_repository, "DELETE_CHUNK_SIZE", 2)
+    p = MemoryPartition("a@x.com", "Internal")
+    other = MemoryPartition("a@x.com", "HIPAA")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    _seed_topics(service, other, "ops-notes", "network-facts")
+    for i in range(5):
+        service.write(p, summary=f"Fact number {i} is recorded here.", body="b",
+                      topics=["ops-notes", "network-facts"])
+    kept = _write(service, other)
+    deleted = service.delete_all(p)
+    assert deleted == 5
+    remaining = service.search(p, None, for_model=False)["results"]
+    assert remaining == []
+    survivor = service.read(other, kept["id"])
+    assert survivor["id"] == kept["id"]
+
+
 def test_ranked_search_prefilters_without_losing_matches(service):
     p = MemoryPartition("a@x.com", "Internal")
     _seed_topics(service, p, "ops-notes", "network-facts", "deploy-steps")
