@@ -214,6 +214,11 @@ def _first_then_fail(memories):
     raise RuntimeError("database went away")
 
 
+def _topic_names(client, level):
+    response = client.get(f"/api/memory/topics?classification={level}")
+    return [t["name"] for t in response.json()["topics"]]
+
+
 def test_topic_delete_refuses_used_topics_and_stays_in_partition(env):
     c = env.client
     _topics(c, "Internal")
@@ -221,15 +226,20 @@ def test_topic_delete_refuses_used_topics_and_stays_in_partition(env):
     m = _create(c, "Internal")
     in_use = c.delete("/api/memory/topics/ops-notes?classification=Internal")
     assert in_use.status_code == 400 and "still has memories" in in_use.json()["detail"]
-    assert c.delete(f"/api/memory/{m['id']}?classification=Internal").status_code == 200
+    removed_memory = c.delete(f"/api/memory/{m['id']}?classification=Internal")
+    assert removed_memory.status_code == 200
     # Unused now: it goes, from this level only.
-    assert c.delete("/api/memory/topics/ops-notes?classification=Internal").status_code == 200
-    names = lambda level: [t["name"] for t in c.get(f"/api/memory/topics?classification={level}").json()["topics"]]  # noqa: E731
-    assert names("Internal") == ["network-facts"]
-    assert names("HIPAA") == ["network-facts", "ops-notes"]
-    assert c.delete("/api/memory/topics/ops-notes?classification=Internal").status_code == 404
+    removed_topic = c.delete("/api/memory/topics/ops-notes?classification=Internal")
+    assert removed_topic.status_code == 200
+    internal, hipaa = _topic_names(c, "Internal"), _topic_names(c, "HIPAA")
+    assert internal == ["network-facts"]
+    assert hipaa == ["network-facts", "ops-notes"]
+    again = c.delete("/api/memory/topics/ops-notes?classification=Internal")
+    assert again.status_code == 404
     # Another user's identical topic name is untouched too.
     env.user = "bob@x.com"
-    assert c.delete("/api/memory/topics/network-facts?classification=Internal").status_code == 404
+    other_user = c.delete("/api/memory/topics/network-facts?classification=Internal")
+    assert other_user.status_code == 404
     env.user = "alice@x.com"
-    assert names("Internal") == ["network-facts"]
+    after = _topic_names(c, "Internal")
+    assert after == ["network-facts"]
