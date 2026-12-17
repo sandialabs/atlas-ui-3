@@ -44,7 +44,6 @@ MIN_API_KEY_CHARS = 32
 # Refusal code -> HTTP status. Anything unlisted is a 400.
 _STATUS_FOR_CODE = {
     "invalid_request": 400,
-    "user_not_allowed": 403,
     "workspace_not_found": 404,
     "run_not_found": 404,
     "model_not_available": 422,

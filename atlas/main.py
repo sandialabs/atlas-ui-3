@@ -89,7 +89,6 @@ from atlas.application.chat.runs.remote_run_frames import steer_finished_frame
 from atlas.application.chat.service import UNSET, DownloadError
 from atlas.core.auth import resolve_user_from_auth_header_async
 from atlas.core.auth_mode import validate_auth_modes
-from atlas.core.domain_whitelist_middleware import DomainWhitelistMiddleware
 from atlas.core.log_sanitizer import sanitize_for_logging, summarize_tool_approval_response_for_logging
 from atlas.core.metrics_logger import log_metric
 
@@ -1763,12 +1762,6 @@ if config.app_settings.feature_oidc_auth_enabled:
 # OIDC-only mode (header auth off) cannot run once OIDC itself is unavailable:
 # refuse to start rather than serve an app nobody can sign in to.
 validate_auth_modes(config.app_settings, oidc_requested=_oidc_auth_requested)
-# Domain whitelist check (if enabled) - add before Auth so it runs after
-if config.app_settings.feature_domain_whitelist_enabled:
-    app.add_middleware(
-        DomainWhitelistMiddleware,
-        auth_redirect_url=config.app_settings.auth_redirect_url
-    )
 app.add_middleware(
     AuthMiddleware,
     debug_mode=config.app_settings.debug_mode,

@@ -29,7 +29,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import functools
 import hashlib
 import json
 import logging
@@ -172,7 +171,6 @@ def _follow_up_payload(
 
 
 async def _replay_follow_up_of_reaped_run(
-    config_manager: Any,
     run_id: str,
     key: Optional[str],
     message: str,
@@ -194,8 +192,7 @@ async def _replay_follow_up_of_reaped_run(
         raise LaunchRefused(str(exc), code="unavailable") from exc
     if found is None:
         return None
-    owner, entry = found
-    _check_user_allowed(config_manager, owner)
+    _, entry = found
     fingerprint = _fingerprint(
         _follow_up_payload(entry.conversation_id, message, allow_approval_pause)
     )
@@ -440,32 +437,6 @@ def _require_ground(factory: Any) -> Any:
     return config_manager
 
 
-@functools.lru_cache(maxsize=1)
-def _domain_whitelist() -> Any:
-    # Loaded once, as the middleware loads it once at startup.
-    from atlas.core.domain_whitelist import DomainWhitelistManager
-
-    return DomainWhitelistManager()
-
-
-def _check_user_allowed(config_manager: Any, user_email: str) -> None:
-    """Apply the email domain whitelist to the user the run acts as.
-
-    The browser path enforces it in middleware on the signed-in user; the
-    service has no such user, so the whitelist is applied to the target here
-    -- otherwise the API would be a way to run as someone the deployment
-    does not admit.
-    """
-    settings = getattr(config_manager, "app_settings", None)
-    if getattr(settings, "feature_domain_whitelist_enabled", False) is not True:
-        return
-    if "@" not in user_email or not _domain_whitelist().is_domain_allowed(user_email):
-        raise LaunchRefused(
-            "That user is not permitted on this deployment (domain whitelist).",
-            code="user_not_allowed",
-        )
-
-
 def _check_message(message: str) -> str:
     message = (message or "").strip()
     if not message:
@@ -518,7 +489,7 @@ def _audit(action: str, record: Any, spec: Dict[str, Any], **extra: Any) -> None
 
 async def list_api_options(factory: Any, user_email: str) -> Dict[str, Any]:
     """``atlas_discover_subagent_options`` for ``user_email``."""
-    _check_user_allowed(_require_ground(factory), user_email)
+    _require_ground(factory)
     return await list_launch_options(factory, user_email)
 
 
@@ -539,7 +510,6 @@ async def launch_api_run(
     request with the same ``idempotency_key`` already launched it.
     """
     config_manager = _require_ground(factory)
-    _check_user_allowed(config_manager, user_email)
     message = _check_message(message)
     workspace = (workspace or "").strip()
     model = (model or "").strip()
@@ -950,13 +920,12 @@ async def follow_up_api_run(
         if exc.code != "run_not_found":
             raise
         replay = await _replay_follow_up_of_reaped_run(
-            config_manager, run_id, idempotency_key, message, allow_approval_pause
+            run_id, idempotency_key, message, allow_approval_pause
         )
         if replay is not None:
             return replay
         raise
     user_email = addressed.user_email
-    _check_user_allowed(config_manager, user_email)
 
     slot, replay = await _reserve(
         user_email,

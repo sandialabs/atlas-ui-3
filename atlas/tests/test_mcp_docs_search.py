@@ -101,10 +101,10 @@ def test_search_ignores_stopwords(monkeypatch, docs):
 
 
 def test_search_splits_hyphenated_words_and_paths(monkeypatch, docs):
-    (docs / "admin" / "domain-whitelist.md").write_text("# Allowed Hosts\n\nUse a domain-whitelist.\n", encoding="utf-8")
+    (docs / "admin" / "host-allowlist.md").write_text("# Allowed Hosts\n\nUse a host-allowlist.\n", encoding="utf-8")
     ds = _load_module(monkeypatch)
-    top = ds.search_docs("whitelist")["results"]["matches"][0]
-    assert top["path"] == "admin/domain-whitelist.md"
+    top = ds.search_docs("allowlist")["results"]["matches"][0]
+    assert top["path"] == "admin/host-allowlist.md"
     # The hyphenated filename now contributes "servers" as a path token.
     paths = [m["path"] for m in ds.search_docs("servers")["results"]["matches"]]
     assert paths[0] == "admin/mcp-servers.md"

@@ -1,6 +1,6 @@
 # Agent Runs REST API
 
-Last updated: 2026-11-20
+Last updated: 2026-12-16
 
 The agent-runs API lets one trusted external service -- a scheduler, a CI job, a webhook
 relay -- start an ATLAS agent conversation on behalf of a user, with no browser or CLI session,
@@ -34,10 +34,10 @@ AGENT_RUNS_API_KEY=...
   endpoints. If a reverse proxy enforces its own login on every path, exempt `/api/agent-runs`
   from it (as for `/mcp/files/download/`) so the service can reach the backend with its bearer
   key. The key is compared in constant time and never logged.
-- **The email domain whitelist still applies, to the target user.** With
-  `FEATURE_DOMAIN_WHITELIST_ENABLED`, the browser path checks the signed-in user in middleware;
-  the service has no signed-in user, so the whitelist is applied to the `user` a request acts as
-  instead, and a user outside it is refused with `403 user_not_allowed`.
+- **The key decides who may call; the target user's ACLs decide what a run may use.** ATLAS no
+  longer restricts users by email domain (the email domain whitelist was removed in #1331), so
+  any `user` value is accepted. A deployment that must limit which users runs act as enforces
+  that in the calling service or at the identity provider.
 - `AGENT_RUNS_API_KEY` is masked in the admin panel's configuration view like other keys.
 
 ## Endpoints
@@ -123,7 +123,6 @@ Refusals are JSON `{"detail": {"code": "...", "message": "..."}}`:
 |---|---|---|
 | 400 | `invalid_request` | Missing or oversized field |
 | 401 | `unauthorized` | Missing or wrong bearer key |
-| 403 | `user_not_allowed` | The target user is outside the email domain whitelist |
 | 404 | `not_found` | The API is disabled |
 | 404 | `workspace_not_found` | No such workspace *for that user* (another user's workspace looks the same) |
 | 404 | `run_not_found` | Unknown run, expired, or not started through this API |

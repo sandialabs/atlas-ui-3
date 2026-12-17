@@ -211,8 +211,8 @@ config:
   #   helm upgrade ... --set-file config.files.llmconfig\.yml=./llmconfig.yml
   # Supported files: llmconfig.yml, mcp.json, rag-sources.json,
   # compliance-levels.json, splash-config.json, splash-screen.md, help.md,
-  # help-config.json, messages.txt, domain-whitelist.json,
-  # file-extractors.json, hooks.json, personas/<name>.md
+  # help-config.json, messages.txt, file-extractors.json, hooks.json,
+  # personas/<name>.md
   files: {}
   # -- Mount this ConfigMap (keys are file names) instead of the chart's.
   existingConfigMap: ""
@@ -593,8 +593,6 @@ env:
   # FEATURE_WORMHOLE_ENABLED: "false"
   # WORMHOLE_SUBTOKEN_HEADER: "x-subtoken"
   # WORMHOLE_FORWARD_HEADER: "X-Token"
-  # Email domain allowlist (domain-whitelist.json)
-  FEATURE_DOMAIN_WHITELIST_ENABLED: "false"
 
   # OIDC login handled by ATLAS itself (docs/admin/oidc.md). Redirect URIs
   # default to <publicUrl>/auth/oidc/callback and <publicUrl>/.
