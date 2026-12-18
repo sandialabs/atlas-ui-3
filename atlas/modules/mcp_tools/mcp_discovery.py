@@ -184,33 +184,40 @@ def _input_schema_problem(schema: Any) -> Optional[str]:
     return None
 
 
-def rejected_tool_listing(exc: BaseException) -> Optional[List[int]]:
-    """Positions of the tools that made the MCP SDK refuse a tools/list result.
+def rejected_tool_listing(exc: BaseException) -> Optional[Dict[int, List[str]]]:
+    """The tools that made the MCP SDK refuse a tools/list result, by position.
 
     MCP Python SDK 2.x checks every inbound result against the protocol schema
     and raises for the whole listing when one tool is invalid, for example an
     inputSchema whose type is not "object". The server's valid tools are lost
     with it (modelcontextprotocol/python-sdk#4149), so usable_tools never sees
-    the listing. Returns None for any other error.
+    the listing. Maps each refused tool's position (counted from 0) to the
+    fields the SDK named, such as "inputSchema.type". Returns None for any
+    other error, including a listing refused for a reason no tool is named in.
     """
     if not isinstance(exc, ValidationError) or exc.title != "ListToolsResult":
         return None
-    positions = set()
+    refused: Dict[int, List[str]] = {}
     for error in exc.errors():
         loc = error.get("loc") or ()
         if len(loc) >= 2 and loc[0] == "tools" and isinstance(loc[1], int):
-            positions.add(loc[1])
-    return sorted(positions)
+            field = ".".join(str(part) for part in loc[2:]) or "the tool itself"
+            fields = refused.setdefault(loc[1], [])
+            if field not in fields:
+                fields.append(field)
+    return dict(sorted(refused.items())) or None
 
 
-def describe_rejected_tool_listing(positions: List[int]) -> str:
+def describe_rejected_tool_listing(refused: Dict[int, List[str]]) -> str:
     """One line for logs and server status: why the server has no tools."""
-    shown = ", ".join(str(position) for position in positions) or "unknown"
-    return (
-        "the MCP SDK rejected the server's tool list because of the tool(s) at "
-        f"position {shown} (counted from 0), so none of this server's tools are available. "
-        "Fix those tools' inputSchema on the server, then refresh it "
-        "(modelcontextprotocol/python-sdk#4149)"
+    shown = "; ".join(
+        f"{position} ({', '.join(fields)})" for position, fields in refused.items()
+    )
+    return sanitize_for_logging(
+        "the MCP SDK refused the server's whole tool list because of these tools, "
+        f"by position in the list counted from 0: {shown}. None of this server's "
+        "tools are available until those fields are fixed on the server and it is "
+        "refreshed (modelcontextprotocol/python-sdk#4149)"
     )
 
 

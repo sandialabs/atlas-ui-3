@@ -74,8 +74,8 @@ async def discover_and_check(config: str, warnings: Warnings) -> int:
             check(not schemas, "no tool from the refused listing is sent to the provider"),
             check(not healthy.success, "no tool from the refused listing runs"),
             check(
-                "position 0, 1 (counted from 0)" in listing_rejected[0] and SDK_GAP in listing_rejected[0],
-                "the failure names the server, the rejected positions and the SDK issue",
+                "counted from 0: 0 (inputSchema.type); 1 (inputSchema.properties)." in listing_rejected[0] and SDK_GAP in listing_rejected[0],
+                "the failure names the server, each refused tool and field, and the SDK issue",
             ),
         ]
         return 0 if all(checks) else 1

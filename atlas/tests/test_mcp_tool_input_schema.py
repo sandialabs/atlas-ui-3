@@ -198,10 +198,32 @@ def _sdk_rejection():
     raise AssertionError("the SDK accepted a listing with an invalid inputSchema")
 
 
-def test_rejected_tool_listing_names_the_positions_the_sdk_refused():
-    assert rejected_tool_listing(_sdk_rejection()) == [0, 2]
+def test_rejected_tool_listing_names_each_refused_tool_and_field():
+    assert rejected_tool_listing(_sdk_rejection()) == {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
     assert rejected_tool_listing(ValueError("boom")) is None
-    assert "position 0, 2 (counted from 0)" in describe_rejected_tool_listing([0, 2])
+    assert "counted from 0: 0 (inputSchema.type); 2 (inputSchema.required)." in describe_rejected_tool_listing(
+        {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
+    )
+
+
+def _rejection_of(raw):
+    try:
+        validate_server_result("tools/list", "2025-11-25", raw)
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("the SDK accepted the listing")
+
+
+def test_rejected_tool_listing_names_fields_other_than_the_input_schema():
+    # The SDK refuses a listing over any invalid tool field, so the message
+    # must not send the admin to inputSchema when the fault is elsewhere.
+    raw = {"tools": [{"inputSchema": OBJECT_SCHEMA, "outputSchema": STRING_SCHEMA}]}
+    assert rejected_tool_listing(_rejection_of(raw)) == {0: ["name", "outputSchema.type"]}
+
+
+def test_rejected_tool_listing_ignores_a_listing_refused_without_a_tool_at_fault():
+    # No tool is to blame here, so discovery keeps its generic diagnosis.
+    assert rejected_tool_listing(_rejection_of({"tools": "not a list"})) is None
 
 
 @pytest.mark.asyncio
@@ -216,8 +238,8 @@ async def test_startup_discovery_explains_a_rejected_tool_listing(caplog):
 
     assert server_data["tools"] == []
     assert "Invalid tool listing from 'docs'" in caplog.text
-    assert "position 0, 2" in caplog.text
-    assert "position 0, 2" in manager._failed_servers["docs"]["error"]
+    assert "0 (inputSchema.type); 2 (inputSchema.required)" in caplog.text
+    assert "0 (inputSchema.type); 2 (inputSchema.required)" in manager._failed_servers["docs"]["error"]
 
 
 RAW_SERVER = '''
@@ -274,5 +296,5 @@ async def test_per_user_discovery_explains_a_rejected_tool_listing(caplog):
         tools = await manager._list_tools_with_client("docs", client)
 
     assert tools is None
-    assert "Per-user tool discovery failed for server 'docs': ValidationError: the MCP SDK rejected" in caplog.text
-    assert "position 0, 2" in caplog.text
+    assert "Per-user tool discovery failed for server 'docs': ValidationError: the MCP SDK refused" in caplog.text
+    assert "0 (inputSchema.type); 2 (inputSchema.required)" in caplog.text

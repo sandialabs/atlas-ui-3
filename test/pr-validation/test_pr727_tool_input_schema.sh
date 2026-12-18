@@ -9,8 +9,8 @@
 # invalid (modelcontextprotocol/python-sdk#4149), so until that changes the
 # script checks the known gap:
 # - No tool from the refused listing is sent to the provider or runs.
-# - The failure is logged with the server, the rejected positions and the
-#   SDK issue.
+# - The failure is logged with the server, each refused tool's position and
+#   field, and the SDK issue.
 # Once the SDK keeps valid tools, the driver fails on purpose until its
 # known-gap branch is removed (with the xfail marker in
 # atlas/tests/test_mcp_tool_input_schema.py), and then checks that only

@@ -115,13 +115,13 @@ Skipping tool 'lookup' from MCP server 'docs': inputSchema type is 'string', not
 
 The tool does not appear in the tool list, and a conversation that had it selected runs without it; the log line is the only place the reason is recorded. Fix the schema on the server and refresh it (`POST /admin/mcp/refresh`) to bring the tool back. Only the top level of the schema is checked, so a provider can still reject a tool for other reasons, such as a missing `type` or a problem inside `properties`. That request fails with the provider's error, which names the tool when the provider's message does and otherwise lists the tools that were in the request.
 
-**One invalid tool currently hides the whole server.** The MCP Python SDK that Atlas uses (2.x) checks the server's whole tool list against the protocol schema and refuses all of it when one tool is invalid, before Atlas can leave that tool out (reported upstream as [modelcontextprotocol/python-sdk#4149](https://github.com/modelcontextprotocol/python-sdk/issues/4149)). All three cases above are caught this way, so until that changes, such a server shows no tools at all and discovery logs which positions in its list were refused (counted from 0):
+**One invalid tool currently hides the whole server.** The MCP Python SDK that Atlas uses (2.x) checks the server's whole tool list against the protocol schema and refuses all of it when one tool is invalid, before Atlas can leave that tool out (reported upstream as [modelcontextprotocol/python-sdk#4149](https://github.com/modelcontextprotocol/python-sdk/issues/4149)). All three cases above are caught this way, so until that changes, such a server shows no tools at all and discovery logs each refused tool's position in the list (counted from 0) and the field at fault. The SDK refuses the list over other invalid tool fields too, such as a missing `name` or an `outputSchema` that is not an object, and the log names those the same way:
 
 ```
-DEBUG: Invalid tool listing from 'docs': the MCP SDK rejected the server's tool list because of the tool(s) at position 0, 1 (counted from 0), so none of this server's tools are available. Fix those tools' inputSchema on the server, then refresh it (modelcontextprotocol/python-sdk#4149)
+DEBUG: Invalid tool listing from 'docs': the MCP SDK refused the server's whole tool list because of these tools, by position in the list counted from 0: 0 (inputSchema.type); 1 (inputSchema.properties). None of this server's tools are available until those fields are fixed on the server and it is refreshed (modelcontextprotocol/python-sdk#4149)
 ```
 
-The same reason is the server's `error` in `GET /admin/mcp/status`. Fixing the schemas on the server and refreshing it brings all of its tools back.
+The same reason is the server's `error` in `GET /admin/mcp/status`. Fixing those fields on the server and refreshing it brings all of its tools back.
 
 ## MCP Server Authentication
 
