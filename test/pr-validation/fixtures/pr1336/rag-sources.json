@@ -1,0 +1,27 @@
+{
+  "mixed_rag": {
+    "type": "http",
+    "display_name": "Mixed RAG",
+    "url": "http://127.0.0.1:__RAG_MOCK_PORT__",
+    "bearer_token": "test-atlas-rag-token",
+    "groups": ["users"],
+    "allowed_data_classifications": ["Public", "Internal"],
+    "legacy_corpus_classifications": true
+  },
+  "internal_rag": {
+    "type": "http",
+    "display_name": "Internal RAG",
+    "url": "http://127.0.0.1:__RAG_MOCK_PORT__",
+    "bearer_token": "test-atlas-rag-token",
+    "groups": ["users"],
+    "allowed_data_classifications": ["Internal"]
+  },
+  "closed_rag": {
+    "type": "http",
+    "display_name": "HIDDEN-FROM-UNAUTHORIZED-USERS",
+    "url": "http://127.0.0.1:__RAG_MOCK_PORT__",
+    "bearer_token": "test-atlas-rag-token",
+    "groups": ["issue-1333-closed-group"],
+    "allowed_data_classifications": ["Public", "Internal"]
+  }
+}

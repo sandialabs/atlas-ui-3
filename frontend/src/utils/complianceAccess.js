@@ -136,3 +136,24 @@ export const firstCompliantModel = (models, levels, userLevel) => {
   )
   return entry ? entry.name : null
 }
+
+/**
+ * The one explanation shown on a resource the selected security level
+ * disables (issue #1333). A model, MCP server or data source the user may
+ * discover but the level does not permit stays listed, greyed out and
+ * unselectable, with this text; resources the user is not authorized to
+ * discover are never sent to the browser at all. Other availability problems
+ * (a missing API key, a server waiting on sign-in) keep their own wording so
+ * the two cannot be confused.
+ */
+export const SECURITY_LEVEL_UNAVAILABLE = 'Unavailable at the selected security level.'
+
+/**
+ * Whether `resource` is disabled by `userLevel`. False with no level
+ * selected, and false until the level definitions have loaded -- every check
+ * denies before then, which would grey out the whole list on page load.
+ */
+export const isSecurityLevelRestricted = (levels, userLevel, resource) => {
+  if (!userLevel || !complianceLevelsReady(levels, userLevel)) return false
+  return !isComplianceAccessible(levels, userLevel, classificationsOf(resource))
+}

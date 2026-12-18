@@ -68,8 +68,8 @@ describe('ToolsPanel - Unsaved Changes Dialog', () => {
   }
 
   const defaultMarketplaceContext = {
-    getComplianceFilteredTools: vi.fn(() => mockTools),
-    getComplianceFilteredPrompts: vi.fn(() => []),
+    getToolsForSecurityLevel: vi.fn(() => mockTools),
+    getPromptsForSecurityLevel: vi.fn(() => []),
     getFilteredTools: vi.fn(() => mockTools),
     getFilteredPrompts: vi.fn(() => [])
   }

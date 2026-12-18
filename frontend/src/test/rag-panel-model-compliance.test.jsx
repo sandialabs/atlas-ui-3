@@ -2,16 +2,14 @@
  * The RAG picker must not offer a source the server will exclude at query time.
  *
  * Each source carries two classification sets (issue #1032):
- *   - its per-corpus classifications (the RAG backend's discovery response),
- *     which the header compliance filter uses to decide whether a row is
- *     listed at all;
+ *   - its per-corpus classifications (the RAG backend's discovery response);
  *   - its RAG server's classifications (rag-sources.json), which the server
  *     checks against the active compliance level on every turn.
- * A corpus can pass the header filter while its server is not approved for
- * that level. The panel renders such rows disabled rather than hidden (a
- * hidden row would stay selected with no way to deselect it). `allowed_with`
- * in the level definitions no longer widens either check, and the selected
- * model no longer bounds which sources are offered.
+ * A source the selected level does not permit at either granularity stays
+ * listed but is disabled and says why (issue #1333), so the list is the same
+ * at every level and a selected row is always reachable to deselect.
+ * `allowed_with` in the level definitions no longer widens either check, and
+ * the selected model no longer bounds which sources are offered.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
@@ -89,7 +87,8 @@ function setup({
   render(<RagPanel isOpen={true} onClose={vi.fn()} />)
 }
 
-const BOUNDARY_HINT = /Not approved for the selected security level/
+const BOUNDARY_HINT = /Unavailable at the selected security level\./
+const rowOf = label => screen.getByText(label).closest('button')
 
 describe('RagPanel - header compliance filter vs. server classifications', () => {
   beforeEach(() => {
@@ -101,12 +100,12 @@ describe('RagPanel - header compliance filter vs. server classifications', () =>
     setup({ complianceLevelFilter: 'Internal', toggleDataSource })
 
     expect(screen.getByText('shared-docs')).toBeInTheDocument()
-    // internal-docs passes the header filter (its corpus is Internal) but its
-    // server is not approved for Internal: it stays rendered (so a selected
-    // row remains reachable) but is disabled and explains why.
-    expect(screen.getByText('internal-docs')).toBeInTheDocument()
-    expect(screen.getByTitle(BOUNDARY_HINT)).toBeInTheDocument()
-    expect(screen.getByText(BOUNDARY_HINT)).toBeInTheDocument()
+    // internal-docs' corpus is Internal but its server is not approved for
+    // Internal: it stays rendered (so a selected row remains reachable) but
+    // is disabled and explains why.
+    expect(rowOf('internal-docs')).toHaveAttribute('aria-disabled', 'true')
+    expect(rowOf('internal-docs').title).toMatch(BOUNDARY_HINT)
+    expect(rowOf('internal-docs')).toHaveTextContent(BOUNDARY_HINT)
 
     fireEvent.click(screen.getByText('internal-docs'))
     expect(toggleDataSource).not.toHaveBeenCalled()
@@ -128,24 +127,32 @@ describe('RagPanel - header compliance filter vs. server classifications', () =>
 
     expect(screen.getByText('public-docs')).toBeInTheDocument()
     expect(screen.getByText('shared-docs')).toBeInTheDocument()
-    expect(screen.queryByText('internal-docs')).not.toBeInTheDocument()
-    expect(screen.queryByTitle(BOUNDARY_HINT)).not.toBeInTheDocument()
+    expect(rowOf('public-docs')).not.toHaveAttribute('aria-disabled')
+    expect(rowOf('shared-docs')).not.toHaveAttribute('aria-disabled')
+    // The same three rows as with no level selected; the one the level
+    // excludes is disabled instead of dropped.
+    expect(rowOf('internal-docs')).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getAllByTitle(BOUNDARY_HINT)).toHaveLength(1)
   })
 
-  it('filters by the corpus classifications, not by allowed_with', () => {
-    // Internal's allowed_with lists Public, but a Public-only corpus is no
-    // longer listed under Internal; one classified for both still is.
-    setup({ complianceLevelFilter: 'Internal' })
+  it('disables by the corpus classifications, not by allowed_with', () => {
+    // Internal's allowed_with lists Public, but a Public-only corpus is
+    // disabled under Internal; one classified for both is not.
+    const toggleDataSource = vi.fn()
+    setup({ complianceLevelFilter: 'Internal', toggleDataSource })
 
-    expect(screen.queryByText('public-docs')).not.toBeInTheDocument()
-    expect(screen.getByText('shared-docs')).toBeInTheDocument()
+    expect(rowOf('public-docs')).toHaveAttribute('aria-disabled', 'true')
+    expect(rowOf('public-docs').title).toMatch(BOUNDARY_HINT)
+    fireEvent.click(rowOf('public-docs'))
+    expect(toggleDataSource).not.toHaveBeenCalled()
+    expect(rowOf('shared-docs')).not.toHaveAttribute('aria-disabled')
   })
 
-  it('hides untagged sources while a header filter is active', () => {
+  it('disables untagged sources while a header filter is active', () => {
     const untagged = { id: 'untagged-docs', label: 'untagged-docs', serverName: 'atlas_rag', serverClassifications: ['Internal'] }
     setup({ complianceLevelFilter: 'Internal', ragSources: [...RAG_SOURCES, untagged] })
 
-    expect(screen.queryByText('untagged-docs')).not.toBeInTheDocument()
+    expect(rowOf('untagged-docs')).toHaveAttribute('aria-disabled', 'true')
   })
 
   it('disables a source whose server declares no classifications under an active filter', () => {
@@ -159,7 +166,7 @@ describe('RagPanel - header compliance filter vs. server classifications', () =>
     }
     setup({ complianceLevelFilter: 'Internal', ragSources: [undeclaredServer] })
 
-    expect(screen.getByText('orphan-docs')).toBeInTheDocument()
+    expect(rowOf('orphan-docs')).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByTitle(BOUNDARY_HINT)).toBeInTheDocument()
   })
 
@@ -186,7 +193,7 @@ describe('RagPanel - header compliance filter vs. server classifications', () =>
       selectedDataSources: new Set(['legacy_rag:internal-docs'])
     })
 
-    expect(screen.getByText(/selected but will not be searched/)).toBeInTheDocument()
+    expect(screen.getByText(/Selected but will not be searched/)).toBeInTheDocument()
     expect(screen.getByTitle(/Click to deselect/)).toBeInTheDocument()
   })
 

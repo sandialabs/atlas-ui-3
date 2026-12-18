@@ -1,8 +1,8 @@
 import { useMemo, useState, useCallback } from 'react'
-import { X, Search, CheckSquare, Square } from 'lucide-react'
+import { X, Search, CheckSquare, Square, ShieldOff } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
 import { useMarketplace } from '../contexts/MarketplaceContext'
-import { classificationsOf } from '../utils/complianceAccess'
+import { classificationsOf, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
 import { classificationsDisplayLabel } from '../utils/complianceDisplay'
 
 /**
@@ -38,22 +38,22 @@ const DataSourcesSelector = () => {
     }
   }
 
-  // Out-of-boundary sources are rendered disabled, not hidden: a hidden row
-  // that stays selected can only be cleared via "Clear all", and the server's
-  // denial message ("Deselect it") only makes sense when the checkbox stays
-  // reachable.
+  // Sources the selected security level does not permit are rendered
+  // disabled, not hidden (issue #1333): the list is the same at every level,
+  // so a source never looks removed or misconfigured, and a row that is still
+  // selected stays reachable to deselect. Only sources the user is authorized
+  // to discover are in `ragSources` at all.
   //
   // Two compliance granularities exist side by side on each source:
   //   classificationsOf(source)     per-corpus classifications from the RAG
   //                                 backend's own discovery response (the
-  //                                 badge and the header filter use these)
+  //                                 badge shows these)
   //   source.serverClassifications  per-server classifications from
   //                                 rag-sources.json
-  // The server checks the *per-server* classifications against the active
-  // compliance level on every turn and at query time (issue #1032), so a row
-  // whose server is not approved for the level is disabled here. An empty or
-  // unloaded level list disables the check, so a failed fetch does not blank
-  // the panel.
+  // The server checks both against the active level on every turn and at
+  // query time (issue #1032), so a row is disabled when either does not list
+  // it. An empty or unloaded level list disables the check, so a failed fetch
+  // does not grey out the panel.
   const boundaryActive =
     complianceLevelsEnabled &&
     !!complianceLevelFilter &&
@@ -61,22 +61,14 @@ const DataSourcesSelector = () => {
 
   const isOutOfBoundary = useCallback((source) => {
     if (!boundaryActive) return false
-    return !isComplianceAccessible(complianceLevelFilter, source.serverClassifications)
+    return !isComplianceAccessible(complianceLevelFilter, source.serverClassifications) ||
+      !isComplianceAccessible(complianceLevelFilter, classificationsOf(source))
   }, [boundaryActive, complianceLevelFilter, isComplianceAccessible])
 
-  // Apply filtering logic based on compliance level and search query
+  // Apply the search query
   const filteredDataSources = useMemo(() => {
     let sources = ragSources
 
-    // Filter by compliance level with the same membership rule as tools,
-    // prompts and models: the level must be one of the source's classifications.
-    if (complianceLevelsEnabled && complianceLevelFilter) {
-      sources = sources.filter(source =>
-        isComplianceAccessible(complianceLevelFilter, classificationsOf(source))
-      )
-    }
-
-    // Filter by search query
     if (searchQuery.trim()) {
       const query = searchQuery.toLowerCase()
       sources = sources.filter(source => {
@@ -88,10 +80,10 @@ const DataSourcesSelector = () => {
     }
 
     return sources
-  }, [ragSources, complianceLevelFilter, complianceLevelsEnabled, isComplianceAccessible, searchQuery])
+  }, [ragSources, searchQuery])
 
-  // Enable all filtered data sources, skipping rows the compliance boundary
-  // disables -- selecting those would only produce a query-time exclusion.
+  // Enable all filtered data sources, skipping rows the security level
+  // disables.
   const enableAll = useCallback(() => {
     const keys = filteredDataSources
       .filter(ds => !isOutOfBoundary(ds))
@@ -168,8 +160,7 @@ const DataSourcesSelector = () => {
               const outOfBoundary = isOutOfBoundary(dataSource)
               const displayLabel = dataSource.label || dataSource.name || dataSource.id
               // An out-of-boundary row cannot be selected, but one that is
-              // *already* selected must stay deselectable -- that is the whole
-              // point of disabling rather than hiding it, and it is what the
+              // *already* selected must stay deselectable -- it is what the
               // server's "Deselect it" denial message tells the user to do.
               const clickable = !outOfBoundary || isSelected
 
@@ -189,9 +180,7 @@ const DataSourcesSelector = () => {
                   aria-disabled={clickable ? undefined : true}
                   onClick={clickable ? () => toggleDataSource(selectionKey) : undefined}
                   title={outOfBoundary
-                    ? (isSelected
-                      ? 'Not approved for the selected security level; the server will not query it. Click to deselect.'
-                      : 'Not approved for the selected security level; the server will not query it')
+                    ? (isSelected ? `${SECURITY_LEVEL_UNAVAILABLE} Click to deselect.` : SECURITY_LEVEL_UNAVAILABLE)
                     : undefined}
                   className={`w-full text-left px-3 py-2 rounded-lg border transition-colors ${
                     outOfBoundary
@@ -224,9 +213,12 @@ const DataSourcesSelector = () => {
                     {dataSource.serverDisplayName}
                   </div>
                   {outOfBoundary && (
-                    <div className="text-xs mt-1 text-amber-400">
-                      Not approved for the selected security level
-                      {isSelected && ' — selected but will not be searched; click to deselect'}
+                    <div className="flex items-center gap-1 text-xs mt-1 text-amber-400" data-testid="security-level-unavailable">
+                      <ShieldOff className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
+                      <span>
+                        {SECURITY_LEVEL_UNAVAILABLE}
+                        {isSelected && ' Selected but will not be searched; click to deselect.'}
+                      </span>
                     </div>
                   )}
                 </button>

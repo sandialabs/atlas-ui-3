@@ -49,7 +49,7 @@ const ragSources = [
 const mockMarketplace = ({ filtered = tools, complianceFiltered = tools } = {}) => {
   useOptionalMarketplace.mockReturnValue({
     getFilteredTools: () => filtered,
-    getComplianceFilteredTools: () => complianceFiltered,
+    getToolsForSecurityLevel: () => complianceFiltered,
   })
 }
 
@@ -90,6 +90,36 @@ describe('ToolSelector in the chat bar', () => {
   it('toggles a tool without leaving the chat bar', () => {
     render(<ToolSelector />)
     fireEvent.click(screen.getByRole('button', { name: /1 tool/ }))
+    fireEvent.click(screen.getByRole('button', { name: /write_file/ }))
+    expect(toggleTool).toHaveBeenCalledWith('files_write_file')
+  })
+
+  it('lists a tool the security level disables, greyed out and not toggleable (issue #1333)', () => {
+    mockMarketplace({
+      complianceFiltered: [
+        ...tools,
+        { server: 'restricted', tools: ['lookup'], tools_detailed: [], securityLevelRestricted: true },
+      ],
+    })
+    useChat.mockReturnValue({
+      selectedTools: new Set(['files_read_file']),
+      toggleTool,
+      features: { tools: true, compliance_levels: true },
+      complianceLevelFilter: 'HIPAA',
+    })
+    render(<ToolSelector />)
+    fireEvent.click(screen.getByRole('button', { name: /1 tool/ }))
+
+    const row = screen.getByRole('button', { name: /lookup/ })
+    expect(row).toHaveAttribute('aria-disabled', 'true')
+    expect(row).toHaveAttribute('title', 'Unavailable at the selected security level.')
+    expect(screen.getByTestId('security-level-unavailable')).toHaveTextContent(
+      'Unavailable at the selected security level.'
+    )
+    fireEvent.click(row)
+    expect(toggleTool).not.toHaveBeenCalled()
+
+    // An unrestricted tool in the same menu still toggles.
     fireEvent.click(screen.getByRole('button', { name: /write_file/ }))
     expect(toggleTool).toHaveBeenCalledWith('files_write_file')
   })

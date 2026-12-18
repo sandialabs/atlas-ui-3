@@ -1,0 +1,28 @@
+# Issue #1333 fixture. No model is ever called: every turn the validation
+# script sends is refused before the model is reached.
+models:
+  public-model:
+    model_url: "http://127.0.0.1:9/v1"
+    model_name: "openai/public-model"
+    api_key: "unused"
+    description: "Approved for Public data only"
+    allowed_data_classifications: ["Public"]
+  internal-model:
+    model_url: "http://127.0.0.1:9/v1"
+    model_name: "openai/internal-model"
+    api_key: "unused"
+    description: "Approved for Internal data only"
+    allowed_data_classifications: ["Internal"]
+  both-model:
+    model_url: "http://127.0.0.1:9/v1"
+    model_name: "openai/both-model"
+    api_key: "unused"
+    description: "Approved for Public and Internal data"
+    allowed_data_classifications: ["Public", "Internal"]
+  closed-model:
+    model_url: "http://127.0.0.1:9/v1"
+    model_name: "openai/closed-model"
+    api_key: "unused"
+    description: "HIDDEN-FROM-UNAUTHORIZED-USERS"
+    groups: ["issue-1333-closed-group"]
+    allowed_data_classifications: ["Public", "Internal"]

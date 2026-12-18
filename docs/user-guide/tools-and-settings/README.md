@@ -326,6 +326,22 @@ it ("Accepts images", "No tool use"), and screen readers read the same names.
 With compliance levels on, each model's row also shows the levels it is approved
 for, in the model list and under a gateway's team alike.
 
+#### When a security level is selected
+
+Choosing a security level in the header does not change which models, tools,
+prompts and data sources are listed -- it changes which ones you can use. An
+item the selected level does not permit stays in its list, greyed out, with the
+note **Unavailable at the selected security level.** (also shown as its
+tooltip). It cannot be selected or turned on until you choose a level it is
+approved for. This is different from other reasons an item may be unusable,
+which say so in their own words: a model that needs your API key, or a server
+you have not signed in to yet.
+
+If something you had selected becomes unavailable when you change the level,
+it is deselected and a notice tells you what was deselected and why. You only
+ever see items you are allowed to use at some level; items you are not
+authorized for are not listed at all.
+
 ### Tools
 
 **Tools** opens a searchable menu of every available tool, grouped by server,

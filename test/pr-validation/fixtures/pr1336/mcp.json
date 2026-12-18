@@ -1,0 +1,23 @@
+{
+  "public_calc": {
+    "command": ["python", "mcp/calculator/main.py"],
+    "cwd": "atlas",
+    "groups": ["users"],
+    "description": "Calculator approved for Public data",
+    "allowed_data_classifications": ["Public"]
+  },
+  "internal_calc": {
+    "command": ["python", "mcp/calculator/main.py"],
+    "cwd": "atlas",
+    "groups": ["users"],
+    "description": "Calculator approved for Internal data",
+    "allowed_data_classifications": ["Internal"]
+  },
+  "closed_calc": {
+    "command": ["python", "mcp/calculator/main.py"],
+    "cwd": "atlas",
+    "groups": ["issue-1333-closed-group"],
+    "description": "HIDDEN-FROM-UNAUTHORIZED-USERS",
+    "allowed_data_classifications": ["Public", "Internal"]
+  }
+}

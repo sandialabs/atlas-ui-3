@@ -36,6 +36,7 @@ import { findServerConfigForMcpKey } from '../utils/mcpKeys'
 import { userMessageSliceIndex } from '../utils/userMessageOrdinal'
 import { classificationOf, classificationRefusal } from '../utils/conversationClassification'
 import { resolveTurnDataSources } from '../utils/ragSources'
+import { describeSecurityLevelDeselection } from '../utils/securityLevelNotice'
 import { SEARCH_TOOL, ATLAS_SERVER, CANVAS_TOOL, migrateToolName } from '../constants/atlasTools'
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
@@ -3330,9 +3331,16 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		if (!activeComplianceFilter || !complianceLevelsReady(complianceLevels, activeComplianceFilter)) return
 		const excluded = (keys, levelOf) =>
 			keysExcludedByCompliance(keys, complianceLevels, activeComplianceFilter, levelOf)
-		pruneTools(excluded(selectedTools, mcpKeyLevel(config.tools)))
-		prunePrompts(excluded(selectedPrompts, mcpKeyLevel(config.prompts)))
-		pruneDataSources(excluded(selectedDataSources, ragKeyLevel))
+		const levelLabel = complianceDisplayName(complianceLevels, activeComplianceFilter) || activeComplianceFilter
+		const excludedTools = excluded(selectedTools, mcpKeyLevel(config.tools))
+		const excludedPrompts = excluded(selectedPrompts, mcpKeyLevel(config.prompts))
+		const excludedSources = excluded(selectedDataSources, ragKeyLevel)
+		pruneTools(excludedTools)
+		prunePrompts(excludedPrompts)
+		pruneDataSources(excludedSources)
+		// The resources stay listed, disabled, in their pickers; say that the
+		// selection changed and why rather than dropping it silently (#1333).
+		let removedPrompts = excludedPrompts.length
 
 		// The active prompt: an MCP prompt the level hides, or a persona it
 		// hides (the server refuses to resolve one, so keeping it selected
@@ -3341,11 +3349,20 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			if (isPersonaKey(activePromptKey)) {
 				const persona = personas.personas.find(p => p.id === personaIdFromKey(activePromptKey))
 				const allowed = level => isComplianceAccessible(complianceLevels, activeComplianceFilter, level)
-				if (!personaSurvivesComplianceFilter(persona, activeComplianceFilter, allowed)) clearActivePrompt()
+				if (!personaSurvivesComplianceFilter(persona, activeComplianceFilter, allowed)) {
+					clearActivePrompt()
+					removedPrompts += 1
+				}
 			} else if (excluded([activePromptKey], mcpKeyLevel(config.prompts)).length > 0) {
 				clearActivePrompt()
+				if (!excludedPrompts.includes(activePromptKey)) removedPrompts += 1
 			}
 		}
+		const deselected = describeSecurityLevelDeselection(
+			{ tools: excludedTools.length, prompts: removedPrompts, sources: excludedSources.length },
+			levelLabel,
+		)
+		if (deselected) toast.info(deselected)
 
 		// The model: move to one the level allows. With none available it stays
 		// selected, flagged in the picker, and the send path refuses the turn.
@@ -3353,8 +3370,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			const replacement = firstCompliantModel(configModels, complianceLevels, activeComplianceFilter)
 			if (replacement) {
 				configSetCurrentModel(replacement)
-				const levelLabel = complianceDisplayName(complianceLevels, activeComplianceFilter) || activeComplianceFilter
-				toast.info(`Switched model to ${replacement} for the ${levelLabel} security level`)
+				toast.info(`${currentModel} is unavailable at the ${levelLabel} security level. Switched model to ${replacement}.`)
 			}
 		}
 	}, [activeComplianceFilter, complianceLevels, config.tools, config.prompts, selectedTools, selectedPrompts, selectedDataSources, mcpKeyLevel, ragKeyLevel, pruneTools, prunePrompts, pruneDataSources, activePromptKey, personas.personas, clearActivePrompt, configModels, configSetCurrentModel, currentModel, toast])

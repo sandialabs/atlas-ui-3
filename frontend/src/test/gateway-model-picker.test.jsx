@@ -361,7 +361,7 @@ describe('admin-allowlisted gateway models with their own classifications', () =
       .toEqual(['Public'])
   })
 
-  it('keeps the gateway listed when one model passes and hides the others', async () => {
+  it('keeps every gateway model listed and disables the ones the level excludes', async () => {
     lastTeam('team-alpha')
     setup({
       gateways: [LEVELED_GATEWAY],
@@ -370,8 +370,12 @@ describe('admin-allowlisted gateway models with their own classifications', () =
     })
     fireEvent.click(screen.getByRole('button', { name: /select chat model/i }))
     expect(await screen.findByRole('button', { name: /gpt-4o-mini/ })).toHaveTextContent('Public')
-    expect(screen.getByRole('button', { name: /llama/ })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: /claude-sonnet/ })).toBeNull()
+    expect(screen.getByRole('button', { name: /llama/ })).not.toHaveAttribute('aria-disabled')
+    // Issue #1333: listed, disabled, and explained rather than hidden.
+    const excluded = screen.getByRole('button', { name: /claude-sonnet/ })
+    expect(excluded).toHaveAttribute('aria-disabled', 'true')
+    expect(excluded).toHaveAttribute('title', 'Unavailable at the selected security level.')
+    expect(excluded).toHaveTextContent('Unavailable at the selected security level.')
   })
 
   it('does not widen Internal to Public-only models through allowed_with', async () => {
@@ -385,18 +389,23 @@ describe('admin-allowlisted gateway models with their own classifications', () =
     expect(await screen.findByRole('button', { name: /claude-sonnet/ })).toBeInTheDocument()
     // Classified for both Public and Internal: listed.
     expect(screen.getByRole('button', { name: /llama/ })).toBeInTheDocument()
-    // Public-only: hidden even though Internal's allowed_with lists Public.
-    expect(screen.queryByRole('button', { name: /gpt-4o-mini/ })).toBeNull()
+    // Public-only: disabled even though Internal's allowed_with lists Public.
+    expect(screen.getByRole('button', { name: /gpt-4o-mini/ })).toHaveAttribute('aria-disabled', 'true')
   })
 
-  it('hides the gateway when none of its models pass the filter', () => {
-    setup({
+  it('keeps the gateway listed, with every model disabled, when none pass the filter', async () => {
+    lastTeam('team-alpha')
+    const { setCurrentModel } = setup({
       gateways: [LEVELED_GATEWAY],
       features: { compliance_levels: true },
       complianceLevelFilter: 'Secret',
     })
     fireEvent.click(screen.getByRole('button', { name: /select chat model/i }))
-    expect(screen.queryByTestId('gateway-enterprise')).toBeNull()
+    expect(screen.getByTestId('gateway-enterprise')).toBeInTheDocument()
+    const model = await screen.findByRole('button', { name: /gpt-4o-mini/ })
+    expect(model).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(model)
+    expect(setCurrentModel).not.toHaveBeenCalled()
   })
 })
 
