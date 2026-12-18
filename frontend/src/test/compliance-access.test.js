@@ -10,12 +10,15 @@
  */
 
 import { describe, it, expect } from 'vitest'
+import { describeSecurityLevelDeselection } from '../utils/securityLevelNotice'
 import {
   isComplianceAccessible,
   classificationsOf,
   complianceLevelsReady,
   keysExcludedByCompliance,
   isModelComplianceAccessible,
+  isSecurityLevelRestricted,
+  SECURITY_LEVEL_UNAVAILABLE,
   firstCompliantModel,
 } from '../utils/complianceAccess'
 
@@ -183,5 +186,36 @@ describe('HTTP RAG corpus payload (issue #1035)', () => {
     expect(isComplianceAccessible(LEVELS, 'SOC2', classificationsOf(legacy))).toBe(false)
     expect(isComplianceAccessible(LEVELS, 'SOC2', classificationsOf(missing))).toBe(true)
     expect(isComplianceAccessible(LEVELS, 'SOC2', classificationsOf(narrowedAway))).toBe(false)
+  })
+})
+
+describe('isSecurityLevelRestricted (issue #1333)', () => {
+  it('is false with no level selected or before the definitions load', () => {
+    expect(isSecurityLevelRestricted(LEVELS, null, { compliance_level: 'Public' })).toBe(false)
+    expect(isSecurityLevelRestricted([], 'HIPAA', { compliance_level: 'Public' })).toBe(false)
+  })
+
+  it('restricts a resource the level does not list, undeclared ones included', () => {
+    expect(isSecurityLevelRestricted(LEVELS, 'HIPAA', { compliance_level: 'Public' })).toBe(true)
+    expect(isSecurityLevelRestricted(LEVELS, 'HIPAA', { name: 'undeclared' })).toBe(true)
+    expect(isSecurityLevelRestricted(LEVELS, 'HIPAA', { allowed_data_classifications: ['Public', 'HIPAA'] })).toBe(false)
+  })
+
+  it('uses one fixed explanation', () => {
+    expect(SECURITY_LEVEL_UNAVAILABLE).toBe('Unavailable at the selected security level.')
+  })
+})
+
+describe('describeSecurityLevelDeselection (issue #1333)', () => {
+  it('names what was deselected and the level', () => {
+    expect(describeSecurityLevelDeselection({ tools: 1, prompts: 0, sources: 2 }, 'Internal'))
+      .toBe('Deselected 1 tool and 2 data sources: unavailable at the Internal security level.')
+    expect(describeSecurityLevelDeselection({ prompts: 1 }, null))
+      .toBe('Deselected 1 prompt: unavailable at the selected security level.')
+  })
+
+  it('is null when nothing was deselected', () => {
+    expect(describeSecurityLevelDeselection({ tools: 0, prompts: 0, sources: 0 }, 'Internal')).toBeNull()
+    expect(describeSecurityLevelDeselection(null, 'Internal')).toBeNull()
   })
 })

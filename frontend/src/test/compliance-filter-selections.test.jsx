@@ -282,12 +282,28 @@ describe('compliance filter: selection pruning', () => {
     expect(h.removeDataSources).toHaveBeenCalledWith(['rag:audit', 'rag:public', 'rag:untagged'])
   })
 
+  it('tells the user what the level deselected and why (issue #1333)', () => {
+    renderChat()
+    expect(h.toastInfo).toHaveBeenCalledWith(
+      'Deselected 3 tools, 1 prompt and 3 data sources: unavailable at the HIPAA security level.'
+    )
+  })
+
+  it('says nothing when the level deselects nothing', () => {
+    h.selectedTools = new Set(['dualsrv_evaluate', 'atlas_canvas'])
+    h.selectedPrompts = new Set(['hipaasrv_intake'])
+    h.selectedDataSources = new Set(['rag:claims'])
+    renderChat()
+    expect(h.toastInfo).not.toHaveBeenCalledWith(expect.stringMatching(/^Deselected/))
+  })
+
   it('prunes nothing before the level definitions load', () => {
     h.levels = []
     renderChat()
     for (const fn of [h.removeTools, h.removePrompts, h.removeDataSources]) {
       for (const call of fn.mock.calls) expect(call[0]).toEqual([])
     }
+    expect(h.toastInfo).not.toHaveBeenCalledWith(expect.stringMatching(/^Deselected/))
   })
 
   it('drops a persisted filter naming a level that no longer exists', () => {
@@ -368,7 +384,7 @@ describe('compliance filter: persona, active prompt and model', () => {
 
     expect(h.setCurrentModel).toHaveBeenCalledWith('soc2-hipaa-model')
     expect(h.toastInfo).toHaveBeenCalledWith(
-      'Switched model to soc2-hipaa-model for the HIPAA (PHI) security level'
+      'public-model is unavailable at the HIPAA (PHI) security level. Switched model to soc2-hipaa-model.'
     )
   })
 

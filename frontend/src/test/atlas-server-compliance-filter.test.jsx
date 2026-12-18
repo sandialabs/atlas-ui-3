@@ -8,7 +8,7 @@
  * is filtered out.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, fireEvent } from '@testing-library/react'
 import { BrowserRouter } from 'react-router-dom'
 import ToolsPanel from '../components/ToolsPanel'
 import { MarketplaceProvider } from '../contexts/MarketplaceContext'
@@ -89,12 +89,19 @@ describe('built-in atlas server under the real compliance filter (#1261)', () =>
     localStorage.clear()
   })
 
-  it('keeps atlas listed at a strict level and drops a server the level excludes', () => {
+  it('keeps atlas enabled at a strict level and disables a server the level excludes', () => {
     renderAt('HIPAA')
 
+    // Issue #1333: the excluded server stays listed, disabled, with the
+    // reason; the built-in server is exempt and stays usable.
     expect(screen.getByText('atlas')).toBeTruthy()
-    expect(screen.queryByText('public_only')).toBeNull()
-    expect(badgeTexts()).toEqual(['All classifications'])
+    expect(screen.getByText('public_only')).toBeTruthy()
+    expect(badgeTexts()).toEqual(['All classifications', 'Public'])
+    const notices = screen.getAllByTestId('security-level-unavailable')
+    expect(notices).toHaveLength(1)
+    expect(notices[0].textContent).toBe('Unavailable at the selected security level.')
+    expect(screen.getByRole('button', { name: 'lookup' })).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByRole('button', { name: 'canvas' })).not.toHaveAttribute('aria-disabled')
   })
 
   it('keeps atlas listed even when the level list is unavailable', () => {
@@ -103,7 +110,8 @@ describe('built-in atlas server under the real compliance filter (#1261)', () =>
     renderAt('HIPAA', { ...atlasServer, allowed_data_classifications: null })
 
     expect(screen.getByText('atlas')).toBeTruthy()
-    expect(badgeTexts()).toEqual(['All classifications'])
+    expect(badgeTexts()).toContain('All classifications')
+    expect(screen.getByRole('button', { name: 'canvas' })).not.toHaveAttribute('aria-disabled')
   })
 
   it('shows both servers with no level selected', () => {
@@ -113,5 +121,34 @@ describe('built-in atlas server under the real compliance filter (#1261)', () =>
     expect(screen.getByText('public_only')).toBeTruthy()
     expect(badgeTexts()).toContain('All classifications')
     expect(badgeTexts()).toContain('Public')
+    expect(screen.queryByTestId('security-level-unavailable')).toBeNull()
+  })
+
+  it('lists the same servers at every level (issue #1333)', () => {
+    const names = () => screen.getAllByRole('heading', { level: 3 }).map(hd => hd.textContent)
+    const { unmount } = renderAt(null)
+    const unfiltered = names()
+    unmount()
+    renderAt('HIPAA')
+    expect(names()).toEqual(unfiltered)
+  })
+
+  it('does not let a restricted tool or its server be turned on', () => {
+    renderAt('HIPAA')
+
+    const chip = screen.getByRole('button', { name: 'lookup' })
+    expect(chip).toHaveAttribute('title', 'Unavailable at the selected security level.')
+    fireEvent.click(chip)
+    expect(chip).toHaveAttribute('aria-pressed', 'false')
+
+    const serverButton = screen.getByRole('button', { name: 'Unavailable' })
+    expect(serverButton).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.click(serverButton)
+    expect(chip).toHaveAttribute('aria-pressed', 'false')
+
+    // The exempt built-in server still toggles.
+    const canvas = screen.getByRole('button', { name: 'canvas' })
+    fireEvent.click(canvas)
+    expect(canvas).toHaveAttribute('aria-pressed', 'true')
   })
 })

@@ -124,8 +124,9 @@ litellm_gateways:
   `compliance_level`. Levels are validated like any other
   model's. An unknown level (a typo such as `SOC-2`) leaves that model
   unleveled, as it would for a static model. It does not inherit the gateway's level. The level drives the server-side compliance checks. It also drives
-  the compliance filter in the model picker: the gateway stays listed while any
-  of its models passes the filter, and models that don't pass are hidden.
+  the model picker: a gateway and all of its models stay listed at every
+  security level, and models the selected level does not permit are shown
+  disabled with "Unavailable at the selected security level." (issue #1333).
 - Removing a model from the list takes effect when the new configuration is
   loaded.
 

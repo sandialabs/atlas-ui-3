@@ -1,8 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { ChevronDown, Wrench, Shield, Key, Eye, Info } from 'lucide-react'
+import { ChevronDown, Wrench, Shield, ShieldOff, Key, Eye, Info } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
 import { useOptionalMarketplace } from '../contexts/MarketplaceContext'
-import { classificationsOf } from '../utils/complianceAccess'
+import { isSecurityLevelRestricted, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
 import { complianceDisplayName, classificationsDisplayLabel } from '../utils/complianceDisplay'
 import { useEscapeKey } from '../hooks/useEscapeKey'
 import { useLLMAuthStatus } from '../hooks/useLLMAuthStatus'
@@ -32,7 +32,9 @@ const ModelSelector = () => {
     complianceLevels,
   } = useChat()
   const marketplace = useOptionalMarketplace()
-  const isComplianceAccessible = marketplace?.isComplianceAccessible
+  // The level definitions the other pickers judge by. Without a marketplace
+  // provider (test harnesses, embeds) nothing is restricted.
+  const securityLevels = marketplace?.complianceLevels ?? complianceLevels
   // The selected level renders as its friendly label where one is configured
   // (issue #1117); filtering keeps comparing the canonical value.
   const filterLabel = complianceDisplayName(complianceLevels, complianceLevelFilter)
@@ -61,7 +63,7 @@ const ModelSelector = () => {
     setExpandedModelInfo(null)
   }
 
-  const complianceEnabled = features?.compliance_levels && !!isComplianceAccessible
+  const complianceEnabled = features?.compliance_levels && !!marketplace
   const currentEntry = models.find(m => (typeof m === 'string' ? m : m.name) === currentModel)
   const currentObj = typeof currentEntry === 'string' ? { name: currentEntry } : currentEntry
   // A gateway model key is long and opaque; show the model and its team.
@@ -69,40 +71,35 @@ const ModelSelector = () => {
   // Gateway models are chosen in their gateway's section, not the flat list.
   const listedModels = models.filter(m => typeof m === 'string' || !m.gateway)
   const complianceFiltering = complianceEnabled && !!complianceLevelFilter
-  // A gateway stays listed while any of its models passes the filter; the
-  // picker then hides the individual models that do not.
-  const visibleGateways = complianceFiltering
-    ? llmGateways.filter(g => (g.model_classifications || g.compliance_levels || [g.compliance_level])
-      .some(classifications => isComplianceAccessible(complianceLevelFilter, classifications)))
-    : llmGateways
-  const isGatewayModelVisible = complianceFiltering
-    ? model => isComplianceAccessible(complianceLevelFilter, classificationsOf(model))
-    : null
-  const visibleListedModels = complianceFiltering
-    ? listedModels.filter(m => isComplianceAccessible(
-        complianceLevelFilter, typeof m === 'string' ? undefined : classificationsOf(m)))
-    : listedModels
+  // A model the selected security level does not permit stays listed,
+  // disabled, with the reason (issue #1333): the list is the same at every
+  // level, so a model never looks removed or misconfigured. Only models the
+  // user is authorized for reach the browser in the first place.
+  // The shared rule (utils/complianceAccess), so this picker agrees with the
+  // tool and data source pickers -- including while the level definitions
+  // are still loading, when nothing is restricted yet.
+  const isRestricted = model => complianceFiltering && isSecurityLevelRestricted(
+    securityLevels, complianceLevelFilter, typeof model === 'string' ? { name: model } : model)
   // The selected model can sit outside the filter (a persisted choice, or no
-  // compliant replacement existed when the level changed). The list no longer
-  // shows it, so flag it on the button instead of leaving it looking normal.
+  // compliant replacement existed when the level changed). Flag it on the
+  // button too, instead of leaving it looking normal while the menu is shut.
   // llmconfig.yml `model_picker_order: gateways_first` puts the LiteLLM team
   // pickers above the static models.
   const gatewaysFirst = modelPickerOrder === 'gateways_first'
-  const gatewaySections = visibleGateways.map(gateway => (
+  const gatewaySections = llmGateways.map(gateway => (
     <GatewayModelPicker
       key={gateway.name}
       gateway={gateway}
       currentModel={currentModel}
       onSelect={handleModelSelect}
       user={user}
-      isModelVisible={isGatewayModelVisible}
+      isModelRestricted={complianceFiltering ? isRestricted : null}
       showCompliance={complianceEnabled}
       complianceLevels={complianceLevels}
       placement={gatewaysFirst ? 'before_models' : 'after_models'}
     />
   ))
-  const currentOutsideFilter = complianceFiltering && !!currentObj &&
-    !isComplianceAccessible(complianceLevelFilter, classificationsOf(currentObj))
+  const currentOutsideFilter = !!currentObj && isRestricted(currentObj)
   const buttonTitle = currentModel
     ? (currentOutsideFilter
       ? `Model: ${currentLabel} is outside the ${filterLabel} security level; choose a compliant model`
@@ -146,24 +143,22 @@ const ModelSelector = () => {
             {gatewaysFirst && gatewaySections}
             {listedModels.length === 0 && llmGateways.length === 0 ? (
               <div className="px-4 py-2 text-gray-400 text-sm">No models available</div>
-            ) : visibleListedModels.length === 0 && visibleGateways.length === 0 ? (
-              <div className="px-4 py-2 text-gray-400 text-sm">
-                No models match the {filterLabel} security level
-              </div>
             ) : (
-              visibleListedModels.map(m => {
+              listedModels.map(m => {
                 const model = typeof m === 'string' ? { name: m } : m
                 const modelName = model.name || m
                 const needsUserKey = model.api_key_source === 'user'
                 const hasUserKey = model.user_has_key === true || llmAuth.getModelAuth(modelName)?.authenticated === true
-                const isDisabled = needsUserKey && !hasUserKey
+                const restricted = isRestricted(m)
+                const isDisabled = restricted || (needsUserKey && !hasUserKey)
                 const isExpanded = expandedModelInfo === modelName
                 return (
                   <div key={modelName} className="border-b border-gray-700 last:border-b-0 first:rounded-t-lg last:rounded-b-lg">
                     <div className="flex items-center">
-                      {/* A model awaiting the user's API key stays focusable
-                          (aria-disabled, not `disabled`) so keyboard users can
-                          still reach its full classification list (#1055). */}
+                      {/* A model awaiting the user's API key, or disabled by
+                          the security level, stays focusable (aria-disabled,
+                          not `disabled`) so keyboard users can still reach its
+                          explanation and classification list (#1055, #1333). */}
                       <button
                         type="button"
                         onClick={() => !isDisabled && handleModelSelect(modelName)}
@@ -171,7 +166,9 @@ const ModelSelector = () => {
                           isDisabled ? 'text-gray-500 cursor-not-allowed' : 'text-gray-200 hover:bg-gray-700'
                         }`}
                         aria-disabled={isDisabled || undefined}
-                        title={isDisabled ? 'Configure your API key to use this model' : modelName}
+                        title={restricted
+                          ? SECURITY_LEVEL_UNAVAILABLE
+                          : isDisabled ? 'Configure your API key to use this model' : modelName}
                       >
                         {/* The name gets the full row width and wraps rather
                             than being crowded out; classifications sit on
@@ -183,6 +180,12 @@ const ModelSelector = () => {
                           </span>
                         </span>
                         {complianceEnabled && <ClassificationBadge resource={model} levels={complianceLevels} />}
+                        {restricted && (
+                          <span className="mt-0.5 flex items-center gap-1 text-[11px] text-gray-400" data-testid="security-level-unavailable">
+                            <ShieldOff className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
+                            {SECURITY_LEVEL_UNAVAILABLE}
+                          </span>
+                        )}
                       </button>
                       {needsUserKey && (
                         <button

@@ -64,8 +64,8 @@ function renderPanel({ tools = [], prompts = [], complianceEnabled = true } = {}
     features: { compliance_levels: complianceEnabled }
   })
   useMarketplace.mockReturnValue({
-    getComplianceFilteredTools: vi.fn(() => tools),
-    getComplianceFilteredPrompts: vi.fn(() => prompts),
+    getToolsForSecurityLevel: vi.fn(() => tools),
+    getPromptsForSecurityLevel: vi.fn(() => prompts),
     getFilteredTools: vi.fn(() => tools),
     getFilteredPrompts: vi.fn(() => prompts),
     isComplianceAccessible: vi.fn(() => true),

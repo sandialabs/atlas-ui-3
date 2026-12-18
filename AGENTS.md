@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Last updated: 2026-12-11
+Last updated: 2026-12-18
 
 This project is developed for the U.S. Department of Energy (DOE). Operational security (OPSEC) requirements apply to all project artifacts -- see the Security section for details. Note: `AGENTS.md` is an industry-standard configuration format recognized by all major AI coding agents. The filename itself is not an OPSEC violation.
 
@@ -240,6 +240,17 @@ For example, the composer no longer shows a persistent "Press Shift + Enter for 
 
 Distinguish between unnecessary interface clutter and information essential to understanding and controlling agent behavior.
 
+### Security-Level Restrictions Disable; Authorization Restrictions Hide
+
+**Security-level restrictions should disable discoverable resources rather than hide them. Authorization restrictions should prevent unauthorized discovery entirely. The interface should clearly communicate why a resource is unavailable without exposing unauthorized information.** (issue #1333)
+
+These are two different rules and must not be merged into one "is it visible" check:
+
+- **Security level (compliance level)**: a model, MCP server (with its tools and prompts) or data source the user may discover but the selected level does not permit stays listed, greyed out and unselectable, with the fixed explanation `SECURITY_LEVEL_UNAVAILABLE` ("Unavailable at the selected security level.") from `frontend/src/utils/complianceAccess.js`. Use that constant and `isSecurityLevelRestricted`; do not write a second wording or a second rule. Resource lists stay the same when the level changes; only availability changes. A selection that becomes incompatible is deselected and the user is told (`utils/securityLevelNotice.js`).
+- **Authorization (`groups`, per-user ACLs)**: a resource the user is not authorized for is filtered out on the server and never reaches the browser -- no row, no name, no description, no classification. Never return such a resource "disabled" and never explain its absence in a way that reveals it exists.
+- **Other availability problems** (missing API key, server waiting on sign-in, server unreachable) keep their own wording so a user can tell them from a security-level restriction.
+- **The server is the boundary.** Disabling a control in the UI enforces nothing. Every turn is checked server-side (`application/chat/policies/classification_policy.py`, the RAG services, the authorization filters), independently of what the client displays or sends. `atlas/tests/test_security_level_restricted_discovery.py` pins both halves: restricted-but-authorized resources are listed with their classifications, unauthorized ones are absent, and a crafted turn is refused.
+
 ## Configuration
 
 ### Config Files
@@ -313,6 +324,8 @@ Example configs in `atlas/config/mcp-example-configs/`.
 ## Compliance Levels
 
 Definitions in `atlas/config/compliance-levels.json` with user overrides in `config/compliance-levels.json`. `core/compliance.py` loads and normalizes aliases. Models, MCP servers and RAG sources declare `allowed_data_classifications` (legacy `compliance_level` = one-element list); the active conversation level must be a member (`ComplianceLevelManager.classification_permits`), undeclared fails closed, and `allowed_with` no longer widens access (#1032). `application/chat/policies/classification_policy.py` checks the whole turn server-side before it runs; the frontend mirror is `utils/complianceAccess.js`. A saved conversation records the level it was created under (`metadata.data_classification`, server-managed, immutable) and can only be restored or continued at that same level; `domain/conversation_classification.py` holds the rule, enforced on every turn, restore, REST fetch and steer, and legacy conversations without a record fail closed while levels are enforced (#1042).
+
+The pickers show a resource the selected level does not permit as disabled, not hidden (see "Security-Level Restrictions Disable; Authorization Restrictions Hide"); the web UI therefore requests `/api/config` without a `compliance_level`, so it receives every resource the user is authorized for.
 
 When enabled: `/api/config` includes model/server `compliance_level` and effective `allowed_data_classifications`, `domain/rag_mcp_service` and `domain/unified_rag_service` filter with `ComplianceLevelManager.classification_permits(level, declared_classifications(resource))`, validated on load for LLM models, gateways, MCP servers, and RAG sources.
 

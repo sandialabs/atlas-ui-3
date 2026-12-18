@@ -1,6 +1,6 @@
 # Compliance and Data Security
 
-Last updated: 2026-12-01
+Last updated: 2026-12-18
 
 The compliance system is designed to prevent the unintentional mixing of data from different security environments. This is essential for organizations that handle sensitive information.
 
@@ -233,20 +233,26 @@ If no `compliance-levels.json` can be loaded, the UI has no levels to offer and 
 
 ## What the Selector Does in the UI
 
-Choosing a level applies the same rule everywhere -- the tools and prompts panels, the persona picker, the data sources panel and the model picker: a resource is shown only when the selected level is one of its allowed data classifications. A resource with none is hidden while a level is selected. With "All Levels", nothing is filtered. Personas declare `allowed_data_classifications` (the legacy `compliance_level` is read as a one-element list) and must match the selected level; see [Preconfigured personas](./personas.md). The built-in `atlas` tools are exempt, as above: the tools panel badges their server "All classifications".
+Choosing a level applies the same rule everywhere -- the tools and prompts panels, the chat-bar tools menu, the data sources panel and the model picker: a resource is usable only when the selected level is one of its allowed data classifications. A resource with none is unusable while a level is selected. With "All Levels", nothing is restricted.
+
+**Restricted resources are disabled, not hidden (issue #1333).** A model, MCP server (with its tools and prompts) or data source that the selected level does not permit stays in its list, greyed out, and cannot be selected or turned on. Each one carries the same explanation, as a tooltip and as visible text: *"Unavailable at the selected security level."* The lists are therefore the same at every level, so a user can tell a resource the level restricts from one that was removed or is misconfigured, and can see which level to choose to use it. Other availability problems keep their own wording (a model waiting on the user's API key says so; a server waiting on sign-in shows its connect control), so they are not confused with a level restriction. A selection that is still on when its resource becomes restricted can be turned off from the disabled row.
+
+This applies only to resources the user is **authorized to discover**. Group-based authorization (`groups` on a model, MCP server or RAG source) is a different rule with a different result: a resource the user is not authorized for is never sent to the browser, so it does not appear at all, enabled or disabled, and none of its metadata (name, description, classifications) is exposed. Disabling in the UI is also not the boundary: the server refuses any turn that names a restricted model, tool server or data source (see Server-Side Enforcement), whatever the client shows or sends.
+
+The persona picker still lists only the personas the selected level permits. Personas declare `allowed_data_classifications` (the legacy `compliance_level` is read as a one-element list) and must match the selected level; see [Preconfigured personas](./personas.md). The built-in `atlas` tools are exempt, as above: the tools panel badges their server "All classifications".
 
 In `/api/config`, the `atlas` server entry reports `all_data_classifications: true`. When levels are defined, `allowed_data_classifications` also lists every configured level, so a client that filters on that list keeps the server at any level. `all_data_classifications` takes precedence over the list: when it is `true`, treat the server as permitted at every level even if `allowed_data_classifications` is `null`, which is what the entry carries when compliance levels are off, none are defined, or they could not be loaded.
 
-Migration note for API clients (#1261): the entry used to carry `compliance_level: "Public"`, and it now carries `compliance_level: null`. A client that filtered on that field showed the server only at `Public`. Such a client should check `all_data_classifications` or `allowed_data_classifications` instead. The web UI never filtered this server out. In the data sources panel, a source whose RAG server is not approved for the level is shown disabled, because the server will not query it.
+Migration note for API clients (#1261): the entry used to carry `compliance_level: "Public"`, and it now carries `compliance_level: null`. A client that filtered on that field showed the server only at `Public`. Such a client should check `all_data_classifications` or `allowed_data_classifications` instead. The web UI never filtered this server out.
 
 Selections follow the same rule, so what is sent is always what the panels show:
 
-- Tool, prompt and data source selections the level excludes are deselected, and a selection the UI cannot place yet (while the configuration is still loading) is held back from the message rather than sent unchecked -- on a level switch, when the page loads with a saved level, and when a workspace is restored. Selections the level allows are kept.
+- Tool, prompt and data source selections the level excludes are deselected, and a notice says how many were deselected and that they are unavailable at that level (for example *"Deselected 2 tools and 1 data source: unavailable at the Internal security level."*). The resources themselves stay listed, disabled. A selection the UI cannot place yet (while the configuration is still loading) is held back from the message rather than sent unchecked -- on a level switch, when the page loads with a saved level, and when a workspace is restored. Selections the level allows are kept.
 - An active persona or MCP prompt the level excludes is cleared.
-- If the selected model is not approved for the level, the UI switches to the first approved model and says so. If no allowed model exists, the model button is highlighted with a warning, the model picker explains that no models match, and sending is refused until you pick an allowed model or change the level.
+- If the selected model is not approved for the level, the UI switches to the first approved model and says which model became unavailable and which one replaced it. If no allowed model exists, the model button is highlighted with a warning, every model in the picker is shown disabled, and sending is refused until you pick an allowed model or change the level.
 - A saved level that the deployment no longer defines is dropped, rather than silently hiding everything. If the level definitions cannot be loaded at all, the selector stays visible with the saved level so it can still be cleared.
 
 These rules apply both when you change the level and when the page loads with a saved level.
 
-The server re-checks every turn (see Server-Side Enforcement), so this filtering is a convenience, not the boundary.
+The server re-checks every turn (see Server-Side Enforcement), so what the UI disables is a convenience, not the boundary.
 

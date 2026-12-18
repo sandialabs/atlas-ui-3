@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect, useRef } from 'react'
 import { useChat } from './ChatContext'
-import { isComplianceAccessible as isComplianceAccessibleFor, classificationsOf } from '../utils/complianceAccess'
+import { isComplianceAccessible as isComplianceAccessibleFor, isSecurityLevelRestricted } from '../utils/complianceAccess'
 import { ATLAS_SERVER } from '../constants/atlasTools'
 
 const MarketplaceContext = createContext()
@@ -169,22 +169,22 @@ export const MarketplaceProvider = ({ children }) => {
   const isComplianceAccessible = (userLevel, resourceLevel) =>
     isComplianceAccessibleFor(complianceLevels, userLevel, resourceLevel)
 
-  const getComplianceFilteredTools = (complianceLevel) => {
-    if (!complianceLevel) return getFilteredTools()
-    return getFilteredTools().filter(tool => {
-      // STRICT MODE: When compliance filter is active, only show resources with matching compliance levels.
-      // The built-in server is exempt (see COMPLIANCE_EXEMPT in utils/complianceAccess).
-      return tool.server === ATLAS_SERVER || isComplianceAccessible(complianceLevel, classificationsOf(tool))
-    })
-  }
-  
-  const getComplianceFilteredPrompts = (complianceLevel) => {
-    if (!complianceLevel) return getFilteredPrompts()
-    return getFilteredPrompts().filter(prompt => {
-      // STRICT MODE: When compliance filter is active, only show resources with matching compliance levels
-      return prompt.server === ATLAS_SERVER || isComplianceAccessible(complianceLevel, classificationsOf(prompt))
-    })
-  }
+  // A discoverable server the selected security level does not permit stays
+  // listed, marked `securityLevelRestricted`, so the panels can show it
+  // disabled instead of dropping it (issue #1333). The built-in server is
+  // exempt (see COMPLIANCE_EXEMPT in utils/complianceAccess). Only servers
+  // the user is authorized for are ever in `tools`/`prompts`.
+  const markSecurityLevel = (entries, complianceLevel) => entries.map(entry => ({
+    ...entry,
+    securityLevelRestricted: entry.server !== ATLAS_SERVER &&
+      isSecurityLevelRestricted(complianceLevels, complianceLevel, entry)
+  }))
+
+  const getToolsForSecurityLevel = (complianceLevel) =>
+    markSecurityLevel(getFilteredTools(), complianceLevel)
+
+  const getPromptsForSecurityLevel = (complianceLevel) =>
+    markSecurityLevel(getFilteredPrompts(), complianceLevel)
 
   const value = {
     selectedServers,
@@ -194,8 +194,8 @@ export const MarketplaceProvider = ({ children }) => {
     deselectAllServers,
     getFilteredTools,
     getFilteredPrompts,
-    getComplianceFilteredTools,
-    getComplianceFilteredPrompts,
+    getToolsForSecurityLevel,
+    getPromptsForSecurityLevel,
     complianceLevels,
     complianceMode,
     isComplianceAccessible

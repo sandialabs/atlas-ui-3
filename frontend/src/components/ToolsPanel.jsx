@@ -1,9 +1,9 @@
-import { X, Trash2, Search, Plus, Wrench, Shield, Info, Check, Circle, ChevronDown, ChevronRight, Sparkles, Save, Server, User, Mail, Key, ShieldCheck, Loader2 } from 'lucide-react'
+import { X, Trash2, Search, Plus, Wrench, Shield, Info, Check, Circle, ChevronDown, ChevronRight, Sparkles, Save, Server, User, Mail, Key, ShieldCheck, ShieldOff, Loader2 } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { memo, useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useMarketplace } from '../contexts/MarketplaceContext'
-import { classificationsOf } from '../utils/complianceAccess'
+import { isSecurityLevelRestricted, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
 import { classificationsDisplayLabel, permitsAllClassifications } from '../utils/complianceDisplay'
 import UnsavedChangesDialog from './UnsavedChangesDialog'
 import TokenInputModal from './TokenInputModal'
@@ -24,8 +24,12 @@ import { FOCUS_RING } from '../utils/focusRing'
 // one was on, so the state is also a check mark (an empty ring when off) and
 // aria-pressed, and the hover no longer previews the "on" colour -- that made
 // an off chip look selected under the pointer.
-const selectionChipClass = (selected) => `inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded text-gray-50 transition-colors ${FOCUS_RING} ${
-  selected ? 'bg-green-700 hover:bg-green-800 text-white' : 'bg-gray-600 hover:bg-gray-700 text-gray-50'
+// `blocked`: the selected security level disables the item (issue #1333). It
+// stays focusable (aria-disabled) so the explanation in its title is reachable.
+const selectionChipClass = (selected, blocked = false) => `inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded transition-colors ${FOCUS_RING} ${
+  blocked
+    ? 'bg-gray-600 text-gray-400 opacity-50 cursor-not-allowed'
+    : selected ? 'bg-green-700 hover:bg-green-800 text-white' : 'bg-gray-600 hover:bg-gray-700 text-gray-50'
 }`
 
 const SelectionMark = ({ selected }) => (selected
@@ -180,7 +184,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     currentModel,
     models
   } = useChat()
-  const { getComplianceFilteredTools, getComplianceFilteredPrompts, getFilteredTools, getFilteredPrompts, isComplianceAccessible, complianceLevels } = useMarketplace()
+  const { getToolsForSecurityLevel, getPromptsForSecurityLevel, getFilteredTools, getFilteredPrompts, complianceLevels } = useMarketplace()
   
   // Local state for pending changes
   const [pendingSelectedTools, setPendingSelectedTools] = useState(new Set())
@@ -563,10 +567,12 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     }
   }
   
-  // Use compliance-filtered tools and prompts if feature is enabled, otherwise use marketplace filtered
+  // With compliance levels on, every installed server stays listed; the ones
+  // the selected security level does not permit come back marked
+  // `securityLevelRestricted` and are shown disabled (issue #1333).
   const complianceEnabled = features?.compliance_levels
-  const tools = complianceEnabled ? getComplianceFilteredTools(complianceLevelFilter) : getFilteredTools()
-  const prompts = complianceEnabled ? getComplianceFilteredPrompts(complianceLevelFilter) : getFilteredPrompts()
+  const tools = complianceEnabled ? getToolsForSecurityLevel(complianceLevelFilter) : getFilteredTools()
+  const prompts = complianceEnabled ? getPromptsForSecurityLevel(complianceLevelFilter) : getFilteredPrompts()
 
   // The built-in search tool is on because the user selected data sources
   // (issue #1102). The server offers it for the very same reason, so the chip
@@ -647,6 +653,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           allowed_data_classifications: toolServer.allowed_data_classifications,
           all_data_classifications: toolServer.all_data_classifications,
           auth_type: toolServer.auth_type,
+          securityLevelRestricted: !!toolServer.securityLevelRestricted,
           tools: toolServer.tools || [],
           tools_detailed: toolServer.tools_detailed || [],
           tool_count: toolServer.tool_count || 0,
@@ -671,6 +678,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
           compliance_level: promptServer.compliance_level,
           allowed_data_classifications: promptServer.allowed_data_classifications,
           auth_type: promptServer.auth_type,
+          securityLevelRestricted: !!promptServer.securityLevelRestricted,
           tools: [],
           tools_detailed: [],
           tool_count: 0,
@@ -706,22 +714,17 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     // connected, a server with genuinely no tools has nothing to offer and no
     // action left to take.
     //
-    // A compliance filter still applies, but per row rather than by dropping
-    // the whole synthesis: the auth status reports each server's
-    // compliance_level, so these rows are judged by the same strict rule as
-    // the discovered ones. Skipping them all put the bootstrap deadlock back
-    // behind a persisted UI preference.
-    const complianceFilterActive = complianceEnabled && !!complianceLevelFilter
+    // The selected security level applies per row: the auth status reports
+    // each server's classifications, so these rows are judged by the same
+    // strict rule as the discovered ones and, like them, are shown disabled
+    // rather than dropped (issue #1333). The status endpoint lists only
+    // servers the user is authorized for.
     Object.values(authStatus || {}).forEach(status => {
       const name = status?.server_name
       if (!name || allServers[name]) return
       if (!status.auth_required || status.authenticated) return
-      if (
-        complianceFilterActive &&
-        !isComplianceAccessible(complianceLevelFilter, classificationsOf(status))
-      ) {
-        return
-      }
+      const securityLevelRestricted = !!complianceEnabled &&
+        isSecurityLevelRestricted(complianceLevels, complianceLevelFilter, status)
       allServers[name] = {
         server: name,
         description: status.description || '',
@@ -732,6 +735,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
         compliance_level: status.compliance_level ?? null,
         allowed_data_classifications: status.allowed_data_classifications ?? null,
         auth_type: status.auth_type,
+        securityLevelRestricted,
         tools: [],
         tools_detailed: [],
         tool_count: 0,
@@ -741,7 +745,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     })
 
     return sortAtlasFirst(Object.values(allServers))
-  }, [tools, prompts, authStatus, complianceEnabled, complianceLevelFilter, isComplianceAccessible])
+  }, [tools, prompts, authStatus, complianceEnabled, complianceLevelFilter, complianceLevels])
 
   // Filter servers based on search term
   const filteredServers = serverList.filter(server => {
@@ -806,7 +810,8 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     if (!server) return
 
     const { toolKeys, promptKeys } = getServerKeys(server)
-    const currentlySelected = isServerSelected(serverName)
+    // A server the security level disables can only be turned off.
+    const currentlySelected = isServerSelected(serverName) || server.securityLevelRestricted
 
     if (currentlySelected) {
       const toolsToRemove = toolKeys.filter(k => selectedTools.has(k))
@@ -1044,9 +1049,18 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                     const promptCount = server.prompts.length
                     const totalItems = toolCount + promptCount
                     const authState = connectState(server, getServerAuth(server.server))
+                    const restricted = !!server.securityLevelRestricted
+                    const restrictedHasSelection = restricted && (
+                      server.tools.some(t => selectedTools.has(`${server.server}_${t}`))
+                      || server.prompts.some(p => selectedPrompts.has(`${server.server}_${p.name}`))
+                    )
                     
                     return (
-                      <div key={server.server} className="bg-gray-700 rounded-lg overflow-hidden">
+                      <div
+                        key={server.server}
+                        className="bg-gray-700 rounded-lg overflow-hidden"
+                        data-security-level-restricted={restricted || undefined}
+                      >
                         {/* Main Server Row */}
                         <div className="p-2 flex items-start gap-2">
                           {/* Collapse/Expand Button */}
@@ -1073,7 +1087,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                           {/* Server Content */}
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-2 mb-1">
-                              <h3 className="text-gray-50 font-medium text-base capitalize truncate">
+                              <h3 className={`font-medium text-base capitalize truncate ${restricted ? 'text-gray-400' : 'text-gray-50'}`}>
                                 {server.server}
                               </h3>
                               <span className="text-xs text-gray-400 flex-shrink-0">
@@ -1148,6 +1162,18 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                               })()}
                             </div>
                             
+                            {/* Disabled by the selected security level, not
+                                missing or broken: say which (issue #1333). */}
+                            {restricted && (
+                              <p
+                                className="flex items-center gap-1 text-xs atlas-fg-warning mb-1"
+                                data-testid="security-level-unavailable"
+                              >
+                                <ShieldOff className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
+                                {SECURITY_LEVEL_UNAVAILABLE}
+                              </p>
+                            )}
+
                             {/* Short description - always shown (compact) */}
                             {server.short_description && (
                               <p className="text-xs text-gray-400 mb-1 line-clamp-1">
@@ -1257,6 +1283,9 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                     const autoEnabled = toolKey === SEARCH_TOOL_KEY && searchAutoEnabled
                                     const isSelected = selectedTools.has(toolKey) || autoEnabled
                                     const explicit = isSearchSelected(selectedTools)
+                                    // Cannot be turned on; one still on can
+                                    // only be turned off.
+                                    const blocked = restricted && !isSelected
                                     const isToolExpanded = expandedTools.has(toolKey)
                                     // Find detailed tool info
                                     const toolDetail = server.tools_detailed?.find(t => t.name === tool)
@@ -1279,11 +1308,14 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
             // search tool, a click toggles the user's *own* tick -- the tool
             // stays on because the sources imply it, but the selection is
             // theirs to make and to undo.
-                                            toggleTool(toolKey)
+                                            if (!blocked) toggleTool(toolKey)
                                             }}
                                             aria-pressed={isSelected}
-                                            className={selectionChipClass(isSelected)}
-                                            title={autoEnabled
+                                            aria-disabled={restricted || undefined}
+                                            className={selectionChipClass(isSelected, blocked)}
+                                            title={restricted
+                                              ? SECURITY_LEVEL_UNAVAILABLE
+                                              : autoEnabled
                                               ? (explicit
                                                 ? SEARCH_EXPLICIT_REMOVE_TITLE
                                                 : SEARCH_AUTO_ENABLED_SELECT_TITLE)
@@ -1352,6 +1384,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                   {server.prompts.map(prompt => {
                                     const promptKey = `${server.server}_${prompt.name}`
                                     const isSelected = selectedPrompts.has(promptKey)
+                                    const blocked = restricted && !isSelected
                                     const isPromptExpanded = expandedPrompts.has(promptKey)
 
                                     return (
@@ -1359,10 +1392,13 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                                         <div className="flex items-center gap-1">
                                           <button
                                             type="button"
-                                            onClick={() => togglePrompt(promptKey)}
+                                            onClick={() => { if (!blocked) togglePrompt(promptKey) }}
                                             aria-pressed={isSelected}
-                                            className={selectionChipClass(isSelected)}
-                                            title={`Click to ${isSelected ? 'disable' : 'enable'} ${prompt.name}`}
+                                            aria-disabled={restricted || undefined}
+                                            className={selectionChipClass(isSelected, blocked)}
+                                            title={restricted
+                                              ? SECURITY_LEVEL_UNAVAILABLE
+                                              : `Click to ${isSelected ? 'disable' : 'enable'} ${prompt.name}`}
                                           >
                                             <SelectionMark selected={isSelected} />
                                             {prompt.name}
@@ -1408,20 +1444,30 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
                           
                           {/* Action Buttons */}
                           <div className="flex flex-col items-end gap-1 flex-shrink-0">
-                            {/* Enable All Button */}
+                            {/* Enable All Button. Disabled by the security
+                                level it can only turn off what is still on. */}
                             <button
                               type="button"
-                              onClick={() => toggleServerItems(server.server)}
+                              onClick={() => { if (!restricted || restrictedHasSelection) toggleServerItems(server.server) }}
+                              aria-disabled={(restricted && !restrictedHasSelection) || undefined}
                               className={`px-3 py-1.5 rounded text-xs font-medium transition-colors ${FOCUS_RING} ${
-                                isServerAllSelected(server.server)
-                                  ? 'bg-green-700 hover:bg-green-800 text-white'
-                                  : 'bg-gray-600 hover:bg-gray-700 text-gray-50'
+                                restricted && !restrictedHasSelection
+                                  ? 'bg-gray-600 text-gray-400 opacity-50 cursor-not-allowed'
+                                  : isServerAllSelected(server.server)
+                                    ? 'bg-green-700 hover:bg-green-800 text-white'
+                                    : 'bg-gray-600 hover:bg-gray-700 text-gray-50'
                               }`}
-                              title={isServerAllSelected(server.server)
-                                ? `Everything from ${server.server} is on. Click to turn it all off`
-                                : `Turn on every tool and prompt from ${server.server}`}
+                              title={restricted
+                                ? (restrictedHasSelection
+                                  ? `${SECURITY_LEVEL_UNAVAILABLE} Click to turn off everything from ${server.server}`
+                                  : SECURITY_LEVEL_UNAVAILABLE)
+                                : isServerAllSelected(server.server)
+                                  ? `Everything from ${server.server} is on. Click to turn it all off`
+                                  : `Turn on every tool and prompt from ${server.server}`}
                             >
-                              {isServerAllSelected(server.server) ? 'All On' : 'Enable All'}
+                              {restricted
+                                ? (restrictedHasSelection ? 'Turn Off' : 'Unavailable')
+                                : isServerAllSelected(server.server) ? 'All On' : 'Enable All'}
                             </button>
                           </div>
                         </div>
