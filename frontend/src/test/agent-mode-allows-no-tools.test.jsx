@@ -206,7 +206,7 @@ describe('auto-approve is announced when the socket connects', () => {
     h.connected = true
     h.settingsLoaded = true
     h.autoApprove = true
-    h.latest = { autoApproveTools: false }
+    h.latest = { autoApproveTools: false, autoApproveToolNames: [] }
     renderChat()
     await waitFor(() => {
       const announces = h.sendMessage.mock.calls.filter(
@@ -214,6 +214,21 @@ describe('auto-approve is announced when the socket connects', () => {
       )
       expect(announces[0][0]).toEqual({ type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: [] })
     })
+  })
+
+  it('leaves the Always allow list out when this device never chose (#1310)', async () => {
+    // A second browser or cleared storage: no list stored here. Sending []
+    // would revoke the list another device set on every live run.
+    h.connected = true
+    h.settingsLoaded = true
+    h.toolNames = null
+    const { result } = renderChat()
+    await waitFor(() => {
+      expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: false })
+    })
+    act(() => { result.current.sendChatMessage('do a task') })
+    const payload = h.sendMessage.mock.calls.find((call) => call[0]?.type === 'chat')[0]
+    expect(payload).not.toHaveProperty('auto_approve_tool_names')
   })
 
   it('forwards a change another tab made on this socket', async () => {

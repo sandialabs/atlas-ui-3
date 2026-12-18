@@ -13,7 +13,7 @@ const DEFAULTS = {
   llmTemperature: 0.7,
   maxIterations: 10,
   autoApproveTools: false,
-  autoApproveToolNames: [],
+  autoApproveToolNames: null,
   debugMode: false,
   compactMessages: true,
   reduceHelpText: false,

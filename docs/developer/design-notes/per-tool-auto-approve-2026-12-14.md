@@ -31,12 +31,21 @@ input to the same decision the switch already feeds, not a new path:
   from another.
 - **Absent means unchanged.** A frame or command without the field leaves the
   stored list alone, so an older client or replica cannot clear choices a newer
-  one made. An empty list is an explicit revoke.
-- **Validated at every boundary.** `atlas/domain/tool_auto_approval.py` keeps
-  only non-empty strings up to 256 characters and refuses a list longer than
-  500 outright, rather than keeping an arbitrary prefix. The websocket handler,
-  the service (for direct callers), and the run-control owner (the command
-  crossed a process boundary) each normalize what they receive.
+  one made. An empty list is an explicit revoke. The browser stores the list
+  per device and leaves the field out until that device holds a choice
+  (`autoApproveToolNames` is `null` by default), so a second browser or
+  cleared storage cannot revoke the list another device set.
+- **One validation rule, applied at every boundary.** A tool name is a
+  non-empty string of at most 256 characters with no control characters (C0,
+  DEL, C1). A list keeps only tool names, de-duplicated, and if more than 500
+  remain it is refused whole (empty) rather than cut to an arbitrary prefix.
+  `normalize_tool_allowlist` in `atlas/domain/tool_auto_approval.py` and
+  `alwaysAllowedTools` in `frontend/src/utils/toolApproval.js` implement the
+  same rule, so the browser never shows or answers a list the server would
+  refuse. The websocket handler, the service (for direct callers), and the
+  run-control owner (the command crossed a process boundary) each normalize
+  what they receive. The browser's duplicate-send key is the JSON of the
+  publication, so no tool name can make two different lists share a key.
 - **Exact names.** The match is on the name the approval request carries
   (`server_tool`). A deprecated alias of an allowed tool, or a same-named tool
   from another server, does not match and still asks. Failing toward a prompt

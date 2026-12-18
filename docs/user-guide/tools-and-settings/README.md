@@ -296,6 +296,9 @@ that write, delete or send stay behind the prompt.
 - **General → Auto-Approve Tool Calls** lists your always allowed tools once
   you have one. **Remove** stops allowing a tool and **Remove all** clears the
   list. **Reset** in General clears it too.
+- The list is saved in this browser. Opening the app in another browser, where
+  you have not used **Always allow**, leaves your choices from this one in
+  place; that browser asks as usual until you choose there.
 
 ## Model capability icons
 

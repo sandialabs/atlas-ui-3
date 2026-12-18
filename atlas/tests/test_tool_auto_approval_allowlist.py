@@ -26,6 +26,7 @@ from atlas.domain.tool_auto_approval import (
     TOOL_NAMES_FIELD,
     allowlist_covers,
     allowlist_from_frame,
+    is_tool_name,
     normalize_tool_allowlist,
 )
 
@@ -119,6 +120,22 @@ def test_list_keeps_only_plausible_tool_names():
 def test_oversized_list_is_refused_whole():
     too_many = [f"tool_{i}" for i in range(MAX_ALWAYS_ALLOWED_TOOLS + 1)]
     assert normalize_tool_allowlist(too_many) == frozenset()
+
+
+def test_list_counts_the_cap_after_cleaning():
+    # The browser's alwaysAllowedTools uses the same rule: clean, de-duplicate,
+    # then refuse the whole list only if more than the cap remain.
+    at_cap = [f"tool_{i}" for i in range(MAX_ALWAYS_ALLOWED_TOOLS)]
+    padded = at_cap + ["tool_0", "", None, "bad\nname"]
+    assert len(normalize_tool_allowlist(padded)) == MAX_ALWAYS_ALLOWED_TOOLS
+
+
+def test_control_characters_are_not_tool_names():
+    for bad in ("a\nb", "a\x00", "tab\tname", "del\x7f", "c1\x85"):
+        assert is_tool_name(bad) is False
+    assert normalize_tool_allowlist(["a\nb", ALLOWED]) == frozenset({ALLOWED})
+    assert is_tool_name(ALLOWED) is True
+    assert is_tool_name("caf\u00e9_lookup") is True
 
 
 def test_cover_is_an_exact_name_match():

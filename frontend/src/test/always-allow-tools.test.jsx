@@ -19,6 +19,7 @@ import {
   approvalReason,
   autoApprovePublication,
   autoApprovePublicationKey,
+  autoApproveToolNamesField,
   alwaysAllowRefusal,
   canOfferAlwaysAllow,
   clientMayAutoApprove,
@@ -138,6 +139,44 @@ describe('Always allow rules', () => {
     expect(autoApprovePublicationKey(a)).not.toBe(
       autoApprovePublicationKey(autoApprovePublication({ autoApproveTools: true, autoApproveToolNames: ['a', 'b'] }))
     )
+  })
+
+  it('says nothing about the list when this device holds no choice', () => {
+    const unset = autoApprovePublication({ autoApproveTools: false })
+    expect(unset).toEqual({ enabled: false, tool_names: null })
+    expect(autoApproveToolNamesField(unset)).toEqual({})
+    // An empty list is a choice (the last entry was removed) and is sent.
+    const cleared = autoApprovePublication({ autoApproveTools: false, autoApproveToolNames: [] })
+    expect(autoApproveToolNamesField(cleared)).toEqual({ auto_approve_tool_names: [] })
+    expect(autoApprovePublicationKey(unset)).not.toBe(autoApprovePublicationKey(cleared))
+  })
+
+  it('refuses control characters in a tool name, so no name can blur two lists', () => {
+    expect(alwaysAllowRefusal({}, 'a\nb')).toBe('invalid')
+    expect(alwaysAllowRefusal({}, 'a\u0085b')).toBe('invalid')
+    expect(alwaysAllowedTools({ autoApproveToolNames: ['a\nb', 'a\u0000', 'ok'] })).toEqual(['ok'])
+    expect(canOfferAlwaysAllow({ ...pending, tool_name: 'docs\tsearch' }, {})).toBe(false)
+  })
+
+  it('keys a publication so different lists never share a key', () => {
+    // Even lists a caller builds by hand, bypassing the name check.
+    const joined = autoApprovePublicationKey({ enabled: false, tool_names: ['a\nb'] })
+    const split = autoApprovePublicationKey({ enabled: false, tool_names: ['a', 'b'] })
+    expect(joined).not.toBe(split)
+  })
+
+  it('treats a list over the cap as empty, as the server does', () => {
+    const over = { autoApproveToolNames: Array.from({ length: MAX_ALWAYS_ALLOWED_TOOLS + 1 }, (_, i) => `t${i}`) }
+    expect(alwaysAllowedTools(over)).toEqual([])
+    expect(toolAlwaysAllowed(over, 't0')).toBe(false)
+    expect(clientMayAutoApprove({ ...pending, tool_name: 't0' }, over)).toBe(false)
+    // Counted after cleaning: duplicates and junk do not push a list over.
+    const padded = {
+      autoApproveToolNames: [
+        ...Array.from({ length: MAX_ALWAYS_ALLOWED_TOOLS }, (_, i) => `t${i}`), 't0', '', 'bad\nname',
+      ],
+    }
+    expect(alwaysAllowedTools(padded)).toHaveLength(MAX_ALWAYS_ALLOWED_TOOLS)
   })
 
   it('explains why an always-allowed tool still asks', () => {

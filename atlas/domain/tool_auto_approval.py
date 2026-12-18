@@ -14,6 +14,7 @@ approval request, so a deprecated alias of an allowed tool still asks.
 
 from __future__ import annotations
 
+import re
 from typing import Any, FrozenSet, Iterable, Optional
 
 # Wire field on chat frames and the ``auto_approve_tools`` control frame.
@@ -27,6 +28,10 @@ MAX_TOOL_NAME_LENGTH = 256
 
 EMPTY: FrozenSet[str] = frozenset()
 
+# Control characters never belong in a tool name. A name holding one could
+# also be confused with list framing in logs or keys.
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
 # Which of the user's choices let the server skip the gate, for logs, span
 # attributes and metrics: the all-tools switch, or this tool on the list.
 # The switch wins when both cover a call, since it would have answered alone.
@@ -34,26 +39,37 @@ AUTO_APPROVED_BY_SWITCH = "switch"
 AUTO_APPROVED_BY_TOOL = "always_allow"
 
 
+def is_tool_name(value: Any) -> bool:
+    """A string a tool could be named: non-empty, within the length bound,
+    and free of control characters (C0, DEL and C1). Same test as
+    ``isToolName`` in the browser."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= MAX_TOOL_NAME_LENGTH
+        and not _CONTROL_CHARACTER.search(value)
+    )
+
+
 def normalize_tool_allowlist(value: Any) -> Optional[FrozenSet[str]]:
     """The always-allowed tool names a frame carries, or None if it says nothing.
 
     None means the field was absent or not a list, so the caller keeps what it
-    had: an older client that never sends the field must not clear a list a
-    newer tab set. A list keeps only non-empty strings within the length
-    bound; a list longer than the cap is refused whole (empty), rather than
-    silently keeping an arbitrary prefix of what the user chose.
+    had: an older client, or a device where the user never made a choice,
+    must not clear a list another device set. A list keeps only tool names
+    (``is_tool_name``), de-duplicated; if more than the cap remain, the list
+    is refused whole (empty), rather than silently keeping an arbitrary
+    prefix of what the user chose. The browser applies the same rule
+    (``alwaysAllowedTools`` in ``frontend/src/utils/toolApproval.js``), so
+    both sides agree on what a stored list means.
     """
     # A list on the wire; a set from an internal caller that already holds a
     # normalized value.
     if not isinstance(value, (list, tuple, set, frozenset)):
         return None
-    if len(value) > MAX_ALWAYS_ALLOWED_TOOLS:
+    names = frozenset(name for name in value if is_tool_name(name))
+    if len(names) > MAX_ALWAYS_ALLOWED_TOOLS:
         return EMPTY
-    return frozenset(
-        name
-        for name in value
-        if isinstance(name, str) and 0 < len(name) <= MAX_TOOL_NAME_LENGTH
-    )
+    return names
 
 
 def allowlist_from_frame(frame: Any) -> Optional[FrozenSet[str]]:

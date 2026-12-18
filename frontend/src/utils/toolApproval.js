@@ -14,8 +14,9 @@ export const resolveAutoApproved = (message, settings) => {
 // Per-tool "Always allow" (#1310). The user can stop being asked about one
 // tool while the switch stays off, so a read-only lookup runs unattended and
 // a tool that writes or sends still asks. The list is the exact names the
-// approval request carries (`server_tool`). Same bounds as the server, which
-// validates the list again: these only keep the stored value sane.
+// approval request carries (`server_tool`). The same rule as the server's
+// normalize_tool_allowlist (atlas/domain/tool_auto_approval.py), which
+// validates the list again, so both sides agree on what a stored list means.
 export const MAX_ALWAYS_ALLOWED_TOOLS = 500
 
 // Where the switch and the Always allowed tools list live, named the same way
@@ -23,14 +24,33 @@ export const MAX_ALWAYS_ALLOWED_TOOLS = 500
 export const AUTO_APPROVE_SETTINGS_LOCATION = 'Tools and Settings > General'
 const MAX_TOOL_NAME_LENGTH = 256
 
-const isToolName = (name) => typeof name === 'string' && name.length > 0 && name.length <= MAX_TOOL_NAME_LENGTH
+// C0, DEL and C1 control characters never belong in a tool name.
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/
 
-// The stored list, cleaned: strings only, no duplicates, sorted, so two tabs
-// holding the same choices publish the same frame.
+// A string a tool could be named. Same test as is_tool_name on the server.
+export const isToolName = (name) => (
+  typeof name === 'string' &&
+  name.length > 0 &&
+  name.length <= MAX_TOOL_NAME_LENGTH &&
+  !CONTROL_CHARACTER.test(name)
+)
+
+// Whether this device holds an Always allow choice at all. A device where
+// the user never chose (a second browser, cleared storage) has none, and
+// says nothing about the list, so it cannot revoke choices made elsewhere.
+// An empty list is a choice: the user removed the last entry.
+export const hasAlwaysAllowChoice = (settings) => Array.isArray(settings?.autoApproveToolNames)
+
+// The stored list, cleaned: tool names only, no duplicates, sorted, so two
+// tabs holding the same choices publish the same frame. More than the cap
+// after cleaning means nothing is allowed, as on the server: a list the
+// server would refuse whole must not still answer prompts here.
 export const alwaysAllowedTools = (settings) => {
   const raw = settings?.autoApproveToolNames
   if (!Array.isArray(raw)) return []
-  return Array.from(new Set(raw.filter(isToolName))).sort()
+  const names = Array.from(new Set(raw.filter(isToolName))).sort()
+  return names.length > MAX_ALWAYS_ALLOWED_TOOLS ? [] : names
 }
 
 export const toolAlwaysAllowed = (settings, toolName) =>
@@ -96,13 +116,24 @@ export const canOfferAlwaysAllow = (message, settings) => Boolean(
 
 // What the server is told: the switch and the list travel together, on the
 // chat frame at admission and on the `auto_approve_tools` control frame when
-// either changes, so every run applies both at once.
+// either changes, so every run applies both at once. `tool_names` is null
+// when this device holds no choice; the frame then leaves the field out and
+// the server keeps the list it has.
 export const autoApprovePublication = (settings) => ({
   enabled: settings?.autoApproveTools === true,
-  tool_names: alwaysAllowedTools(settings),
+  tool_names: hasAlwaysAllowChoice(settings) ? alwaysAllowedTools(settings) : null,
 })
-export const autoApprovePublicationKey = (publication) =>
-  `${publication?.enabled === true ? 1 : 0}:${(publication?.tool_names || []).join('\n')}`
+// The frame fields for a publication: `auto_approve_tool_names` only when
+// the device has a choice to state.
+export const autoApproveToolNamesField = (publication) => (
+  Array.isArray(publication?.tool_names) ? { auto_approve_tool_names: publication.tool_names } : {}
+)
+// Identifies what a publication says, to skip sending the same thing twice.
+// JSON, so no tool name can make two different lists share a key.
+export const autoApprovePublicationKey = (publication) => JSON.stringify([
+  publication?.enabled === true,
+  Array.isArray(publication?.tool_names) ? publication.tool_names : null,
+])
 
 // One wording for what Auto-Approve Tool Calls does, shared by the settings
 // toggle, the Active Tools strip and the approval row, so the three never

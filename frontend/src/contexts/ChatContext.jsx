@@ -40,9 +40,9 @@ import { SEARCH_TOOL, ATLAS_SERVER, CANVAS_TOOL, migrateToolName } from '../cons
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
 import {
-	alwaysAllowedTools,
 	autoApprovePublication,
 	autoApprovePublicationKey,
+	autoApproveToolNamesField,
 	clientMayAutoApprove,
 } from '../utils/toolApproval'
 import {
@@ -1801,7 +1801,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			auto_approve_tools: (readLatestSettingsRef.current?.() || settings)?.autoApproveTools === true,
 			// The tools the user set to Always allow (#1310), recorded on the
 			// run with the switch and subject to the same server-side gates.
-			auto_approve_tool_names: alwaysAllowedTools(readLatestSettingsRef.current?.() || settings),
+			// Left out when this device holds no choice.
+			...autoApproveToolNamesField(autoApprovePublication(readLatestSettingsRef.current?.() || settings)),
 			compliance_level_filter: selections.complianceLevelFilter,
 			save_mode: saveMode,
 			// Backward compat: backend still checks incognito for older clients
@@ -3519,7 +3520,10 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		const sent = sendMessageRef.current?.({
 			type: 'auto_approve_tools',
 			enabled: publication?.enabled === true,
-			auto_approve_tool_names: publication?.tool_names || [],
+			// Left out when this device holds no Always allow choice, so a
+			// second browser or cleared storage cannot revoke the list
+			// another device set.
+			...autoApproveToolNamesField(publication),
 		}) === true
 		pendingAutoApproveRef.current = sent ? null : publication
 		if (sent) lastPublishedAutoApproveRef.current = autoApprovePublicationKey(publication)
