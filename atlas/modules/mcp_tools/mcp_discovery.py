@@ -13,6 +13,7 @@ from fastmcp import Client
 from pydantic import ValidationError
 
 from atlas.core.log_sanitizer import sanitize_for_logging
+from atlas.core.metrics_logger import log_metric
 from atlas.core.oidc.mcp_delegation import is_delegated_server
 
 from .atlas_server import (
@@ -194,8 +195,12 @@ def rejected_tool_listing(exc: BaseException) -> Optional[Dict[int, List[str]]]:
     the listing. Maps each refused tool's position (counted from 0) to the
     fields the SDK named, such as "inputSchema.type". Returns None for any
     other error, including a listing refused for a reason no tool is named in.
+
+    Pass only an error raised by list_tools(). The match is on the shape of
+    each error location, ("tools", <position>, <field>...), not on the
+    pydantic model title, which is not a stable SDK contract.
     """
-    if not isinstance(exc, ValidationError) or exc.title != "ListToolsResult":
+    if not isinstance(exc, ValidationError):
         return None
     refused: Dict[int, List[str]] = {}
     for error in exc.errors():
@@ -219,6 +224,34 @@ def describe_rejected_tool_listing(refused: Dict[int, List[str]]) -> str:
         "tools are available until those fields are fixed on the server and it is "
         "refreshed (modelcontextprotocol/python-sdk#4149)"
     )
+
+
+def tool_listing_rejection_reason(server_name: str, exc: BaseException) -> Optional[str]:
+    """Why list_tools() raised, when the MCP SDK refused the listing itself.
+
+    Returns the line from describe_rejected_tool_listing when the error names
+    refused tools. A validation error that names none (a listing shape this
+    code does not map, for example after an SDK change) returns None and is
+    logged and counted, so the gap shows up instead of reading as a generic
+    discovery failure.
+    """
+    refused = rejected_tool_listing(exc)
+    if refused is not None:
+        return describe_rejected_tool_listing(refused)
+    if isinstance(exc, ValidationError):
+        logger.warning(
+            "MCP server '%s': the MCP SDK refused its tools/list result with a "
+            "validation error that names no tool position (%d error(s)); tool "
+            "discovery reports it as a generic failure",
+            sanitize_for_logging(server_name),
+            exc.error_count(),
+        )
+        log_metric(
+            "mcp_tool_listing_unmapped_validation_error",
+            server=server_name,
+            error_count=exc.error_count(),
+        )
+    return None
 
 
 def usable_tools(server_name: str, tools) -> List[Any]:
@@ -309,9 +342,8 @@ class DiscoveryMixin:
 
             # Targeted debugging for tool discovery errors
             error_lower = str(e).lower()
-            rejected = rejected_tool_listing(e)
-            if rejected is not None:
-                reason = describe_rejected_tool_listing(rejected)
+            reason = tool_listing_rejection_reason(server_name, e)
+            if reason is not None:
                 logger.error(f"DEBUG: Invalid tool listing from '{safe_server_name}': {reason}")
                 self._record_server_failure(server_name, f"{error_type}: {reason}")
                 logger.debug(f"Full tool discovery traceback for {safe_server_name}:", exc_info=True)

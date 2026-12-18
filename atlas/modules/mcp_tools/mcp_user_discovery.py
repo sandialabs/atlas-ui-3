@@ -43,8 +43,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.user_identity import normalize_user_email
 from atlas.modules.mcp_tools.mcp_discovery import (
-    describe_rejected_tool_listing,
-    rejected_tool_listing,
+    tool_listing_rejection_reason,
     usable_tools,
 )
 
@@ -561,13 +560,12 @@ class UserDiscoveryMixin:
                 self._open_and_list(client), timeout=self._discovery_timeout()
             )
         except Exception as exc:
-            rejected = rejected_tool_listing(exc)
+            reason = tool_listing_rejection_reason(server_name, exc)
             logger.warning(
                 "Per-user tool discovery failed for server '%s': %s: %s",
                 safe_server,
                 type(exc).__name__,
-                describe_rejected_tool_listing(rejected) if rejected is not None
-                else sanitize_for_logging(str(exc)),
+                reason if reason is not None else sanitize_for_logging(str(exc)),
             )
             logger.debug("Per-user discovery traceback for %s:", safe_server, exc_info=True)
             return None
