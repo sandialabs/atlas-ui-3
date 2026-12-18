@@ -258,6 +258,7 @@ Distinguish between unnecessary interface clutter and information essential to u
 - `FEATURE_COMPLIANCE_LEVELS_ENABLED` - Compliance level enforcement
 - `FEATURE_COMPLIANCE_LEVEL_REQUIRED` - Require a concrete compliance level per turn (no "All Levels"); `COMPLIANCE_DEFAULT_LEVEL` picks the starting level
 - `FEATURE_AGENT_MODE_AVAILABLE` - Agent mode UI toggle
+- `FEATURE_MEMORY_ENABLED` - Built-in memory (needs chat history): per-user memories partitioned by (user, compliance level), Memory tab, `atlas_memory_*` tools added to a turn only by the user's "Use memory" switch (`use_memory` frame field) and refused at execution otherwise (incognito, no level). See `docs/admin/memory.md`
 - `FEATURE_WORKSPACES_ENABLED` - Named workspaces in the persistent database; independent of `FEATURE_CHAT_HISTORY_ENABLED` (which still alone decides whether conversations are stored)
 - `FEATURE_USER_SETTINGS_SYNC_ENABLED` - Per-user working context stored server-side (opt-in, default off; effective only with chat history or workspaces enabled)
 - `FEATURE_AUDIO_STT_ENABLED` / `FEATURE_AUDIO_TTS_ENABLED` - Dictation and read-aloud over OpenAI-compatible audio endpoints (`AUDIO_STT_*` / `AUDIO_TTS_*`; independent of the chat models; see `docs/admin/audio-stt-tts.md`)

@@ -47,6 +47,12 @@ thing they asked about is not in any source they have access to.
 
 from typing import Any, Dict, List, Optional
 
+from atlas.modules.mcp_tools.memory_tool_schemas import (
+    MEMORY_READ_TOOL_NAMES,
+    MEMORY_TOOL_NAMES,
+    MEMORY_TOOL_SCHEMAS,
+)
+
 ATLAS_SERVER_NAME = "atlas"
 
 CANVAS_TOOL_NAME = "atlas_canvas"
@@ -450,6 +456,10 @@ ATLAS_TOOL_SCHEMAS = {
     GET_RUNS_TOOL_NAME: GET_RUNS_TOOL_SCHEMA,
     RESULT_TOOL_NAME: RESULT_TOOL_SCHEMA,
     FOLLOW_UP_TOOL_NAME: FOLLOW_UP_TOOL_SCHEMA,
+    # Built-in memory: never listed in the tools panel or picked one by one.
+    # The "Use memory" switch adds them to a turn server-side (see
+    # application/chat/utilities/memory_turn.py).
+    **MEMORY_TOOL_SCHEMAS,
 }
 
 ATLAS_SERVER_DESCRIPTION = (
@@ -502,6 +512,30 @@ def launch_tool_enabled(app_settings: Any) -> bool:
     )
 
 
+def memory_tools_enabled(app_settings: Any) -> bool:
+    """Whether built-in memory exists in this deployment (flag AND chat history).
+
+    Deployment-level only. Whether a given *turn* may use memory also depends
+    on the user's "Use memory" switch, incognito and the compliance level; see
+    ``atlas.modules.memory.memory_partition.turn_memory_refusal``.
+    """
+    if app_settings is None:
+        return False
+    return bool(
+        getattr(app_settings, "feature_memory_enabled", False)
+        and getattr(app_settings, "feature_chat_history_enabled", False)
+    )
+
+
+def memory_read_only(app_settings: Any) -> bool:
+    return bool(getattr(app_settings, "memory_read_only", False))
+
+
+def is_memory_tool(tool_name: Any) -> bool:
+    """True for one of the built-in memory tools (exact current name)."""
+    return isinstance(tool_name, str) and tool_name in MEMORY_TOOL_NAMES
+
+
 def normalize_tool_name(tool_name: Any) -> Any:
     """Map a retired built-in tool name onto its current name.
 
@@ -543,7 +577,8 @@ def is_builtin_tool(tool_name: Any) -> bool:
     Not by prefix: an operator may configure an MCP server whose name starts
     with ``atlas_``, and that server's tools are not built-ins.
     """
-    return normalize_tool_name(tool_name) in ATLAS_TOOL_NAMES
+    normalized = normalize_tool_name(tool_name)
+    return normalized in ATLAS_TOOL_NAMES or normalized in MEMORY_TOOL_NAMES
 
 
 def atlas_tool_schemas(
@@ -552,6 +587,8 @@ def atlas_tool_schemas(
     sleep_enabled: bool = True,
     search_enabled: bool = True,
     launch_enabled: bool = False,
+    memory_enabled: bool = False,
+    memory_writes_enabled: bool = True,
 ) -> List[Dict[str, Any]]:
     """Schemas for the requested built-ins, minus any that are switched off.
 
@@ -567,6 +604,11 @@ def atlas_tool_schemas(
             continue
         if requested in LAUNCH_GATED_TOOL_NAMES and not launch_enabled:
             continue
+        if requested in MEMORY_TOOL_NAMES:
+            if not memory_enabled:
+                continue
+            if requested not in MEMORY_READ_TOOL_NAMES and not memory_writes_enabled:
+                continue
         schema = ATLAS_TOOL_SCHEMAS.get(requested)
         if schema is not None:
             schemas.append(schema)

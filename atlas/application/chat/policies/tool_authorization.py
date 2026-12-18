@@ -9,7 +9,9 @@ from atlas.modules.mcp_tools.atlas_server import (
     DISCOVER_TOOL_NAME,
     LAUNCH_GATED_TOOL_NAMES,
     SEARCH_TOOL_NAME,
+    is_memory_tool,
     launch_tool_enabled,
+    memory_tools_enabled,
     normalize_tool_name,
     search_tools_enabled,
 )
@@ -95,6 +97,15 @@ class ToolAuthorizationService:
                 if resolved in (SEARCH_TOOL_NAME, DISCOVER_TOOL_NAME):
                     settings = getattr(self.config_manager, "app_settings", None)
                     if search_tools_enabled(settings):
+                        filtered_tools.append(tool)
+                    continue
+                if is_memory_tool(resolved):
+                    # Deployment gate only. The orchestrator adds memory tools
+                    # to a turn solely when the user's "Use memory" switch is
+                    # on (and strips them otherwise), and execution re-checks
+                    # the switch, incognito and the compliance level.
+                    settings = getattr(self.config_manager, "app_settings", None)
+                    if memory_tools_enabled(settings):
                         filtered_tools.append(tool)
                     continue
 

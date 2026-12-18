@@ -47,3 +47,4 @@ docs that describe how the system works today, see the
 - [Server-side Auto-approve for Background Runs](server-side-auto-approve-2026-11-07.md) - The auto-approve switch is captured on the run and answered by the tool gate, so opted-in runs keep executing after the browser closes (PR #1171)
 - [FastMCP 4 and MCP 2026-07-28](fastmcp-4-mcp-2026-07-28-2026-11-25.md) - Multi round-trip elicitation routing, the tasks extension, and what changed for bundled MCP servers (issue #905)
 - [Team Prompt Library](team-prompt-library-2026-11-09.md) - Versioned, group-shared system prompts resolved and authorized server-side on every turn (issue #1169)
+- [Built-in Memory](built-in-memory-2026-12-07.md) - Per-user durable memory partitioned by (user, compliance level), offered to the model by one "Use memory" switch

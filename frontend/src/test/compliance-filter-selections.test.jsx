@@ -53,6 +53,8 @@ const h = vi.hoisted(() => ({
   defaultLevel: null,
   noteLocalChange: vi.fn(),
   autoApprove: false,
+  useMemory: false,
+  setUseMemory: vi.fn(),
   updateSettings: vi.fn(),
   syncArgs: null,
   levelsLoaded: true,
@@ -155,6 +157,8 @@ vi.mock('../hooks/chat/useSelections', async (importActual) => {
       removeDataSources: h.removeDataSources,
       complianceLevelFilter: h.filter,
       setComplianceLevelFilter: h.setComplianceLevelFilter,
+      useMemory: h.useMemory,
+      setUseMemory: h.setUseMemory,
     }),
   }
 })
@@ -591,6 +595,51 @@ describe('security-level choices and the account working context', () => {
     renderChat()
     expect(h.syncArgs.revalidate({ auto_approve_tools: true }).settings.auto_approve_tools).toBe(true)
     h.autoApprove = false
+  })
+
+  it('roams the memory switch where memory is offered: the switch is a local choice, and a restore applies it', () => {
+    h.features = { compliance_levels: true, memory: true }
+    h.useMemory = true
+    const { result } = renderChat()
+    expect(h.syncArgs.current.use_memory).toBe(true)
+    expect(h.syncArgs.defaults.use_memory).toBe(false)
+    h.noteLocalChange.mockClear()
+    h.setUseMemory.mockClear()
+    act(() => { result.current.setUseMemory(false) })
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['use_memory'])
+    expect(h.setUseMemory).toHaveBeenCalledWith(false)
+    // The account's saved "off" replaces this browser's "on".
+    h.setUseMemory.mockClear()
+    act(() => { h.syncArgs.apply({ use_memory: false }) })
+    expect(h.setUseMemory).toHaveBeenCalledWith(false)
+    h.useMemory = false
+    h.features = { compliance_levels: true }
+  })
+
+  it('never syncs or applies the memory switch where the deployment has no memory', () => {
+    h.useMemory = true
+    renderChat()
+    expect(h.syncArgs.current).not.toHaveProperty('use_memory')
+    h.setUseMemory.mockClear()
+    act(() => { h.syncArgs.apply({ use_memory: false }) })
+    expect(h.setUseMemory).not.toHaveBeenCalled()
+    h.useMemory = false
+  })
+
+  it('never turns memory on from a restore: a saved "on" is held back and the user is told', () => {
+    h.features = { compliance_levels: true, memory: true }
+    h.useMemory = false
+    renderChat()
+    const { settings, dropped } = h.syncArgs.revalidate({ use_memory: true, selected_tools: [] })
+    expect(settings).not.toHaveProperty('use_memory')
+    expect(dropped.memory).toBe(true)
+    expect(describeDropped(dropped)).toMatch(/Memory is on in your account but stays off in this browser/)
+    expect(h.syncArgs.revalidate({ use_memory: false }).settings.use_memory).toBe(false)
+    h.useMemory = true
+    renderChat()
+    expect(h.syncArgs.revalidate({ use_memory: true }).settings.use_memory).toBe(true)
+    h.useMemory = false
+    h.features = { compliance_levels: true }
   })
 
   it('holds back saved selections the level in effect here excludes, instead of restoring and pruning them', () => {

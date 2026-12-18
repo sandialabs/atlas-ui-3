@@ -39,6 +39,10 @@ export const WORKING_CONTEXT_KEYS = [
   // Whether eligible tools run without asking: a security choice, so a
   // browser's cached "on" must never outrank the account's "off".
   'auto_approve_tools',
+  // Whether the assistant may use built-in memory: also a security choice,
+  // held back like auto-approval when the account says "on" and this
+  // browser says "off".
+  'use_memory',
 ]
 
 const LIST_KEYS = new Set(['selected_tools', 'selected_prompts', 'selected_data_sources'])
@@ -259,5 +263,6 @@ export function describeDropped(dropped) {
   const notes = []
   if (parts.length) notes.push(`Some of your saved selections are not available here and were not restored: ${parts.join(', ')}.`)
   if (dropped.autoApprove) notes.push('Tool auto-approval is on in your account but stays off in this browser until you turn it on in Settings.')
+  if (dropped.memory) notes.push('Memory is on in your account but stays off in this browser until you turn it on in Settings.')
   return notes.length ? notes.join(' ') : null
 }

@@ -75,6 +75,8 @@ class UserSettingsChanges(BaseModel):
     compliance_level_filter: Optional[SettingString] = None
     agent_mode_enabled: Optional[bool] = None
     auto_approve_tools: Optional[bool] = None
+    # The built-in memory switch (a security choice; see workingContext.js).
+    use_memory: Optional[bool] = None
     # "none", "local" or "server"; any other value is ignored, not stored.
     save_mode: Optional[SettingString] = None
 
