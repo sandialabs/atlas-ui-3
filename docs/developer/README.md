@@ -1,6 +1,6 @@
 # Developer's Guide
 
-Last updated: 2026-11-04
+Last updated: 2026-12-11
 
 Technical reference for contributors to Atlas UI 3. These pages describe how
 the system works *today*. Point-in-time records of how individual features were
@@ -40,6 +40,10 @@ built live under [design-notes/](design-notes/README.md).
 - [Run Coordination](run-coordination.md) - Cluster-wide run admission through Redis and the shared run-coordination key contract (#1128)
 - [Cross-Replica Run Control](run-control.md) - How stop, steer and approval reach the replica that owns a run over Redis Streams
 - [Run Addressing Table](run-addressing.md) - Which run a stop, steer or approval reaches for each entry point, address, run kind and location, with the known gaps
+
+## Rendering
+
+- [Math (LaTeX/KaTeX) Rendering](math-rendering.md) - Delimiter rules, MathML sanitization, streaming behavior shared by chat and Canvas
 
 ## Error Handling
 
