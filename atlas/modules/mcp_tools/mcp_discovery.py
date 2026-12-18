@@ -10,6 +10,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from fastmcp import Client
+from pydantic import ValidationError
 
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.oidc.mcp_delegation import is_delegated_server
@@ -183,6 +184,36 @@ def _input_schema_problem(schema: Any) -> Optional[str]:
     return None
 
 
+def rejected_tool_listing(exc: BaseException) -> Optional[List[int]]:
+    """Positions of the tools that made the MCP SDK refuse a tools/list result.
+
+    MCP Python SDK 2.x checks every inbound result against the protocol schema
+    and raises for the whole listing when one tool is invalid, for example an
+    inputSchema whose type is not "object". The server's valid tools are lost
+    with it (modelcontextprotocol/python-sdk#4149), so usable_tools never sees
+    the listing. Returns None for any other error.
+    """
+    if not isinstance(exc, ValidationError) or exc.title != "ListToolsResult":
+        return None
+    positions = set()
+    for error in exc.errors():
+        loc = error.get("loc") or ()
+        if len(loc) >= 2 and loc[0] == "tools" and isinstance(loc[1], int):
+            positions.add(loc[1])
+    return sorted(positions)
+
+
+def describe_rejected_tool_listing(positions: List[int]) -> str:
+    """One line for logs and server status: why the server has no tools."""
+    shown = ", ".join(str(position) for position in positions) or "unknown"
+    return (
+        "the MCP SDK rejected the server's tool list because of the tool(s) at "
+        f"position {shown} (counted from 0), so none of this server's tools are available. "
+        "Fix those tools' inputSchema on the server, then refresh it "
+        "(modelcontextprotocol/python-sdk#4149)"
+    )
+
+
 def usable_tools(server_name: str, tools) -> List[Any]:
     """The tools of a server whose inputSchema can be sent as function parameters.
 
@@ -193,7 +224,10 @@ def usable_tools(server_name: str, tools) -> List[Any]:
     """
     usable = []
     for tool in tools or []:
-        problem = _input_schema_problem(getattr(tool, "inputSchema", None))
+        # MCP SDK v2 names the field input_schema. The camelCase spelling only
+        # resolves through FastMCP's deprecated bridge, and with the bridge off
+        # (or removed) a getattr default would pass every tool unchecked.
+        problem = _input_schema_problem(getattr(tool, "input_schema", None))
         if problem is None:
             usable.append(tool)
             continue
@@ -268,6 +302,13 @@ class DiscoveryMixin:
 
             # Targeted debugging for tool discovery errors
             error_lower = str(e).lower()
+            rejected = rejected_tool_listing(e)
+            if rejected is not None:
+                reason = describe_rejected_tool_listing(rejected)
+                logger.error(f"DEBUG: Invalid tool listing from '{safe_server_name}': {reason}")
+                self._record_server_failure(server_name, f"{error_type}: {reason}")
+                logger.debug(f"Full tool discovery traceback for {safe_server_name}:", exc_info=True)
+                return {'tools': [], 'config': server_config}
             if "connection" in error_lower or "refused" in error_lower:
                 logger.error(f"DEBUG: Connection lost during tool discovery for '{safe_server_name}'")
                 logger.error("    → Server may have crashed or disconnected")

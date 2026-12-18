@@ -1,20 +1,50 @@
 """A tool whose inputSchema a provider would reject is left out of the inventory (#727)."""
 
+import json
 import logging
+import sys
+import warnings
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import fastmcp
+import mcp_types
 import pytest
+from fastmcp import Client, FastMCPDeprecationWarning
+from fastmcp.client.transports import StdioTransport
+from mcp_types.methods import validate_server_result
+from pydantic import ValidationError
 
 from atlas.modules.mcp_tools.client import MCPToolManager
-from atlas.modules.mcp_tools.mcp_discovery import _input_schema_problem, usable_tools
+from atlas.modules.mcp_tools.mcp_discovery import (
+    _input_schema_problem,
+    describe_rejected_tool_listing,
+    rejected_tool_listing,
+    usable_tools,
+)
 
 OBJECT_SCHEMA = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
 STRING_SCHEMA = {"type": "string", "description": "the document title"}
 
 
 def _tool(name, schema):
-    return SimpleNamespace(name=name, description="", inputSchema=schema, execution=None)
+    # The SDK's Tool model names the field input_schema (MCP SDK v2).
+    return SimpleNamespace(name=name, description="", input_schema=schema, execution=None)
+
+
+def _sdk_tool(name, schema):
+    return mcp_types.Tool(name=name, description="", input_schema=schema)
+
+
+@pytest.fixture
+def no_camelcase_bridge(monkeypatch):
+    """FastMCP's camelCase shim off: tool.inputSchema raises AttributeError.
+
+    The shim is deprecated (a deployment can turn it off with
+    FASTMCP_MCP_CAMELCASE_COMPAT=false, and FastMCP plans to remove it), so
+    the guard must not depend on it.
+    """
+    monkeypatch.setattr(fastmcp.settings, "mcp_camelcase_compat", False)
 
 
 def _client(tools):
@@ -114,3 +144,135 @@ async def test_per_user_discovery_leaves_the_bad_tool_out():
         tools = await manager._list_tools_with_client("docs", client)
 
     assert [tool.name for tool in tools] == ["healthy"]
+
+
+def test_usable_tools_reads_the_sdk_field_without_the_camelcase_bridge(no_camelcase_bridge, caplog):
+    lookup, healthy = _sdk_tool("lookup", STRING_SCHEMA), _sdk_tool("healthy", OBJECT_SCHEMA)
+    assert not hasattr(lookup, "inputSchema")
+
+    with caplog.at_level(logging.WARNING, logger="atlas.modules.mcp_tools.mcp_discovery"):
+        kept = usable_tools("docs", [lookup, healthy])
+
+    assert kept == [healthy]
+    assert "Skipping tool 'lookup' from MCP server 'docs'" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_startup_discovery_drops_a_bad_sdk_tool_without_the_camelcase_bridge(no_camelcase_bridge):
+    manager = MCPToolManager(config_path="/tmp/nonexistent_mcp_test.json")
+    manager.servers_config["docs"] = {}
+
+    server_data = await manager._discover_tools_for_server(
+        "docs", _client([_sdk_tool("lookup", STRING_SCHEMA), _sdk_tool("healthy", OBJECT_SCHEMA)])
+    )
+
+    assert [tool.name for tool in server_data["tools"]] == ["healthy"]
+
+
+def test_usable_tools_does_not_read_the_deprecated_camelcase_field():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FastMCPDeprecationWarning)
+        kept = usable_tools("docs", [_sdk_tool("healthy", OBJECT_SCHEMA)])
+    assert [tool.name for tool in kept] == ["healthy"]
+
+
+# MCP Python SDK 2.x validates the whole tools/list result and refuses all of it
+# when one tool is invalid, before usable_tools sees the listing
+# (modelcontextprotocol/python-sdk#4149). Discovery then says which positions
+# were rejected, instead of only the raw pydantic error.
+
+REJECTED_LISTING = {
+    "tools": [
+        {"name": "lookup", "inputSchema": STRING_SCHEMA},
+        {"name": "healthy", "inputSchema": OBJECT_SCHEMA},
+        {"name": "search", "inputSchema": {"type": "object", "required": "query"}},
+    ]
+}
+
+
+def _sdk_rejection():
+    try:
+        validate_server_result("tools/list", "2025-11-25", REJECTED_LISTING)
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("the SDK accepted a listing with an invalid inputSchema")
+
+
+def test_rejected_tool_listing_names_the_positions_the_sdk_refused():
+    assert rejected_tool_listing(_sdk_rejection()) == [0, 2]
+    assert rejected_tool_listing(ValueError("boom")) is None
+    assert "position 0, 2 (counted from 0)" in describe_rejected_tool_listing([0, 2])
+
+
+@pytest.mark.asyncio
+async def test_startup_discovery_explains_a_rejected_tool_listing(caplog):
+    manager = MCPToolManager(config_path="/tmp/nonexistent_mcp_test.json")
+    manager.servers_config["docs"] = {}
+    client = AsyncMock()
+    client.list_tools = AsyncMock(side_effect=_sdk_rejection())
+
+    with caplog.at_level(logging.ERROR, logger="atlas.modules.mcp_tools.mcp_discovery"):
+        server_data = await manager._discover_tools_for_server("docs", client)
+
+    assert server_data["tools"] == []
+    assert "Invalid tool listing from 'docs'" in caplog.text
+    assert "position 0, 2" in caplog.text
+    assert "position 0, 2" in manager._failed_servers["docs"]["error"]
+
+
+RAW_SERVER = '''
+import json, sys
+TOOLS = %s
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method, params = request.get("method"), request.get("params") or {}
+    if method == "initialize":
+        result = {"protocolVersion": params.get("protocolVersion"), "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "docs", "version": "1.0.0"}}
+    elif method == "tools/list":
+        result = {"tools": TOOLS}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                          "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+''' % json.dumps(REJECTED_LISTING["tools"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(
+    strict=True,
+    reason="MCP SDK 2.x refuses a whole tools/list for one invalid tool "
+    "(modelcontextprotocol/python-sdk#4149). When this passes, the SDK keeps "
+    "valid tools: remove this marker and the known-gap branch in "
+    "test/pr-validation/fixtures/pr727/bad_schema_tools.py.",
+)
+async def test_a_server_keeps_its_valid_tools_when_one_tool_is_invalid(tmp_path):
+    server = tmp_path / "server.py"
+    server.write_text(RAW_SERVER)
+    manager = MCPToolManager(config_path="/tmp/nonexistent_mcp_test.json")
+    manager.servers_config["docs"] = {}
+    client = Client(StdioTransport(command=sys.executable, args=[str(server)]))
+
+    server_data = await manager._discover_tools_for_server("docs", client)
+
+    assert [tool.name for tool in server_data["tools"]] == ["healthy"]
+
+
+@pytest.mark.asyncio
+async def test_per_user_discovery_explains_a_rejected_tool_listing(caplog):
+    manager = MCPToolManager.__new__(MCPToolManager)
+    client = _client([])
+    client.list_tools = AsyncMock(side_effect=_sdk_rejection())
+    client.__aenter__.return_value = client
+
+    with patch.object(MCPToolManager, "_discovery_timeout", return_value=5), caplog.at_level(
+        logging.WARNING, logger="atlas.modules.mcp_tools.mcp_user_discovery"
+    ):
+        tools = await manager._list_tools_with_client("docs", client)
+
+    assert tools is None
+    assert "Per-user tool discovery failed for server 'docs': ValidationError: the MCP SDK rejected" in caplog.text
+    assert "position 0, 2" in caplog.text
