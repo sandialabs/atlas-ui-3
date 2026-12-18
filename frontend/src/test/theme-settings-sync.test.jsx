@@ -114,6 +114,88 @@ describe('account theme preferences', () => {
     expect(patches()).toEqual([])
   })
 
+  it('keeps this browser\'s theme when an existing record has none, and saves only what is then chosen', async () => {
+    let state = { settings: { rag_enabled: true }, version: 5 }
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      if (url !== path) return reply([])
+      if (init.method !== 'PATCH') return reply(state)
+      const { changes, expected_version } = JSON.parse(init.body)
+      expect(expected_version).toBe(state.version)
+      state = { settings: { ...state.settings, ...changes }, version: state.version + 1 }
+      return reply(state)
+    }))
+    localStorage.setItem('atlas-theme', 'warm-paper')
+    localStorage.setItem('atlas-theme-customization', JSON.stringify({ accent: 'rose', font: 'serif' }))
+    const tab = mount()
+    await flush()
+    await flush()
+    // Not reset to the defaults, and not pushed to the other devices.
+    expect(tab.result.current.theme).toBe('warm-paper')
+    expect(tab.result.current.customization).toMatchObject({ accent: 'rose', font: 'serif' })
+    expect(patches()).toEqual([])
+    act(() => tab.result.current.setCustomization({ density: 'compact' }))
+    await flush()
+    expect(patches()).toEqual([{ changes: { theme_density: 'compact' }, expected_version: 5 }])
+    // Choosing the theme already shown is what saves it.
+    act(() => tab.result.current.setTheme('warm-paper'))
+    await flush()
+    expect(patches()[1]).toEqual({ changes: { theme: 'warm-paper' }, expected_version: 6 })
+    expect(patches()).toHaveLength(2)
+  })
+
+  it('keeps this browser\'s theme when its cache has no owner and the account has none saved', async () => {
+    vi.stubGlobal('fetch', vi.fn(async url => url === path ? reply({ settings: {}, version: 0 }) : reply([])))
+    localStorage.removeItem(WORKING_CONTEXT_OWNER_KEY)
+    localStorage.setItem('atlas-theme', 'nord')
+    localStorage.setItem('atlas-theme-customization', JSON.stringify({ width: 'narrow' }))
+    const tab = mount()
+    await flush()
+    await flush()
+    expect(tab.result.current.theme).toBe('nord')
+    expect(localStorage.getItem('atlas-theme')).toBe('nord')
+    expect(tab.result.current.customization.width).toBe('narrow')
+    expect(patches()).toEqual([])
+  })
+
+  it('migrates a changed theme with the first save of an account that has nothing saved', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      if (url !== path) return reply([])
+      if (init.method !== 'PATCH') return reply({ settings: {}, version: 0 })
+      return reply({ settings: JSON.parse(init.body).changes, version: 1 })
+    }))
+    localStorage.setItem('atlas-theme', 'nord')
+    const tab = mount()
+    await flush()
+    await flush()
+    expect(tab.result.current.theme).toBe('nord')
+    // Only what differs from the built-in defaults is seeded.
+    expect(patches()).toEqual([{ changes: { theme: 'nord' }, expected_version: 0 }])
+  })
+
+  it('reports an option reset by an unrecognized value as an edit', async () => {
+    let state = { settings: { theme_font: 'mono', theme_density: 'compact' }, version: 2 }
+    vi.stubGlobal('fetch', vi.fn(async (url, init) => {
+      if (url !== path) return reply([])
+      if (init.method !== 'PATCH') return reply(state)
+      state = { settings: { ...state.settings, ...JSON.parse(init.body).changes }, version: state.version + 1 }
+      return reply(state)
+    }))
+    const tab = mount()
+    await flush()
+    expect(tab.result.current.customization).toMatchObject({ font: 'mono', density: 'compact' })
+    act(() => tab.result.current.setCustomization({ font: 'not-a-font' }))
+    await flush()
+    expect(tab.result.current.customization.font).toBe('theme')
+    expect(patches()).toEqual([{ changes: { theme_font: 'theme' }, expected_version: 2 }])
+    act(() => tab.result.current.setCustomization({ density: 'huge', width: 'narrow', unknown: 'x' }))
+    await flush()
+    expect(tab.result.current.customization).toMatchObject({ density: 'comfortable', width: 'narrow' })
+    expect(patches()[1]).toEqual({ changes: { theme_density: 'comfortable', theme_width: 'narrow' }, expected_version: 3 })
+    act(() => tab.result.current.setCustomization({ unknown: 'x' }))
+    await flush()
+    expect(patches()).toHaveLength(2)
+  })
+
   it('keeps theme edits browser-local when sync is disabled', async () => {
     h.enabled = false
     vi.stubGlobal('fetch', vi.fn(async () => reply([])))

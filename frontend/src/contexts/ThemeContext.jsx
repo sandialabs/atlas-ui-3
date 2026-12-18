@@ -150,17 +150,25 @@ export function ThemeProvider({ children }) {
   const applyThemeSettings = useCallback(settings => {
     // Restore the choice, not the visible fallback. effectiveThemeId still
     // enforces the stamped policy before any retro stylesheet is requested.
-    if (isKnownThemeId(settings.theme)) setSelectedTheme(settings.theme)
+    if (isKnownThemeId(settings.theme)) {
+      // Like an explicit selection, a restore retries a stylesheet that
+      // failed earlier in this tab instead of staying on the fallback.
+      forgetFailedRetroThemeCss(settings.theme)
+      cssSettled()
+      setSelectedTheme(settings.theme)
+    }
     const patch = customizationFromSettings(settings)
     if (Object.keys(patch).length) {
       setCustomizationState(current => sanitizeCustomization({ ...current, ...patch }))
     }
   }, [])
 
-  // Accepts a partial update; unknown keys and non-enum values are dropped.
+  // Accepts a partial update. Unknown keys are dropped; an option given a
+  // value outside its enum is reset to its default, which is an edit too.
   const setCustomization = useCallback(update => {
     const functional = typeof update === 'function'
     const keys = functional ? undefined : customizationEditKeys(update)
+    // No option named at all: nothing changes, so nothing is reported.
     if (keys?.length === 0) return
     onThemeEdit.current?.(keys)
     setCustomizationState(current => sanitizeCustomization({

@@ -105,6 +105,18 @@ describe('retro theme CSS loader', () => {
     expect(applied()).toBe('crt-phosphor')
   })
 
+  it('a theme restored from the account retries a stylesheet that failed earlier', async () => {
+    mount()
+    act(() => api.setTheme('crt-phosphor'))
+    await settle('crt-phosphor', 'error')
+    act(() => api.setTheme('dark'))
+    expect(retroThemeCssStatus('crt-phosphor')).toBe('failed')
+    act(() => api.applyThemeSettings({ theme: 'crt-phosphor' }))
+    expect(linkFor('crt-phosphor')).toBeDefined()
+    await settle('crt-phosphor', 'load')
+    expect(applied()).toBe('crt-phosphor')
+  })
+
   it('a light theme that fails falls back to Light', async () => {
     mount()
     act(() => api.setTheme('beos'))

@@ -126,6 +126,10 @@ Failures are never reported as success:
   A string value may be at most 300 characters (64 for a workspace id) and a
   selection at most 500 entries; a change over those limits is refused with
   422 and nothing is stored.
+  The theme keys (`theme`, `theme_accent`, `theme_density`, `theme_width`,
+  `theme_font`) are the exception: a value that is not a known theme or
+  option, of any type or length, is ignored rather than refused, and the rest
+  of the change is stored.
 - A setting the account has not saved yet starts at its built-in default
   in the comparison against what is saved, so a default (for example "not
   saved" or auto-approval off) is never written as the account's choice;
@@ -178,7 +182,12 @@ Failures are never reported as success:
   too. They load from `/api/user-settings` after sign-in; the browser keeps a
   cache for first paint. A retro theme that is unavailable here uses its
   light/dark fallback without replacing the saved choice. When sync is off,
-  theme preferences stay browser-only. Other display and chat preferences in
+  theme preferences stay browser-only. A theme key the account has not saved
+  yet is left as each browser has it: it is not reset to a default at
+  sign-in (not even in a browser another account used), and a browser does
+  not write its own look over an existing record just by loading. It is saved
+  when the user chooses it in **Settings**, or with the first save of an
+  account that has nothing stored yet. Other display and chat preferences in
   **Settings** remain per browser.
 - Signing out stops all pending saves and retries for that account, and the
   browser's cached selections are marked as the signed-in account's as soon as

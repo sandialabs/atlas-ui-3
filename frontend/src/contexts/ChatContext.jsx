@@ -1061,8 +1061,7 @@ export const ChatProvider = ({ children }) => {
 		// settings (or another account) never carries it over.
 		auto_approve_tools: false,
 		...(legacyWorkingContextCache ? {} : { save_mode: 'none' }),
-		...(applyThemeSettings ? THEME_SETTINGS_DEFAULTS : {}),
-	}), [legacyWorkingContextCache, applyThemeSettings])
+	}), [legacyWorkingContextCache])
 	const workingContextSync = useWorkingContextSync({
 		enabled: workingContextSyncEnabled,
 		user: config.user,
@@ -1074,6 +1073,10 @@ export const ChatProvider = ({ children }) => {
 		apply: applyServerWorkingContext,
 		revalidate: revalidateServerWorkingContext,
 		defaults: workingContextDefaults,
+		// The theme is this browser's look until the account saves one: it is
+		// never reset to a default, and never pushed over an existing record
+		// merely because this browser loaded first (see keepLocal in the hook).
+		keepLocal: applyThemeSettings ? THEME_SETTINGS_DEFAULTS : undefined,
 		toast,
 	})
 	noteLocalContextChangeRef.current = workingContextSync.noteLocalChange

@@ -8,7 +8,8 @@ import pytest
 from fastapi.testclient import TestClient
 from user_data_api_fixtures import api, as_user  # noqa: F401
 
-from atlas.modules.chat_history.user_settings_repository import normalize_settings
+from atlas.core.theme_policy import KNOWN_THEME_IDS
+from atlas.modules.chat_history.user_settings_repository import _ENUM_KEYS, normalize_settings
 
 
 @pytest.mark.parametrize("bad", [None, {}, [], True, 7, "", "x" * 1000, " light", "url(https://example.test)"])
@@ -18,15 +19,39 @@ def test_invalid_theme_values_normalize_away(bad):
     )) == {}
 
 
-def test_allowed_values_match_first_paint_catalog():
+def _bootstrap_literal(name):
     source = (Path(__file__).parents[2] / "frontend/public/theme-bootstrap.js").read_text()
-    for theme in json.loads(re.search(r"var modes = (\{[^\n]+\});", source)[1]):
+    match = re.search(rf"var {name} = (\{{[^\n]+\}});", source)
+    assert match, f"theme-bootstrap.js no longer declares `var {name}` on one line"
+    return json.loads(match[1])
+
+
+def test_allowed_values_match_first_paint_catalog():
+    """The server accepts exactly what the first-paint bootstrap can show."""
+    themes = set(_bootstrap_literal("modes"))
+    assert themes, "the bootstrap theme catalog is empty"
+    for theme in themes:
         assert normalize_settings({"theme": theme}) == {"theme": theme}
+    # Both directions: a theme the server would store must exist in the build.
+    assert set(KNOWN_THEME_IDS) == themes
+    assert set(_ENUM_KEYS["theme"]) == themes
+
     defaults = {"accent": "theme", "density": "comfortable", "width": "full", "font": "theme"}
-    for key, choices in json.loads(re.search(r"var choices = (\{[^\n]+\});", source)[1]).items():
-        for choice in [*choices, defaults[key]]:
+    choices = _bootstrap_literal("choices")
+    assert set(choices) == set(defaults)
+    for key, values in choices.items():
+        for choice in [*values, defaults[key]]:
             settings = {f"theme_{key}": choice}
             assert normalize_settings(settings) == settings
+        assert set(_ENUM_KEYS[f"theme_{key}"]) == {*values, defaults[key]}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("theme", "no-such-theme"), ("theme", "Dark"), ("theme_accent", "red"),
+    ("theme_density", "cozy"), ("theme_width", "wide"), ("theme_font", "comic-sans"),
+])
+def test_unknown_theme_values_are_not_stored(key, value):
+    assert normalize_settings({key: value}) == {}
 
 
 def test_theme_settings_round_trip_between_clients(api):  # noqa: F811

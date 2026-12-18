@@ -29,6 +29,11 @@ export function customizationFromSettings(settings) {
     .map(key => [key, settings[settingKey(key)]]))
 }
 
+// Every option a partial update names is edited: a recognized value is set,
+// and anything else resets that option to its default (sanitizeCustomization).
 export function customizationEditKeys(update) {
-  return CUSTOMIZATION_KEYS.filter(key => isCustomizationOption(key, update?.[key])).map(settingKey)
+  const source = update && typeof update === 'object' && !Array.isArray(update) ? update : {}
+  return CUSTOMIZATION_KEYS
+    .filter(key => Object.prototype.hasOwnProperty.call(source, key))
+    .map(settingKey)
 }
