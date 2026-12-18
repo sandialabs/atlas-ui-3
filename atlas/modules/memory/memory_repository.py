@@ -241,8 +241,11 @@ class MemoryRepository:
         topics = topic_names_by_memory(session, partition, [record.id])[record.id]
         out = self._to_dict(record, topics, now, full=True)
         if include_history:
+            # The history log never returns revision bodies (each up to
+            # 64 KB, kept for every edit), so they are not loaded.
             revisions = (
                 session.query(MemoryRevisionRecord)
+                .options(defer(MemoryRevisionRecord.body))
                 .filter(
                     *_in_partition(MemoryRevisionRecord, partition),
                     MemoryRevisionRecord.memory_id == record.id,

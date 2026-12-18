@@ -101,6 +101,19 @@ PYTEST_RC=$?
 echo "$PYTEST_OUT" | tail -3
 print_result $PYTEST_RC "backend unit tests"
 
+print_header "Multi-replica harness"
+# The PR changes per-turn handling in atlas/application/chat/service.py and
+# atlas/main.py, so the AGENTS.md horizontal-scaling gate applies: two real
+# replicas sharing Redis and PostgreSQL (throwaway podman containers).
+MR_LOG="$WORK/multireplica.log"
+bash "$PROJECT_ROOT/test/multireplica_tests.sh" > "$MR_LOG" 2>&1
+MR_RC=$?
+grep -E "^=+ .*(passed|failed|error)" "$MR_LOG" | tail -1
+if [ $MR_RC -ne 0 ]; then
+    echo "--- multi-replica log tail ---"; tail -40 "$MR_LOG"
+fi
+print_result $MR_RC "multi-replica harness"
+
 print_header "Summary"
 echo "Passed: $PASSED  Failed: $FAILED"
 [ "$FAILED" -eq 0 ]

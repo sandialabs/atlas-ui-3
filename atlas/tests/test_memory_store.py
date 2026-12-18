@@ -250,6 +250,32 @@ def test_unranked_listing_never_loads_bodies(service, factory, query, scope):
     assert not any("body" in sql.split("FROM")[0] for sql in seen)
 
 
+def test_history_read_does_not_load_revision_bodies(service):
+    from sqlalchemy import event
+
+    from atlas.modules.chat_history.database import get_engine
+
+    p = MemoryPartition("a@x.com", "Internal")
+    _seed_topics(service, p, "ops-notes", "network-facts")
+    m = _write(service, p)
+    service.edit(p, m["id"], old="runbook", new="staging runbook")
+    statements = []
+
+    def capture(conn, cursor, statement, params, context, executemany):
+        statements.append(statement)
+
+    engine = get_engine()
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        history = service.read(p, m["id"], include_history=True)["history"]
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert [h["revision"] for h in history] == [1, 2]
+    revision_selects = [s for s in statements if "FROM memory_revisions" in s]
+    assert revision_selects
+    assert not any("memory_revisions.body" in s for s in revision_selects)
+
+
 def test_delete_all_works_in_chunks_and_stays_in_partition(service, monkeypatch):
     from atlas.modules.memory import memory_repository
 
