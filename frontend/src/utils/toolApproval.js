@@ -36,13 +36,23 @@ export const alwaysAllowedTools = (settings) => {
 export const toolAlwaysAllowed = (settings, toolName) =>
   isToolName(toolName) && alwaysAllowedTools(settings).includes(toolName)
 
+// Why `toolName` cannot be added to the list, or null when it can:
+// 'invalid' (not a tool name), 'listed' (already on it) or 'full' (at the
+// cap). Adding past the cap is refused rather than evicting an older choice
+// the user made. The one place the add rule lives.
+export const alwaysAllowRefusal = (settings, toolName) => {
+  if (!isToolName(toolName)) return 'invalid'
+  const current = alwaysAllowedTools(settings)
+  if (current.includes(toolName)) return 'listed'
+  if (current.length >= MAX_ALWAYS_ALLOWED_TOOLS) return 'full'
+  return null
+}
+
 // The list with one tool added or removed, for an `autoApproveToolNames`
-// settings patch. Adding past the cap is refused rather than evicting an
-// older choice the user made.
+// settings patch. A refused add returns the list unchanged.
 export const withToolAlwaysAllowed = (settings, toolName) => {
   const current = alwaysAllowedTools(settings)
-  if (!isToolName(toolName) || current.includes(toolName)) return current
-  if (current.length >= MAX_ALWAYS_ALLOWED_TOOLS) return current
+  if (alwaysAllowRefusal(settings, toolName)) return current
   return [...current, toolName].sort()
 }
 
@@ -67,14 +77,21 @@ export const clientMayAutoApprove = (message, settings) => Boolean(
   message?.auto_approvable !== false
 )
 
+// Whether "Always allow" may answer this request at all, whatever the
+// user's settings: never an admin-required tool or a request the server
+// kept on the gate.
+export const alwaysAllowEligible = (message) => Boolean(
+  isToolName(message?.tool_name) &&
+  !message?.admin_required &&
+  message?.auto_approvable !== false
+)
+
 // Whether a pending request may offer "Always allow": only a request the
 // user's choices could answer in future, and only when they do not already.
 export const canOfferAlwaysAllow = (message, settings) => Boolean(
-  isToolName(message?.tool_name) &&
-  !message?.admin_required &&
-  message?.auto_approvable !== false &&
-  !userChoiceCovers(message, settings) &&
-  alwaysAllowedTools(settings).length < MAX_ALWAYS_ALLOWED_TOOLS
+  alwaysAllowEligible(message) &&
+  !settings?.autoApproveTools &&
+  alwaysAllowRefusal(settings, message.tool_name) === null
 )
 
 // What the server is told: the switch and the list travel together, on the

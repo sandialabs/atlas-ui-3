@@ -19,6 +19,7 @@ import {
   approvalReason,
   autoApprovePublication,
   autoApprovePublicationKey,
+  alwaysAllowRefusal,
   canOfferAlwaysAllow,
   clientMayAutoApprove,
   toolAlwaysAllowed,
@@ -114,6 +115,19 @@ describe('Always allow rules', () => {
     const full = { autoApproveToolNames: Array.from({ length: MAX_ALWAYS_ALLOWED_TOOLS }, (_, i) => `t${i}`) }
     expect(withToolAlwaysAllowed(full, 'one_more')).toHaveLength(MAX_ALWAYS_ALLOWED_TOOLS)
     expect(canOfferAlwaysAllow({ ...pending, tool_name: 'one_more' }, full)).toBe(false)
+  })
+
+  it('says why a tool cannot be added, so a full list is never confused with a bad name', () => {
+    const settings = { autoApproveToolNames: ['b_tool'] }
+    expect(alwaysAllowRefusal(settings, 'a_tool')).toBeNull()
+    expect(alwaysAllowRefusal(settings, 'b_tool')).toBe('listed')
+    expect(alwaysAllowRefusal(settings, '')).toBe('invalid')
+    expect(alwaysAllowRefusal(settings, 'x'.repeat(257))).toBe('invalid')
+    const full = { autoApproveToolNames: Array.from({ length: MAX_ALWAYS_ALLOWED_TOOLS }, (_, i) => `t${i}`) }
+    expect(alwaysAllowRefusal(full, 'one_more')).toBe('full')
+    // An invalid name is refused as invalid even when the list is full.
+    expect(alwaysAllowRefusal(full, '')).toBe('invalid')
+    expect(withToolAlwaysAllowed(settings, '')).toEqual(['b_tool'])
   })
 
   it('publishes the switch and the list together, with a stable key', () => {

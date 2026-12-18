@@ -3,11 +3,12 @@ import { useChat } from '../contexts/ChatContext'
 import { useToast } from './ui/toastContext'
 import {
   AUTO_APPROVE_SETTINGS_LOCATION,
+  alwaysAllowEligible,
+  alwaysAllowRefusal,
   approvalReason,
   canOfferAlwaysAllow,
   clientMayAutoApprove,
   resolveAutoApproved,
-  toolAlwaysAllowed,
   userChoiceCovers,
   withToolAlwaysAllowed,
 } from '../utils/toolApproval'
@@ -182,7 +183,13 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
   // as the switch. Undone from Tools and Settings > General.
   const handleAlwaysAllow = () => {
     if (resolvedStatus !== 'pending' || autoApprovalSentRef.current) return
-    if (!canOfferAlwaysAllow(message, settings)) return
+    // One snapshot of the settings for the whole click, read now rather than
+    // at render: another tab may have changed them since, and a list built
+    // from render state would quietly put back a tool that tab removed. The
+    // guard itself depends only on the request, so a cross-tab change can
+    // neither let through a call that must ask nor block one that may not.
+    if (!alwaysAllowEligible(message)) return
+    const latest = readLatestSettings?.() || settings
     const sent = sendApprovalResponse({
       type: 'tool_approval_response',
       tool_call_id: message.tool_call_id,
@@ -197,25 +204,21 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     autoApprovalSentRef.current = true
     setDecision('approved')
     updateToolResult?.(message.tool_call_id, resultPatch(message, { status: 'approved', auto_approved: false }))
-    // Build the new list from the settings as they stand now, not as they
-    // stood at render: another tab may have removed a tool since, and a
-    // list built from render state would quietly put it back.
-    // The button is offered only while the switch is off (canOfferAlwaysAllow),
-    // so the switch matters here only if another tab turned it on after this
-    // card rendered. The save still checks just the per-tool entry: the user
-    // asked for this tool, and that tab may turn the switch off again.
-    const latest = readLatestSettings?.() || settings
-    if (toolAlwaysAllowed(latest, message.tool_name)) return
-    // withToolAlwaysAllowed owns the cap: if it leaves the tool out, the list
-    // is full, so the toast and the save follow one rule.
-    const next = withToolAlwaysAllowed(latest, message.tool_name)
-    if (!next.includes(message.tool_name)) {
+    // The save checks just the per-tool entry, even if another tab turned
+    // the all-tools switch on: the user asked for this tool, and that tab may
+    // turn the switch off again. alwaysAllowRefusal owns the add rule, so the
+    // toast and the save cannot disagree about why a tool was left off.
+    const refusal = alwaysAllowRefusal(latest, message.tool_name)
+    if (refusal === 'full') {
       toastRef.current.info(
         `Approved this call, but ${message.tool_name} was not saved: the Always allowed tools list is full. Remove a tool in ${AUTO_APPROVE_SETTINGS_LOCATION} to make room.`
       )
       return
     }
-    updateSettings?.({ autoApproveToolNames: next })
+    // 'listed': another tab already saved it. 'invalid' cannot reach here
+    // (alwaysAllowEligible checks the name), and there is nothing to save.
+    if (refusal) return
+    updateSettings?.({ autoApproveToolNames: withToolAlwaysAllowed(latest, message.tool_name) })
   }
 
   const alwaysAllowButton = offerAlwaysAllow ? (
