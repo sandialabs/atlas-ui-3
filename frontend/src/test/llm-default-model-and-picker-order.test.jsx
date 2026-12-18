@@ -138,6 +138,53 @@ describe('useChatConfig starting model from llmconfig.yml', () => {
     await waitFor(() => expect(result.current.currentModel).toBe('static-b'))
     expect(result.current.defaultModel).toBe('static-b')
     expect(calledDefaultEndpoint()).toBe(false)
+    // An automatic default is flagged so the roaming settings never pin it
+    // as the user's choice (issue #1306); a pick clears the flag.
+    expect(result.current.currentModelAuto).toBe(true)
+    act(() => result.current.setCurrentModel('static-a'))
+    expect(result.current.currentModelAuto).toBe(false)
+  })
+
+  it('returns a picked model to the configured default when the account preference is cleared', async () => {
+    localStorage.setItem(`chatui-current-model:${USER}`, 'static-a')
+    mockFetch(config({ llm_gateways: [GATEWAY], default_model: 'static-b' }))
+    const { result } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(result.current.currentModel).toBe('static-a'))
+    expect(result.current.currentModelAuto).toBe(false)
+    act(() => result.current.resetCurrentModelToDefault())
+    expect(result.current.currentModel).toBe('static-b')
+    // Chosen by Atlas again, so the roaming settings do not save it back.
+    expect(result.current.currentModelAuto).toBe(true)
+    expect(localStorage.getItem(`chatui-current-model-auto:${USER}`)).toBe('1')
+  })
+
+  it('upgrades a cleared preference to the team default the server confirms', async () => {
+    localStorage.setItem(`chatui-current-model:${USER}`, 'static-b')
+    mockFetch(config())
+    const { result } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(result.current.currentModel).toBe('static-b'))
+    act(() => result.current.resetCurrentModelToDefault())
+    await waitFor(() => expect(result.current.currentModel).toBe(ALPHA_KEY))
+    expect(result.current.currentModelAuto).toBe(true)
+  })
+
+  it('a cleared preference in a gateway-only deployment follows the server default, never the cached pick', async () => {
+    localStorage.setItem(`chatui-current-model:${USER}`, ALPHA_KEY)
+    let release
+    defaultModelResponse = () => new Promise(r => { release = () => r({ ok: true, json: async () => (
+      { model: 'enterprise::team-alpha::gpt-4.1', source: 'configured' }) }) })
+    mockFetch(config({ models: [] }))
+    const { result } = renderHook(() => useChatConfig())
+    await waitFor(() => expect(result.current.currentModel).toBe(ALPHA_KEY))
+    expect(result.current.currentModelAuto).toBe(false)
+    act(() => result.current.resetCurrentModelToDefault())
+    // Until the lookup answers, the shown model is no longer the user's pick.
+    expect(result.current.currentModelAuto).toBe(true)
+    expect(localStorage.getItem(`chatui-current-model-auto:${USER}`)).toBe('1')
+    await waitFor(() => expect(release).toBeTypeOf('function'))
+    await act(async () => release())
+    await waitFor(() => expect(result.current.currentModel).toBe('enterprise::team-alpha::gpt-4.1'))
+    expect(result.current.currentModelAuto).toBe(true)
   })
 
   it('starts a fresh session on the default LiteLLM team model the server confirms', async () => {

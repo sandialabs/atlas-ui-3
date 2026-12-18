@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import { parseGatewayModelKey, rememberTeamLabel, withGatewayModel } from '../../utils/gatewayModels'
 import { isKnownUser, userStorageKey } from '../../utils/userStorage'
 import { DEFAULT_AUDIO_CONFIG } from '../../utils/audioControls'
+import { calculateBackoffDelay } from '../usePollingWithBackoff'
 
 const DEFAULT_FEATURES = {
   workspaces: false,
@@ -305,6 +306,12 @@ export function useChatConfig() {
   // Shell responses must not overwrite state once full config has been applied,
   // since shell data is less complete (no tools, no per-user model fields, etc.).
   const fullConfigAppliedRef = useRef(false)
+  // The same fact as state, for consumers that must wait for the live tool,
+  // prompt and source lists (not the cached or shell ones) -- e.g. restoring
+  // the account's working context, which is revalidated against them.
+  // Held as the account it was loaded for: the live lists belong to that
+  // account, so another one signing in is not "loaded" until its own arrive.
+  const [fullConfigUser, setFullConfigUser] = useState(null)
 
   // Apply a config response object to state.
   // When isShell=true, tools/prompts/RAG fields are not present and are left unchanged.
@@ -366,7 +373,13 @@ export function useChatConfig() {
       if (!res.ok) return null
       const cfg = await res.json()
       // Skip shell application if the full config has already been applied, to avoid
-      // overwriting more-complete data with partial shell data in a race.
+      // overwriting more-complete data with partial shell data in a race --
+      // unless it names another account: then the applied lists are the
+      // previous account's, and the full config must load again for this one.
+      const shellUser = cfg.user || 'Unknown'
+      if (fullConfigAppliedRef.current && shellUser !== userRef.current) {
+        fullConfigAppliedRef.current = false
+      }
       if (!fullConfigAppliedRef.current) {
         applyConfig(cfg, true)
       }
@@ -377,6 +390,22 @@ export function useChatConfig() {
     }
   }, [applyConfig])
 
+  // Until a full /api/config has loaded, a failed one is retried with
+  // backoff. A cached or shell config keeps the UI usable meanwhile, but
+  // anything that waits for the live lists (restoring the account's working
+  // context, issue #1306) would otherwise stay off for the whole session.
+  const fullRetryTimerRef = useRef(null)
+  const fullFailuresRef = useRef(0)
+  const unmountedRef = useRef(false)
+  const fetchFullConfigRef = useRef(null)
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+      if (fullRetryTimerRef.current) { clearTimeout(fullRetryTimerRef.current); fullRetryTimerRef.current = null }
+    }
+  }, [])
+
   // Phase 2: Fetch full /api/config (includes tools, prompts, RAG - slower)
   const fetchFullConfig = useCallback(async () => {
     try {
@@ -384,7 +413,10 @@ export function useChatConfig() {
       if (!res.ok) throw new Error(res.status)
       const cfg = await res.json()
       fullConfigAppliedRef.current = true
+      fullFailuresRef.current = 0
+      if (fullRetryTimerRef.current) { clearTimeout(fullRetryTimerRef.current); fullRetryTimerRef.current = null }
       applyConfig(cfg, false)
+      setFullConfigUser(cfg.user || 'Unknown')
       // Cache the full response for next page load
       writeCachedConfig(cfg)
       return cfg
@@ -407,9 +439,17 @@ export function useChatConfig() {
         setFileUpload(DEFAULT_FILE_UPLOAD)
         setAgentModeAvailable(false)
       }
+      if (!fullConfigAppliedRef.current && !unmountedRef.current && !fullRetryTimerRef.current) {
+        fullFailuresRef.current += 1
+        fullRetryTimerRef.current = setTimeout(() => {
+          fullRetryTimerRef.current = null
+          if (!fullConfigAppliedRef.current && !unmountedRef.current) fetchFullConfigRef.current?.()
+        }, calculateBackoffDelay(fullFailuresRef.current, 2000, 120000))
+      }
       return null
     }
   }, [applyConfig])
+  fetchFullConfigRef.current = fetchFullConfig
 
   // Combined fetch: shell first (fast), then full config (slow)
   const fetchConfig = useCallback(async () => {
@@ -453,6 +493,9 @@ export function useChatConfig() {
   // rather than picked by the user; only such a selection may be upgraded
   // when the server's default-model lookup answers.
   const autoSelectedRef = useRef(false)
+  // The same fact as state, so the account's roaming settings (issue #1306)
+  // store only a model the user picked and never pin a deployment default.
+  const [currentModelAuto, setCurrentModelAuto] = useState(false)
   useEffect(() => {
     // Runs once per user once the config names at least one model source:
     // static models, or in a gateway-only deployment the gateways, whose
@@ -480,6 +523,7 @@ export function useChatConfig() {
       restoredForUserRef.current = user
       modelOwnerRef.current = user
       autoSelectedRef.current = auto
+      setCurrentModelAuto(!!auto)
       setCurrentModel(model)
       currentModelRef.current = model
       writeSavedModel(user, model, { auto })
@@ -560,9 +604,48 @@ export function useChatConfig() {
       currentModelRef.current = fallback
       modelOwnerRef.current = user
       autoSelectedRef.current = true
+      setCurrentModelAuto(true)
       writeSavedModel(user, fallback, { auto: true })
     })()
   }, [user, currentModel, models, llmGateways, defaultModel])
+
+  // Return the selection to the deployment's default, as Atlas chose it (not
+  // a pick): used when the account's saved model preference was cleared, so
+  // a model this browser remembers is not promoted back into the account.
+  // Starts on the static default at once; a LiteLLM team default is
+  // confirmed by the server and replaces it unless the user picks meanwhile.
+  const resetCurrentModelToDefault = useCallback(() => {
+    const forUser = userRef.current
+    if (!isKnownUser(forUser)) return
+    const cfg = { models, llm_gateways: llmGateways, default_model: defaultModel }
+    const applyDefault = model => {
+      setCurrentModel(model)
+      currentModelRef.current = model
+      modelOwnerRef.current = forUser
+      autoSelectedRef.current = true
+      setCurrentModelAuto(true)
+      writeSavedModel(forUser, model, { auto: true })
+    }
+    const fallback = defaultModelOf(cfg)
+    if (fallback) {
+      applyDefault(fallback)
+    } else {
+      // No static model to fall back to (a gateway-only deployment): the
+      // shown model stays until the lookup below answers, but it is no longer
+      // the user's pick. Marking it automatic now keeps it from being saved
+      // over the cleared preference and lets the lookup replace it.
+      modelOwnerRef.current = forUser
+      autoSelectedRef.current = true
+      setCurrentModelAuto(true)
+      if (currentModelRef.current) writeSavedModel(forUser, currentModelRef.current, { auto: true })
+    }
+    if (!hasGatewayDefault(cfg)) return
+    ;(async () => {
+      const serverModel = await fetchServerDefaultModel(forUser)
+      if (userRef.current !== forUser || !autoSelectedRef.current) return
+      if (serverModel && serverModel !== currentModelRef.current) applyDefault(serverModel)
+    })()
+  }, [models, llmGateways, defaultModel])
 
   // The current gateway model joins the list so every "look up the current
   // model's capabilities" call site finds it like any configured model.
@@ -589,6 +672,8 @@ export function useChatConfig() {
     isCanvasOpen,
     setIsCanvasOpen,
     currentModel,
+    currentModelAuto,
+    resetCurrentModelToDefault,
     setCurrentModel: (model) => {
       setCurrentModel(model)
       currentModelRef.current = model
@@ -597,6 +682,7 @@ export function useChatConfig() {
       // user's own pick, so no default lookup may replace it.
       modelOwnerRef.current = userRef.current
       autoSelectedRef.current = false
+      setCurrentModelAuto(false)
       writeSavedModel(userRef.current, model)
     },
     agentModeAvailable,
@@ -607,6 +693,7 @@ export function useChatConfig() {
     fileExtraction,
     fileUpload,
     configReady,
+    fullConfigLoaded: fullConfigUser !== null && fullConfigUser === user,
     refreshConfig: fetchConfig, // Allow manual refresh of config (e.g., after MCP reload)
   }
 }

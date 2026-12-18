@@ -196,8 +196,8 @@ const ELICITATION = {
 }
 
 function ThemeHandle() {
-  const { setTheme, setAllowedThemes } = useTheme()
-  // Browser contrast fixture intentionally enables all 55 locally bundled
+  const { setTheme, setAllowedThemes, setCustomization } = useTheme()
+  // Browser contrast fixture intentionally enables every locally bundled
   // themes. Production still defaults to the administrator's Light/Dark policy.
   useEffect(() => {
     setAllowedThemes(THEME_REGISTRY.map(theme => theme.id))
@@ -205,6 +205,7 @@ function ThemeHandle() {
   useEffect(() => {
     window.__atlasContrastFixture = {
       setTheme(id) { flushSync(() => setTheme(id)) },
+      setAccent(accent) { flushSync(() => setCustomization({ accent })) },
       // Pages load their (stubbed) data in effects; resolve once every
       // stubbed fetch has settled and React has committed the result.
       async ready() {
@@ -221,7 +222,7 @@ function ThemeHandle() {
         return false
       },
     }
-  }, [setTheme])
+  }, [setTheme, setCustomization])
   return null
 }
 

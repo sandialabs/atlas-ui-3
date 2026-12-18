@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Browser-check text contrast of the shipped Atlas components in all 55 themes.
+"""Browser-check text contrast of the shipped Atlas components in every theme.
 
 PR #1175 review: instead of styling hand-copied class names, this mounts the
 real React components (scripts/contrast-fixture/fixture.jsx: log bodies,
@@ -9,6 +9,8 @@ window/button/input chrome) against the production stylesheets from
 `npm run build` (the shared index-*.css plus, per theme, only that theme's
 lazily loaded assets/retro/<id>.css), switches through every registered theme,
 and measures every rendered text node, at rest and in the hovered state.
+Light, Dark and the modern tier (issue #1308) are also measured once per
+accent preset, since a user may layer any preset over them.
 
 Measurement:
 - Text color is composited over its real background: the element's own and
@@ -277,11 +279,13 @@ function runChecks() {
       sheet.media = sheet.getAttribute('data-retro-css') === item.id ? 'all' : 'not all';
     }
     fixture.setTheme(item.id);
+    fixture.setAccent(item.accent || 'theme');
     pseudoCache = new Map();
     pseudoSeen = new Set();
     const html = document.documentElement;
     const actualTheme = html.getAttribute('data-atlas-theme');
-    const result = { id: item.id, mode: item.mode, actualTheme, actualMode: getComputedStyle(html).colorScheme,
+    const result = { id: item.id, accent: item.accent || null, mode: item.mode, actualTheme,
+                     actualAccent: html.getAttribute('data-atlas-accent'), actualMode: getComputedStyle(html).colorScheme,
                      measured: 0, passed: 0, exempt: [], regionCounts: {}, failures: [], unmeasurable: [], hovered: 0 };
     for (const pass of ['rest', 'hover']) {
       const hovered = pass === 'hover' ? [...root.querySelectorAll(HOVERABLE)] : [];
@@ -345,6 +349,7 @@ function runChecks() {
     result.badgeCount = Object.keys(result.badgePairs).length;
     result.pass = result.failures.length === 0 && result.invariantBadges && result.badgeCount > 0 &&
       result.actualTheme === item.id && result.actualMode === item.mode &&
+      result.actualAccent === (item.accent || null) &&
       result.focus.width === '3px' && result.focus.button >= FOCUS_MIN && result.focus.window >= FOCUS_MIN;
     results.push(result);
   }
@@ -370,9 +375,18 @@ def expected_themes():
         expected_id = LEGACY_IDS.get(item['id'], item['slug'][3:])
         if entry['id'] != expected_id:
             raise RuntimeError('Incorrect ID for '+item['slug'])
-    return [{'id': 'dark', 'mode': 'dark'}, {'id': 'light', 'mode': 'light'}] + [
+    modern_source = (FRONTEND/'src/themes/modernThemes.generated.js').read_text()
+    modern = re.search(r'MODERN_THEMES = Object\.freeze\(\s*(\[.*?\])\.map\(', modern_source, re.S)
+    presets = re.search(r'ACCENT_PRESETS = Object\.freeze\(\s*(\[.*?\])\.map\(', modern_source, re.S)
+    if not modern or not presets:
+        raise RuntimeError('Could not read generated modern theme registry')
+    modern = [{'id': item['id'], 'mode': item['mode']} for item in json.loads(modern.group(1))]
+    base = [{'id': 'dark', 'mode': 'dark'}, {'id': 'light', 'mode': 'light'}]
+    accents = [{**theme, 'accent': preset['id']}
+               for theme in base + modern for preset in json.loads(presets.group(1))]
+    return base + modern + [
         {'id': item['id'], 'mode': item['mode']} for item in entries
-    ]
+    ] + accents
 
 
 def build_fixture(out_dir, timeout):
@@ -411,7 +425,8 @@ def production_css():
 def summarize(rows):
     lines = []
     for row in rows:
-        lines.append(f"{'PASS' if row['pass'] else 'FAIL'} {row['id']:<22} measured={row['measured']:<4} "
+        label = row['id'] + ('+' + row['accent'] if row.get('accent') else '')
+        lines.append(f"{'PASS' if row['pass'] else 'FAIL'} {label:<30} measured={row['measured']:<4} "
                      f"hovered={row['hovered']:<4} failures={len(row['failures']):<3} "
                      f"unmeasurable={len(row['unmeasurable']):<3} focus={row['focus']['button']}/{row['focus']['window']} "
                      f"badges={row['badgeCount']}{'' if row['invariantBadges'] else ' (theme-dependent!)'}")
@@ -427,6 +442,8 @@ def summarize(rows):
                          f"({item['reason']}) [{item['node']}]")
         if row['actualMode'] != row['mode'] or row['actualTheme'] != row['id']:
             lines.append(f"    FAIL theme/mode: expected {row['id']}/{row['mode']}, got {row['actualTheme']}/{row['actualMode']}")
+        if row.get('actualAccent') != row.get('accent'):
+            lines.append(f"    FAIL accent: expected {row.get('accent')}, got {row.get('actualAccent')}")
         if row['focus']['width'] != '3px':
             lines.append(f"    FAIL focus ring width {row['focus']['width']}")
     return '\n'.join(lines)
@@ -434,9 +451,15 @@ def summarize(rows):
 
 def run(chrome, timeout, report=None, fixture_js=None):
     entries = expected_themes()
-    assert len(entries) == 55
+    themes = {item['id'] for item in entries}
     css, theme_css = production_css()
-    retro_ids = sorted(item['id'] for item in entries if item['id'] not in ('dark', 'light'))
+    modern_ids = {item['id'] for item in entries if item.get('accent')} - {'dark', 'light'}
+    retro_ids = sorted(themes - {'dark', 'light'} - modern_ids)
+    if len(retro_ids) != 53:
+        raise RuntimeError('Expected 53 retro themes, got '+str(len(retro_ids)))
+    for theme in sorted(modern_ids):
+        if f'[data-atlas-theme="{theme}"]' not in css and f'[data-atlas-theme={theme}]' not in css:
+            raise RuntimeError('Modern theme CSS missing from the main bundle: '+theme)
     if sorted(theme_css) != retro_ids:
         raise RuntimeError('dist/assets/retro/ does not match the registry: '
                            +str(sorted(set(theme_css) ^ set(retro_ids))))
@@ -481,8 +504,8 @@ def run(chrome, timeout, report=None, fixture_js=None):
         rows = json.loads(html.unescape(output.group(1)))
         if isinstance(rows, dict) and 'fatal' in rows:
             raise RuntimeError('Fixture check crashed: '+rows['fatal'][:1500])
-    if len(rows) != 55:
-        raise RuntimeError('Expected 55 browser tests, got '+str(len(rows)))
+    if len(rows) != len(entries):
+        raise RuntimeError(f'Expected {len(entries)} browser tests, got '+str(len(rows)))
     for row in rows:
         empty = [name for name in row['regions'] if not row['regionCounts'].get(name)]
         if empty or len(row['regions']) < MIN_REGIONS:
@@ -497,7 +520,7 @@ def run(chrome, timeout, report=None, fixture_js=None):
     failed_pairs = sum(len(row['failures']) for row in rows)
     exempt = sum(len(row.get('exempt', [])) for row in rows)
     regions = sorted(set().union(*(row['regions'] for row in rows)))
-    print(f'Chrome component check: {55-len(failures)}/55 themes passed; {measured} text pairs measured '
+    print(f'Chrome component check: {len(rows)-len(failures)}/{len(rows)} theme/accent combinations passed; {measured} text pairs measured '
           f'(rest + hover) on the real Header, Settings, transcript, tool/approval, agent-input, '
           f'conversation-metadata, composer-notice, chat-side panel and routed-page components ({len(regions)} regions); '
           f'{exempt} disabled-control pairs listed; {failed_pairs} below {TEXT_MIN}:1; '

@@ -15,12 +15,14 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import desc
+from sqlalchemy import desc, func
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from atlas.core.user_identity import normalize_user_email
+from atlas.core.user_identity import require_user_email
 
 from .models import UserWorkspaceRecord
+from .prompt_library_storage import is_transient_conflict
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +31,10 @@ logger = logging.getLogger(__name__)
 # are far above any realistic selection count.
 MAX_SELECTION_ITEMS = 500
 MAX_SELECTION_KEY_LEN = 300
+# Storage-growth guard: workspaces per user. The check in ``create_workspace``
+# is per-request (count, then insert), so simultaneous creates on other
+# replicas can exceed it by a few; that is acceptable for this purpose.
+MAX_WORKSPACES_PER_USER = 200
 
 # The stored config is a closed shape: unknown keys are dropped rather than
 # persisted, so the blob the UI reads back is always the schema below. Adding a
@@ -43,6 +49,43 @@ EMPTY_CONFIG: Dict[str, Any] = {
     "selected_data_sources": [],
     "rag_enabled": False,
 }
+
+
+class StorageCommitUncertain(Exception):
+    """The commit raised, so it is unknown whether the change was stored.
+
+    Deliberately not a ``SQLAlchemyError``: callers that treat database errors
+    as "not saved" must not catch it by accident.
+    """
+
+
+class WorkspaceLimitReached(Exception):
+    """The user already owns ``MAX_WORKSPACES_PER_USER`` workspaces.
+
+    Deliberately not a ``SQLAlchemyError``: it is a policy refusal, not a
+    storage failure.
+    """
+
+
+def _commit(session: Session) -> None:
+    """Commit, mapping an indeterminate failure to ``StorageCommitUncertain``.
+
+    ``IntegrityError`` and a transient write-write conflict (a serialization
+    failure, deadlock or DuckDB write conflict: the database refused the
+    commit) are definite failures and propagate unchanged.
+    """
+    try:
+        session.commit()
+    except IntegrityError:
+        raise
+    except SQLAlchemyError as exc:
+        try:
+            session.rollback()
+        except Exception:
+            logger.warning("Rollback after failed workspace commit also failed", exc_info=True)
+        if is_transient_conflict(exc):
+            raise
+        raise StorageCommitUncertain("Workspace commit outcome is unknown") from exc
 
 
 def _normalize_key_list(value: Any) -> List[str]:
@@ -88,6 +131,18 @@ def normalize_config(config: Any) -> Dict[str, Any]:
     return normalized
 
 
+def _iso_utc(value: Optional[datetime]) -> Optional[str]:
+    """ISO-8601 in UTC, so a value built at flush matches one read back later.
+
+    Some backends (DuckDB) return aware datetimes in the session's local zone.
+    """
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
 class WorkspaceRepository:
     """Handles CRUD for per-user workspaces."""
 
@@ -111,13 +166,13 @@ class WorkspaceRepository:
             "name": record.name,
             "description": record.description,
             "config": normalize_config(config),
-            "created_at": record.created_at.isoformat() if record.created_at else None,
-            "updated_at": record.updated_at.isoformat() if record.updated_at else None,
+            "created_at": _iso_utc(record.created_at),
+            "updated_at": _iso_utc(record.updated_at),
         }
 
     def list_workspaces(self, user_email: str) -> List[Dict[str, Any]]:
         """Return all workspaces for a user, most recently updated first."""
-        user_email = normalize_user_email(user_email)
+        user_email = require_user_email(user_email)
         with self._get_session() as session:
             records = (
                 session.query(UserWorkspaceRecord)
@@ -131,7 +186,7 @@ class WorkspaceRepository:
         self, workspace_id: str, user_email: str
     ) -> Optional[Dict[str, Any]]:
         """Return a single workspace owned by the user, or None."""
-        user_email = normalize_user_email(user_email)
+        user_email = require_user_email(user_email)
         with self._get_session() as session:
             record = self._find(session, workspace_id, user_email)
             return self._to_dict(record) if record else None
@@ -157,8 +212,15 @@ class WorkspaceRepository:
         description: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a workspace for the user and return it."""
-        user_email = normalize_user_email(user_email)
+        user_email = require_user_email(user_email)
         with self._get_session() as session:
+            existing = (
+                session.query(func.count(UserWorkspaceRecord.id))
+                .filter(UserWorkspaceRecord.user_email == user_email)
+                .scalar()
+            )
+            if existing >= MAX_WORKSPACES_PER_USER:
+                raise WorkspaceLimitReached()
             record = UserWorkspaceRecord(
                 user_email=user_email,
                 name=name.strip(),
@@ -166,10 +228,13 @@ class WorkspaceRepository:
                 config_json=json.dumps(normalize_config(config)),
             )
             session.add(record)
-            session.commit()
-            session.refresh(record)
-            logger.info("Created workspace %s for %s", record.id, user_email)
-            return self._to_dict(record)
+            # Flush assigns the Python-side defaults (id, timestamps); build the
+            # result before commit so nothing after a successful commit can fail.
+            session.flush()
+            result = self._to_dict(record)
+            _commit(session)
+            logger.info("Created workspace %s for %s", result["id"], user_email)
+            return result
 
     def update_workspace(
         self,
@@ -185,7 +250,7 @@ class WorkspaceRepository:
         holds the full selection state, and a merge would make it impossible to
         clear a selection list.
         """
-        user_email = normalize_user_email(user_email)
+        user_email = require_user_email(user_email)
         with self._get_session() as session:
             record = self._find(session, workspace_id, user_email)
             if not record:
@@ -197,18 +262,20 @@ class WorkspaceRepository:
             if config is not None:
                 record.config_json = json.dumps(normalize_config(config))
             record.updated_at = datetime.now(timezone.utc)
-            session.commit()
-            session.refresh(record)
-            return self._to_dict(record)
+            session.flush()
+            result = self._to_dict(record)
+            _commit(session)
+            return result
 
     def delete_workspace(self, workspace_id: str, user_email: str) -> bool:
         """Delete a workspace owned by the user. Returns True if a row was removed."""
-        user_email = normalize_user_email(user_email)
+        user_email = require_user_email(user_email)
         with self._get_session() as session:
             record = self._find(session, workspace_id, user_email)
             if not record:
                 return False
             session.delete(record)
-            session.commit()
+            session.flush()
+            _commit(session)
             logger.info("Deleted workspace %s for %s", workspace_id, user_email)
             return True

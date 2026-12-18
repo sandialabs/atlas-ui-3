@@ -1,0 +1,6 @@
+# Source for pip-audit-requirements.txt. The security workflow installs that
+# hash-locked file with pip install --require-hashes on Python 3.11.
+# pip-api depends on pip, so --allow-unsafe pins that package too.
+# Regenerate from this directory:
+#   pip-compile --allow-unsafe --generate-hashes --no-strip-extras --output-file=pip-audit-requirements.txt pip-audit.in
+pip-audit==2.10.1

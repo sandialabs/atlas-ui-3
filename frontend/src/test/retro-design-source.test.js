@@ -55,12 +55,25 @@ const indexCss = readFileSync('src/index.css', 'utf8')
 function baseGray(id, weight) {
   const entry = THEME_REGISTRY.find(t => t.id === id)
   if (entry.reference) return themeGray(id, weight)
+  if (isModern(id)) {
+    return contentTokens(id).match(new RegExp(`--gray-${weight}:\\s*(\\d+)\\s+(\\d+)\\s+(\\d+);`))
+      .slice(1).map(Number)
+  }
   return indexCss.match(new RegExp(`\\[data-theme="${entry.mode}"\\]\\s*\\{([^}]+)\\}`))[1]
     .match(new RegExp(`--gray-${weight}:\\s*(\\d+)\\s+(\\d+)\\s+(\\d+);`)).slice(1).map(Number)
 }
 
-// The generated content-alias block (last rule for the theme).
+const modernCss = readFileSync('src/themes/modernThemes.generated.css', 'utf8')
+const isModern = id => THEME_REGISTRY.find(t => t.id === id)?.group in { Modern: 1, Accessibility: 1 }
+
+// The generated content-alias block (last rule for the theme). Modern
+// themes (issue #1308) declare ramp and aliases in their first block.
 function contentTokens(id) {
+  if (isModern(id)) {
+    const block = modernCss.match(new RegExp(`\\[data-atlas-theme="${id}"\\]\\s*\\{([^}]+)\\}`))
+    if (!block) throw new Error(`Missing content aliases for ${id}`)
+    return block[1]
+  }
   const source = id === 'dark' || id === 'light' ? baseAdapter : catalogAdapter
   const blocks = [...source.matchAll(new RegExp(`\\[data-atlas-theme="${id}"\\]\\s*\\{([^}]+)\\}`, 'g'))]
   if (!blocks.length) throw new Error(`Missing content aliases for ${id}`)

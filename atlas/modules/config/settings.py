@@ -967,6 +967,17 @@ class AppSettings(BaseSettings):
 
     # Feature flags
     feature_workspaces_enabled: bool = False
+    feature_user_settings_sync_enabled: bool = Field(
+        False,
+        description=(
+            "Opt-in: store per-user working-context preferences (active workspace, "
+            "selected tools/prompts/data sources, RAG toggle, active prompt, selected "
+            "model, agent mode) server-side so they follow the user across browsers "
+            "and devices. Only effective when chat history or workspaces is enabled; "
+            "while off, /api/user-settings is 404 and the client never syncs."
+        ),
+        validation_alias=AliasChoices("FEATURE_USER_SETTINGS_SYNC_ENABLED"),
+    )
     feature_tools_enabled: bool = False
     feature_marketplace_enabled: bool = False
     feature_files_panel_enabled: bool = False
@@ -1139,14 +1150,40 @@ class AppSettings(BaseSettings):
     def workspaces_effective(self) -> bool:
         """Whether the workspace switcher is actually usable.
 
-        Workspaces persist as per-user rows in the chat-history database, so
-        like custom prompts the feature is only effective when chat history is
-        also enabled. This derived flag is the authoritative gate shared by the
-        config payload and the workspace CRUD routes.
+        Workspaces persist as per-user rows in the configured persistent
+        database independently of chat history: enabling workspaces
+        initializes the database, but never saves conversations. This derived
+        flag is the authoritative gate shared by the config payload and the
+        workspace CRUD routes.
+        """
+        return bool(self.feature_workspaces_enabled)
+
+    @property
+    def user_settings_sync_effective(self) -> bool:
+        """Whether per-user working-context settings are stored server-side.
+
+        Only rides on deployments that already opted into a persistent
+        database (chat history or workspaces), so enabling it never creates a
+        database for a deployment that had none.
         """
         return bool(
-            self.feature_workspaces_enabled and self.feature_chat_history_enabled
+            self.feature_user_settings_sync_enabled
+            and (self.feature_chat_history_enabled or self.feature_workspaces_enabled)
         )
+
+    @property
+    def persistent_user_data_enabled(self) -> bool:
+        """Whether the persistent database is initialized at all.
+
+        True when any feature that stores data there is on: chat history,
+        workspaces, or user settings sync.
+        """
+        return bool(
+            self.feature_chat_history_enabled
+            or self.workspaces_effective
+            or self.user_settings_sync_effective
+        )
+
     chat_history_db_url: str = Field(
         default="duckdb:///data/chat_history.db",
         description="Database URL for chat history. Use duckdb:///path for local, postgresql://... for production",
@@ -1234,12 +1271,6 @@ class AppSettings(BaseSettings):
                     "and the user has not picked one. Must name a defined level; "
                     "otherwise the first defined level is used",
         validation_alias=AliasChoices("COMPLIANCE_DEFAULT_LEVEL"),
-    )
-    # Email domain whitelist feature gate
-    feature_domain_whitelist_enabled: bool = Field(
-        False,
-        description="Enable email domain whitelist restriction (configured in domain-whitelist.json)",
-        validation_alias=AliasChoices("FEATURE_DOMAIN_WHITELIST_ENABLED", "FEATURE_DOE_LAB_CHECK_ENABLED"),
     )
     # File content extraction feature gate
     feature_file_content_extraction_enabled: bool = Field(

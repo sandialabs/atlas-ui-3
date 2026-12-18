@@ -89,7 +89,6 @@ from atlas.application.chat.runs.remote_run_frames import steer_finished_frame
 from atlas.application.chat.service import UNSET, DownloadError
 from atlas.core.auth import resolve_user_from_auth_header_async
 from atlas.core.auth_mode import validate_auth_modes
-from atlas.core.domain_whitelist_middleware import DomainWhitelistMiddleware
 from atlas.core.log_sanitizer import sanitize_for_logging, summarize_tool_approval_response_for_logging
 from atlas.core.metrics_logger import log_metric
 
@@ -167,6 +166,7 @@ from atlas.routes.session_check_routes import router as session_check_router
 from atlas.routes.suggestion_routes import suggestion_router
 from atlas.routes.telemetry_routes import telemetry_router
 from atlas.routes.user_prompt_routes import router as user_prompt_router
+from atlas.routes.user_settings_routes import router as user_settings_router
 from atlas.routes.workspace_routes import router as workspace_router
 from atlas.version import VERSION
 
@@ -1764,12 +1764,6 @@ if config.app_settings.feature_oidc_auth_enabled:
 # OIDC-only mode (header auth off) cannot run once OIDC itself is unavailable:
 # refuse to start rather than serve an app nobody can sign in to.
 validate_auth_modes(config.app_settings, oidc_requested=_oidc_auth_requested)
-# Domain whitelist check (if enabled) - add before Auth so it runs after
-if config.app_settings.feature_domain_whitelist_enabled:
-    app.add_middleware(
-        DomainWhitelistMiddleware,
-        auth_redirect_url=config.app_settings.auth_redirect_url
-    )
 app.add_middleware(
     AuthMiddleware,
     debug_mode=config.app_settings.debug_mode,
@@ -1857,6 +1851,7 @@ app.include_router(user_prompt_router)
 app.include_router(prompt_library_router)
 app.include_router(persona_router)
 app.include_router(workspace_router)
+app.include_router(user_settings_router)
 app.include_router(suggestion_router)
 app.include_router(audio_router)
 # Globus OAuth routes (browser-facing login/callback + JSON API)

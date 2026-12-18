@@ -9,19 +9,24 @@ on:
     # Run security checks daily at 2 AM UTC
     - cron: '0 2 * * *'
 
+# Least privilege for every job. Scan jobs run dependency-controlled code
+# (npm ci, uv sync, docker build), so the workflow token is read-only and
+# is not left in the checkout. security-events: write is added only on jobs
+# that upload SARIF. pull-requests: write is added only on the summary job.
 permissions:
   contents: read
-  security-events: write
-  actions: read
-  pull-requests: write  # Required for commenting on PRs
 
 jobs:
   dependency-scan:
     name: Dependency Vulnerability Scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
     - name: Set up Python
       uses: actions/setup-python@v7
@@ -35,21 +40,93 @@ jobs:
         cache: 'npm'
         cache-dependency-path: frontend/package-lock.json
 
-    # Python dependency scanning with Safety
-    - name: Install Python dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install safety bandit semgrep
-        pip install -e ".[dev]"
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-    - name: Python Safety Check
-      continue-on-error: true
+    # Audit exactly the dependency set pinned in uv.lock. The locked packages
+    # (all extras, project itself excluded) are synced into a dedicated
+    # virtualenv and only that site-packages is scanned, so the runner's own
+    # Python packages and the scanner's dependencies never enter the report.
+    - name: Build locked audit environment
       run: |
-        timeout 120 safety check --json --output safety-report.json || true
-        if [ -f safety-report.json ]; then
-          echo "Safety vulnerabilities found. Check the report:"
-          cat safety-report.json
+        AUDIT_VENV="$RUNNER_TEMP/audit-venv"
+        UV_PROJECT_ENVIRONMENT="$AUDIT_VENV" uv sync --frozen --all-extras --no-install-project --python 3.11
+        SITE_PACKAGES=$("$AUDIT_VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')
+        echo "AUDIT_SITE_PACKAGES=$SITE_PACKAGES" >> "$GITHUB_ENV"
+
+    # pip-audit==2.10.1 and its dependencies are hash-locked for the
+    # workflow's Python 3.11; --require-hashes refuses a package that is not
+    # pinned in that file. Installed into the runner environment, not the
+    # audit virtualenv, so the scanner's packages stay out of the report.
+    - name: Install pip-audit
+      run: pip install --require-hashes -r .github/security/pip-audit-requirements.txt
+
+    - name: Python Dependency Audit
+      run: |
+        rm -f pip-audit-report.json
+        set +e
+        timeout 300 pip-audit \
+          --path "$AUDIT_SITE_PACKAGES" --strict \
+          --format json --output pip-audit-report.json
+        audit_status=$?
+        set -e
+        # Exit 0 is clean and exit 1 with a report means advisories were found
+        # (report-first). --strict makes any package that cannot be audited a
+        # failure, and pip-audit writes no report in that case; any other exit
+        # code is a scanner error or timeout. None of these may be swallowed.
+        if [ "$audit_status" -gt 1 ] || [ ! -s pip-audit-report.json ]; then
+          echo "::error::pip-audit failed (exit $audit_status) or report missing"
+          exit 1
         fi
+        python - <<'PY'
+        import json
+        from pathlib import Path
+
+        # One JSON document. A second value is trailing data, including a
+        # malformed object before a valid report. Leading whitespace and a
+        # UTF-8 BOM are ignored, matching jq -s in the summary.
+        raw = Path("pip-audit-report.json").read_text(encoding="utf-8-sig")
+        raw = raw.lstrip(" \t\r\n\ufeff")
+        try:
+            data, end = json.JSONDecoder().raw_decode(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(
+                f"pip-audit report is not a single JSON document: {exc}"
+            ) from exc
+        if raw[end:].strip() or not isinstance(data, dict):
+            raise SystemExit("pip-audit report is not a single JSON document")
+        deps = data.get("dependencies")
+        if not isinstance(deps, list) or not deps:
+            raise SystemExit("pip-audit report has no dependencies array")
+        skipped = [d.get("name") for d in deps if isinstance(d, dict) and d.get("skip_reason")]
+        if skipped:
+            raise SystemExit(f"pip-audit skipped packages: {skipped}")
+        # Same advisory shape as the summary filter: string name and version,
+        # and each vuln has a string id and a fix_versions array of strings.
+        # An empty fix_versions list is valid (no fix is known yet).
+        invalid = []
+        for dep in deps:
+            name = dep.get("name") if isinstance(dep, dict) else None
+            label = name if isinstance(name, str) else "<entry>"
+            vulns = dep.get("vulns") if isinstance(dep, dict) else None
+            version = dep.get("version") if isinstance(dep, dict) else None
+            if not isinstance(name, str) or not isinstance(version, str) or not isinstance(vulns, list):
+                invalid.append(label)
+                continue
+            for vuln in vulns:
+                fixes = vuln.get("fix_versions") if isinstance(vuln, dict) else None
+                if (
+                    not isinstance(vuln, dict)
+                    or not isinstance(vuln.get("id"), str)
+                    or not isinstance(fixes, list)
+                    or any(not isinstance(fix, str) for fix in fixes)
+                ):
+                    invalid.append(label)
+                    break
+        if invalid:
+            raise SystemExit(f"pip-audit report has an invalid advisory row: {invalid}")
+        print(f"pip-audit report validated: {len(deps)} locked packages audited")
+        PY
 
     # Node.js dependency scanning with npm audit
     - name: Install Node.js dependencies
@@ -60,11 +137,92 @@ jobs:
     - name: Node.js Audit
       run: |
         cd frontend
-        npm audit --audit-level moderate --json > npm-audit-report.json || true
+        rm -f npm-audit-report.json
+        set +e
+        timeout 300 npm audit --audit-level moderate --json > npm-audit-report.json
+        audit_status=$?
+        set -e
+        # Exit 0 is clean and exit 1 means advisories at or above the audit
+        # level (report-first). timeout exits 124. Any other exit, or a
+        # missing report, is a scanner failure and must not be swallowed.
+        if [ "$audit_status" -gt 1 ] || [ ! -s npm-audit-report.json ]; then
+          echo "::error::npm audit failed (exit $audit_status) or report missing"
+          exit 1
+        fi
         if [ -s npm-audit-report.json ]; then
           echo "NPM vulnerabilities found. Check the report:"
           cat npm-audit-report.json
         fi
+        python - <<'PY'
+        import json
+        from pathlib import Path
+
+        # Exactly one JSON value. A whitespace-only file is not a document,
+        # and a second value is trailing data. Leading whitespace and a UTF-8
+        # BOM are ignored, matching jq -s in the summary. npm audit v2
+        # metadata buckets count package rows by .severity. A row's via list
+        # can hold several advisories, and a via dependency can have a
+        # different severity than the row, so the buckets are checked against
+        # the rows rather than via entries. A missing report file is reported
+        # with an ::error:: annotation.
+        report_path = Path("npm-audit-report.json")
+        try:
+            raw = report_path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            message = "npm audit report was not written"
+            print(f"::error::{message}", flush=True)
+            raise SystemExit(message)
+        raw = raw.lstrip(" \t\r\n\ufeff")
+        try:
+            data, end = json.JSONDecoder().raw_decode(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(
+                f"npm audit report is not a single JSON document: {exc}"
+            ) from exc
+        if raw[end:].strip() or not isinstance(data, dict):
+            raise SystemExit("npm audit report is not a single JSON document")
+        vulns = data.get("vulnerabilities")
+        metadata = data.get("metadata")
+        counts = metadata.get("vulnerabilities") if isinstance(metadata, dict) else None
+        buckets = ("info", "low", "moderate", "high", "critical")
+        if not isinstance(vulns, dict):
+            raise SystemExit("npm audit report missing vulnerabilities map")
+        if not isinstance(counts, dict) or any(
+            type(counts.get(bucket)) is not int or counts[bucket] < 0
+            for bucket in buckets
+        ):
+            raise SystemExit("npm audit report missing vulnerability metadata")
+        def row_ok(entry):
+            # Same row contract as the summary jq filter: a severity bucket,
+            # a via list of strings or {name: string} objects, and a boolean
+            # or object fixAvailable.
+            if not isinstance(entry, dict):
+                return False
+            if entry.get("severity") not in buckets:
+                return False
+            via = entry.get("via")
+            if not isinstance(via, list):
+                return False
+            for item in via:
+                if isinstance(item, str):
+                    continue
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    continue
+                return False
+            fix = entry.get("fixAvailable")
+            return isinstance(fix, bool) or isinstance(fix, dict)
+
+        row_counts = {bucket: 0 for bucket in buckets}
+        for entry in vulns.values():
+            if not row_ok(entry):
+                raise SystemExit("npm audit report has an invalid vulnerability row")
+            row_counts[entry["severity"]] += 1
+        if any(counts[bucket] != row_counts[bucket] for bucket in buckets):
+            raise SystemExit(
+                "npm audit severity counts do not match the vulnerabilities map"
+            )
+        print("npm audit report validated")
+        PY
 
     # Advanced dependency scanning with Snyk (requires SNYK_TOKEN)
     # - name: Run Snyk to check for vulnerabilities
@@ -92,24 +250,31 @@ jobs:
       with:
         name: dependency-scan-reports
         path: |
-          safety-report.json
+          pip-audit-report.json
           frontend/npm-audit-report.json
 
   sast-scan:
     name: Static Application Security Testing
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write  # CodeQL analyze uploads SARIF
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
     - name: Set up Python
       uses: actions/setup-python@v7
       with:
         python-version: '3.11'
 
-    # Bandit for Python SAST
+    # Bandit for Python SAST. bandit[toml]==1.9.4 and its dependencies are
+    # hash-locked for the workflow's Python 3.11; --require-hashes refuses
+    # a package that is not pinned in that file.
     - name: Install Bandit
-      run: pip install bandit[toml]
+      run: pip install --require-hashes -r .github/security/bandit-requirements.txt
 
     - name: Run Bandit Python SAST
       run: |
@@ -162,17 +327,28 @@ jobs:
   secrets-scan:
     name: Secrets Scanning
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
       with:
-        fetch-depth: 0  # Full history for better secret detection
+        # TruffleHog scans the local git repo (git file://) from the pull
+        # request base SHA to the head SHA. Full history keeps both commits
+        # in the checkout. The scanner does not fetch from the remote, so the
+        # checkout token is not persisted.
+        fetch-depth: 0
+        persist-credentials: false
 
-    # TruffleHog for secrets scanning
+    # TruffleHog for secrets scanning. The action runs
+    # ghcr.io/trufflesecurity/trufflehog:${version}. Pin tag@digest so the
+    # mutable 3.100.1 tag cannot move the image. GHCR publishes the release
+    # without the leading "v".
     - name: TruffleHog OSS
-      uses: trufflesecurity/trufflehog@main
+      uses: trufflesecurity/trufflehog@4ef51f69ca6347aaa76a5e64a87eac9c0c909f71 # v3.100.1
       with:
         path: ./
+        version: "3.100.1@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452"
         extra_args: --debug --only-verified
 
     # GitLeaks for additional secret detection (requires GITLEAKS_LICENSE)
@@ -185,21 +361,28 @@ jobs:
   container-scan:
     name: Container Security Scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write  # Trivy, Scout, and Grype SARIF uploads
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
+      with:
+        persist-credentials: false
 
     - name: Build Docker image for scanning
       run: |
         docker build -t security-scan:latest .
 
-    # Trivy for container vulnerability scanning
+    # Trivy for container vulnerability scanning. The action's own default
+    # CLI is not a pin in this workflow; set the version it installs.
     - name: Run Trivy vulnerability scanner
-      uses: aquasecurity/trivy-action@master
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
       with:
         image-ref: 'security-scan:latest'
         format: 'sarif'
         output: 'trivy-results.sarif'
+        version: 'v0.70.0'
 
     - name: Upload Trivy scan results to GitHub Security tab
       uses: github/codeql-action/upload-sarif@v3
@@ -209,7 +392,7 @@ jobs:
 
     # Docker Scout for additional container scanning
     - name: Docker Scout scan
-      uses: docker/scout-action@v1
+      uses: docker/scout-action@b265cd48f8a1451d2680815b3e8dc4ed65ee16e7 # v1.30.0
       if: always()
       continue-on-error: true
       with:
@@ -218,6 +401,8 @@ jobs:
         only-severities: critical,high
         format: sarif
         output: scout-results.sarif
+        # The summary job is the only step allowed to comment on the PR.
+        write-comment: false
 
     - name: Upload Scout scan results
       uses: github/codeql-action/upload-sarif@v3
@@ -227,7 +412,7 @@ jobs:
 
     # SBOM generation with Syft (Anchore) — bundled into the container scan artifact
     - name: Generate SBOM (Syft)
-      uses: anchore/sbom-action@v0
+      uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
       with:
         image: security-scan:latest
         format: spdx-json
@@ -238,7 +423,7 @@ jobs:
     # only-fixed=true so signal stays focused on actionable, fixable CVEs.
     - name: Run Grype vulnerability scanner
       id: grype
-      uses: anchore/scan-action@v7
+      uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
       continue-on-error: true
       with:
         image: security-scan:latest
@@ -268,11 +453,35 @@ jobs:
           sbom.spdx.json
         if-no-files-found: ignore
 
+  # Fail-closed proof for the npm scan validator and the summary renderer.
+  # Uses the committed fixture, which feeds the workflow's own run scripts.
+  # Independent of the scan jobs, so it does not change their runtime or
+  # the artifact flow into the summary.
+  summary-fixtures:
+    name: Security Summary Fixtures
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    - name: Install jq and PyYAML
+      run: sudo apt-get update && sudo apt-get install -y jq python3-yaml
+
+    - name: Run security summary fixtures
+      run: python3 test/pr-validation/test_pr1178_security_summary.py
+
   security-summary:
     name: Security Summary
     runs-on: ubuntu-latest
     needs: [dependency-scan, sast-scan, secrets-scan, container-scan]
     if: always()
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
     - name: Download all artifacts
       uses: actions/download-artifact@v8
@@ -280,80 +489,32 @@ jobs:
     - name: Install jq
       run: sudo apt-get install -y jq
 
+    # The pip-audit, npm audit and Bandit reports are required. Every section
+    # is rendered, a missing or malformed report is recorded as an ERROR in
+    # its section, and the step fails at the end if any report was bad, so the
+    # uploaded artifact and PR comment below still carry the full diagnostic.
+    # always(): a failed artifact download or jq install must not skip this
+    # step. The all-jobs-failed case is the one this summary exists to report.
     - name: Generate Security Summary
+      if: always()
+      shell: bash
       run: |
+        set -euo pipefail
+        ERRORS=0
+        report_error() {
+          echo "::error::$1"
+          printf '**ERROR:** %s\n' "$1" >> security-summary.md
+          ERRORS=$((ERRORS + 1))
+        }
+
+        # Treat scanner-provided values as text, not Markdown or table syntax.
+        # Encode punctuation and normalize control characters before interpolation.
+        CELL_FILTER='def cell: tostring | explode | map(
+          if . < 32 or . == 127 then " "
+          elif (. >= 48 and . <= 57) or (. >= 65 and . <= 90) or (. >= 97 and . <= 122) or . == 32
+          then ([.] | implode)
+          else "&#" + tostring + ";" end) | join("");'
         echo "# Security Scan Summary" > security-summary.md
-        echo "" >> security-summary.md
-
-        # --- Python Dependencies (Safety) ---
-        echo "### Python Dependencies (Safety)" >> security-summary.md
-        REPORT="dependency-scan-reports/safety-report.json"
-        if [ -f "$REPORT" ] && [ -s "$REPORT" ]; then
-          VULN_COUNT=$(jq '[.vulnerabilities // [] | length] | add // 0' "$REPORT" 2>/dev/null || echo "0")
-          if [ "$VULN_COUNT" -gt 0 ] 2>/dev/null; then
-            echo "**$VULN_COUNT vulnerabilities found**" >> security-summary.md
-            echo "" >> security-summary.md
-            echo "| Package | Installed | Vuln ID | Severity | Description |" >> security-summary.md
-            echo "|---------|-----------|---------|----------|-------------|" >> security-summary.md
-            jq -r '.vulnerabilities[]? | "| \(.package_name // "?") | \(.analyzed_version // "?") | \(.vulnerability_id // "?") | \(.severity // "?") | \(.advisory[0:80] // "?") |"' "$REPORT" 2>/dev/null >> security-summary.md || true
-          else
-            echo "No known vulnerabilities found." >> security-summary.md
-          fi
-        else
-          echo "Report not available." >> security-summary.md
-        fi
-        echo "" >> security-summary.md
-
-        # --- Node.js Dependencies (npm audit) ---
-        echo "### Node.js Dependencies (npm audit)" >> security-summary.md
-        REPORT="dependency-scan-reports/npm-audit-report.json"
-        if [ -f "$REPORT" ] && [ -s "$REPORT" ]; then
-          TOTAL=$(jq '.metadata.vulnerabilities // {} | to_entries | map(.value) | add // 0' "$REPORT" 2>/dev/null || echo "0")
-          if [ "$TOTAL" -gt 0 ] 2>/dev/null; then
-            CRIT=$(jq '.metadata.vulnerabilities.critical // 0' "$REPORT" 2>/dev/null)
-            HIGH=$(jq '.metadata.vulnerabilities.high // 0' "$REPORT" 2>/dev/null)
-            MOD=$(jq '.metadata.vulnerabilities.moderate // 0' "$REPORT" 2>/dev/null)
-            LOW=$(jq '.metadata.vulnerabilities.low // 0' "$REPORT" 2>/dev/null)
-            echo "**$TOTAL vulnerabilities:** $CRIT critical, $HIGH high, $MOD moderate, $LOW low" >> security-summary.md
-            echo "" >> security-summary.md
-            # List top-level vulnerable packages
-            echo "| Package | Severity | Via | Fix Available |" >> security-summary.md
-            echo "|---------|----------|----|---------------|" >> security-summary.md
-            jq -r '.vulnerabilities // {} | to_entries[] | "| \(.key) | \(.value.severity // "?") | \(.value.via | if type == "array" then [.[] | if type == "string" then . else .name // "?" end] | join(", ") else "?" end) | \(if .value.fixAvailable then "Yes" else "No" end) |"' "$REPORT" 2>/dev/null | head -20 >> security-summary.md || true
-          else
-            echo "No vulnerabilities found." >> security-summary.md
-          fi
-        else
-          echo "Report not available." >> security-summary.md
-        fi
-        echo "" >> security-summary.md
-
-        # --- Python SAST (Bandit) ---
-        echo "### Python SAST (Bandit)" >> security-summary.md
-        REPORT="sast-reports/bandit-report.json"
-        if [ -f "$REPORT" ] && [ -s "$REPORT" ]; then
-          ISSUE_COUNT=$(jq '.results | length' "$REPORT" 2>/dev/null || echo "0")
-          if [ "$ISSUE_COUNT" -gt 0 ] 2>/dev/null; then
-            HIGH_SEV=$(jq '[.results[] | select(.issue_severity == "HIGH")] | length' "$REPORT" 2>/dev/null || echo "0")
-            MED_SEV=$(jq '[.results[] | select(.issue_severity == "MEDIUM")] | length' "$REPORT" 2>/dev/null || echo "0")
-            LOW_SEV=$(jq '[.results[] | select(.issue_severity == "LOW")] | length' "$REPORT" 2>/dev/null || echo "0")
-            echo "**$ISSUE_COUNT issues:** $HIGH_SEV high, $MED_SEV medium, $LOW_SEV low severity" >> security-summary.md
-            echo "" >> security-summary.md
-            # Show high/medium issues with file locations
-            HIGH_MED=$(jq '[.results[] | select(.issue_severity == "HIGH" or .issue_severity == "MEDIUM")] | length' "$REPORT" 2>/dev/null || echo "0")
-            if [ "$HIGH_MED" -gt 0 ] 2>/dev/null; then
-              echo "**High/Medium severity issues:**" >> security-summary.md
-              echo "" >> security-summary.md
-              echo "| Severity | Confidence | File | Line | Issue |" >> security-summary.md
-              echo "|----------|------------|------|------|-------|" >> security-summary.md
-              jq -r '.results[] | select(.issue_severity == "HIGH" or .issue_severity == "MEDIUM") | "| \(.issue_severity) | \(.issue_confidence) | \(.filename | split("/") | .[-2:] | join("/")) | \(.line_number) | \(.issue_text[0:80]) |"' "$REPORT" 2>/dev/null | head -30 >> security-summary.md || true
-            fi
-          else
-            echo "No security issues found." >> security-summary.md
-          fi
-        else
-          echo "Report not available." >> security-summary.md
-        fi
         echo "" >> security-summary.md
 
         # --- Job Status ---
@@ -364,10 +525,150 @@ jobs:
         echo "| SAST Scan | ${{ needs.sast-scan.result }} |" >> security-summary.md
         echo "| Secrets Scan | ${{ needs.secrets-scan.result }} |" >> security-summary.md
         echo "| Container Scan | ${{ needs.container-scan.result }} |" >> security-summary.md
+        echo "" >> security-summary.md
+
+        # --- Python Dependencies (pip-audit) ---
+        # Exactly one JSON document, same as npm. jq without -s feeds every
+        # value to the filter and -e keeps only the last result, so a bad
+        # document followed by a valid one would pass. jq -s also accepts a
+        # leading BOM and whitespace. Every dependency entry must carry a
+        # vulns array; a skipped entry (skip_reason, no vulns) was not audited.
+        # The table shows at most 20 advisories so the PR comment stays within
+        # GitHub's size limit; the headline still counts every advisory.
+        echo "### Python Dependencies (pip-audit)" >> security-summary.md
+        REPORT="dependency-scan-reports/pip-audit-report.json"
+        if [ ! -s "$REPORT" ]; then
+          report_error "Python dependency audit report unavailable"
+        elif ! jq -s -e '
+          if length != 1 then false else .[0] | (
+            .dependencies | type == "array" and length > 0 and all(.[];
+              type == "object" and (.name | type) == "string"
+              and (.version | type) == "string" and (.skip_reason | not)
+              and (.vulns | type) == "array" and all(.vulns[];
+                type == "object" and (.id | type) == "string"
+                and (.fix_versions | type) == "array"
+                and all(.fix_versions[]; type == "string")))) end' "$REPORT" > /dev/null 2>&1; then
+          report_error "Python dependency audit report is not valid pip-audit JSON"
+        else
+          VULN_COUNT=$(jq '[.dependencies[].vulns[]] | length' "$REPORT")
+          if [ "$VULN_COUNT" -gt 0 ]; then
+            echo "**$VULN_COUNT vulnerabilities found**" >> security-summary.md
+            echo "" >> security-summary.md
+            echo "| Package | Installed | Advisory | Fix Versions |" >> security-summary.md
+            echo "|---------|-----------|----------|--------------|" >> security-summary.md
+            # limit() rather than `| head`, which would SIGPIPE jq under pipefail.
+            jq -r "$CELL_FILTER"'limit(20; .dependencies[] | . as $dep | .vulns[] | "| \($dep.name | cell) | \($dep.version | cell) | \(.id | cell) | \(.fix_versions | join(", ") | cell) |")' "$REPORT" >> security-summary.md
+            if [ "$VULN_COUNT" -gt 20 ]; then
+              echo "" >> security-summary.md
+              echo "Showing 20 of $VULN_COUNT advisories." >> security-summary.md
+            fi
+          else
+            echo "No known vulnerabilities found." >> security-summary.md
+          fi
+        fi
+        echo "" >> security-summary.md
+
+        # --- Node.js Dependencies (npm audit) ---
+        echo "### Node.js Dependencies (npm audit)" >> security-summary.md
+        REPORT="dependency-scan-reports/frontend/npm-audit-report.json"
+        # Require exactly one JSON document. jq without -s exits 0 and prints
+        # nothing for a whitespace-only file, and [ -s ] treats that file as
+        # present, so an empty count used to fall through to the clean line.
+        # jq -s accepts leading whitespace and a UTF-8 BOM. The total is the
+        # sum of the five buckets only; metadata also carries a "total" key,
+        # and summing every value would double-count. npm audit v2 buckets
+        # count package rows by .severity. via can list several advisories,
+        # so a bucket is accepted only when it equals the number of rows of
+        # that severity.
+        # shellcheck disable=SC2016  # $v, $map, and $sev are jq variables
+        NPM_COUNTS_FILTER='if length != 1 then error("expected exactly one npm audit document") else .[0] end
+          | .metadata.vulnerabilities as $v
+          | .vulnerabilities as $map
+          | if ($map | type) == "object"
+              and ($v | type) == "object"
+              and all(["info", "low", "moderate", "high", "critical"][];
+                ($v[.] | type) == "number" and ($v[.] >= 0) and ($v[.] == ($v[.] | floor)))
+              and all($map[];
+                type == "object" and (.severity | IN("info", "low", "moderate", "high", "critical"))
+                and (.via | type) == "array" and all(.via[];
+                  type == "string" or (type == "object" and (.name | type) == "string"))
+                and ((.fixAvailable | type) == "boolean" or (.fixAvailable | type) == "object"))
+              and all(["info", "low", "moderate", "high", "critical"][];
+                . as $sev | ($v[$sev] == ([$map[] | select(.severity == $sev)] | length)))
+            then [($v.info + $v.low + $v.moderate + $v.high + $v.critical), $v.critical, $v.high, $v.moderate, $v.low, $v.info] | @tsv
+            else error("incomplete npm audit report") end'
+        if [ ! -s "$REPORT" ]; then
+          report_error "Node.js dependency audit report unavailable"
+        elif ! NPM_COUNTS=$(jq -s -r "$NPM_COUNTS_FILTER" "$REPORT" 2> /dev/null) \
+            || ! [[ "$NPM_COUNTS" =~ ^[0-9]+$'\t'[0-9]+$'\t'[0-9]+$'\t'[0-9]+$'\t'[0-9]+$'\t'[0-9]+$ ]]; then
+          report_error "Node.js dependency audit report is not valid npm audit JSON"
+        else
+          IFS=$'\t' read -r TOTAL CRIT HIGH MOD LOW INFO <<< "$NPM_COUNTS"
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "**$TOTAL vulnerabilities:** $CRIT critical, $HIGH high, $MOD moderate, $LOW low, $INFO info" >> security-summary.md
+            echo "" >> security-summary.md
+            # List top-level vulnerable packages
+            echo "| Package | Severity | Via | Fix Available |" >> security-summary.md
+            echo "|---------|----------|----|---------------|" >> security-summary.md
+            # limit() rather than `| head`, which would SIGPIPE jq under pipefail.
+            jq -r "$CELL_FILTER"'limit(20; .vulnerabilities | to_entries[]) | "| \(.key | cell) | \(.value.severity | cell) | \(.value.via | [.[] | if type == "string" then . else .name end] | join(", ") | cell) | \(if .value.fixAvailable then "Yes" else "No" end) |"' "$REPORT" >> security-summary.md
+          else
+            echo "No vulnerabilities found." >> security-summary.md
+          fi
+        fi
+        echo "" >> security-summary.md
+
+        # --- Python SAST (Bandit) ---
+        echo "### Python SAST (Bandit)" >> security-summary.md
+        REPORT="sast-reports/bandit-report.json"
+        # One JSON document, for the same reason as pip-audit: jq -e on a
+        # stream would accept a bad document when a later one is valid.
+        # jq -s accepts a leading BOM and whitespace.
+        if [ ! -s "$REPORT" ]; then
+          report_error "Bandit SAST report unavailable"
+        elif ! jq -s -e '
+          if length != 1 then false else .[0] | (
+            (.errors | type) == "array" and (.errors | length) == 0
+            and (.results | type) == "array" and all(.results[];
+              type == "object"
+              and (.issue_severity | IN("HIGH", "MEDIUM", "LOW"))
+              and (.issue_confidence | IN("HIGH", "MEDIUM", "LOW", "UNDEFINED"))
+              and (.filename | type) == "string"
+              and (.line_number | type) == "number"
+              and (.issue_text | type) == "string")) end' "$REPORT" > /dev/null 2>&1; then
+          report_error "Bandit SAST report is not valid Bandit JSON"
+        else
+          ISSUE_COUNT=$(jq '.results | length' "$REPORT")
+          if [ "$ISSUE_COUNT" -gt 0 ]; then
+            HIGH_SEV=$(jq '[.results[] | select(.issue_severity == "HIGH")] | length' "$REPORT")
+            MED_SEV=$(jq '[.results[] | select(.issue_severity == "MEDIUM")] | length' "$REPORT")
+            LOW_SEV=$(jq '[.results[] | select(.issue_severity == "LOW")] | length' "$REPORT")
+            echo "**$ISSUE_COUNT issues:** $HIGH_SEV high, $MED_SEV medium, $LOW_SEV low severity" >> security-summary.md
+            echo "" >> security-summary.md
+            # Show high/medium issues with file locations
+            if [ "$((HIGH_SEV + MED_SEV))" -gt 0 ]; then
+              echo "**High/Medium severity issues:**" >> security-summary.md
+              echo "" >> security-summary.md
+              echo "| Severity | Confidence | File | Line | Issue |" >> security-summary.md
+              echo "|----------|------------|------|------|-------|" >> security-summary.md
+              jq -r "$CELL_FILTER"'limit(30; .results[] | select(.issue_severity == "HIGH" or .issue_severity == "MEDIUM")) | "| \(.issue_severity | cell) | \(.issue_confidence | cell) | \(.filename | split("/") | .[-2:] | join("/") | cell) | \(.line_number | cell) | \(.issue_text[0:80] | cell) |"' "$REPORT" >> security-summary.md
+            fi
+          else
+            echo "No security issues found." >> security-summary.md
+          fi
+        fi
+        echo "" >> security-summary.md
 
         cat security-summary.md
+        if [ "$ERRORS" -gt 0 ]; then
+          echo "::error::$ERRORS required security report(s) missing or invalid"
+          exit 1
+        fi
 
+    # always(): when the summary step fails closed, the partial summary with
+    # its ERROR line is the diagnostic, so it must still be uploaded.
     - name: Upload Security Summary
+      if: always()
       uses: actions/upload-artifact@v7
       with:
         name: security-summary
@@ -375,38 +676,186 @@ jobs:
 
     # Comment on PR with security summary. Fork PRs get a read-only
     # GITHUB_TOKEN, so the API call returns 403 "Resource not accessible by
-    # integration"; the summary is still uploaded as an artifact. Guard against
-    # forks and keep a future permission surprise from failing the workflow.
+    # integration"; the summary is still uploaded as an artifact. The posted
+    # body stays under GitHub's 65536-character comment limit. If the post
+    # fails, the previous owned comment is replaced with a short notice and
+    # the step fails, so an old result is not left in place. A comment is
+    # updated only when its author is the identity that posts it. The default
+    # workflow token cannot call the authenticated-user endpoint, so that
+    # lookup falls back to github-actions[bot]. Another author's comment is
+    # left alone. When no owned comment exists, a new one is created. A run
+    # whose scanned head SHA is no longer the pull request head does not
+    # publish, and does not fail the step. The comment body records the
+    # scanned SHA.
     - name: Comment PR with Security Summary
-      if: github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
-      continue-on-error: true
-      uses: actions/github-script@v9
+      if: always() && github.event_name == 'pull_request' && !github.event.pull_request.head.repo.fork
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        # Read in the script with process.env. The value stays data.
+        SCANNED_SHA: ${{ github.event.pull_request.head.sha }}
       with:
         script: |
           const fs = require('fs');
-          const summary = fs.readFileSync('security-summary.md', 'utf8');
-          
-          // Find and update existing security comment, or create a new one
-          const comments = await github.rest.issues.listComments({
-            issue_number: context.issue.number,
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-          });
-          const marker = '<!-- security-scan-summary -->';
-          const body = `${marker}\n## Security Scan Results\n\n${summary}`;
-          const existing = comments.data.find(c => c.body.includes(marker));
-          if (existing) {
-            await github.rest.issues.updateComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              comment_id: existing.id,
-              body: body,
-            });
-          } else {
-            await github.rest.issues.createComment({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: body,
-            });
+          // security-comment-lib:start
+          function boundSecurityComment(summary, scannedSha) {
+            const marker = '<!-- security-scan-summary -->';
+            const sha = typeof scannedSha === 'string' ? scannedSha.toLowerCase() : '';
+            const shaLine = /^[0-9a-f]{40}$/.test(sha) ? `Scanned commit: \`${sha}\`\n` : '';
+            const header = `${marker}\n## Security Scan Results\n\n${shaLine}`;
+            const note = '\n\nThe rendered summary was truncated to fit GitHub\'s comment limit. The full report is in the security-summary workflow artifact and the job log.\n';
+            const limit = 65000;
+            const body = header + summary;
+            if (body.length <= limit) return body;
+            let budget = limit - header.length - note.length;
+            if (budget < 0) budget = 0;
+            let cut = summary.slice(0, budget);
+            const newline = cut.lastIndexOf('\n');
+            if (newline > 0) cut = cut.slice(0, newline);
+            const bounded = header + cut + note;
+            return bounded.length <= limit ? bounded : bounded.slice(0, limit);
           }
+          // Published user id of github-actions[bot], the identity of the
+          // default GITHUB_TOKEN. Used only when the authenticated-user
+          // endpoint is unavailable to that token.
+          const ACTIONS_BOT = { login: 'github-actions[bot]', id: 41898282, type: 'Bot' };
+          // Owned means the comment author is the identity that posts.
+          // Another bot is not that identity, even when its comment contains
+          // the marker.
+          function commentOwnedByPoster(user, poster) {
+            if (!poster || typeof poster !== 'object') return false;
+            if (!user || typeof user !== 'object') return false;
+            const login = typeof user.login === 'string' ? user.login : '';
+            const posterLogin = typeof poster.login === 'string' ? poster.login : '';
+            const sameLogin = posterLogin !== '' && login === posterLogin;
+            const sameId = poster.id != null && user.id != null && String(user.id) === String(poster.id);
+            return sameLogin || sameId;
+          }
+          function warnPosterFallback(deps, err) {
+            if (deps.core && typeof deps.core.warning === 'function') {
+              deps.core.warning(
+                'Authenticated user lookup is unavailable to the workflow token; ' +
+                'comment ownership falls back to github-actions[bot]: ' + err
+              );
+            }
+          }
+          async function resolveWorkflowPoster(deps) {
+            const rest = deps.github && deps.github.rest;
+            const users = rest && rest.users;
+            const getAuthenticated = users && users.getAuthenticated;
+            if (typeof getAuthenticated !== 'function') {
+              warnPosterFallback(deps, 'authenticated-user endpoint is not available');
+              return ACTIONS_BOT;
+            }
+            try {
+              const response = await getAuthenticated();
+              const data = response && response.data && typeof response.data === 'object'
+                ? response.data
+                : response;
+              if (!data || typeof data !== 'object' || typeof data.login !== 'string' || data.login === '') {
+                warnPosterFallback(deps, 'authenticated user has no login');
+                return ACTIONS_BOT;
+              }
+              return { login: data.login, id: data.id, type: data.type };
+            } catch (err) {
+              warnPosterFallback(deps, err);
+              return ACTIONS_BOT;
+            }
+          }
+          async function pullRequestHeadSha(deps) {
+            const response = await deps.github.rest.pulls.get({
+              owner: deps.context.repo.owner,
+              repo: deps.context.repo.repo,
+              pull_number: deps.context.issue.number,
+            });
+            const data = response && response.data && typeof response.data === 'object'
+              ? response.data
+              : response;
+            const sha = data && data.head && data.head.sha;
+            if (typeof sha !== 'string' || !/^[0-9a-fA-F]{40}$/.test(sha)) {
+              throw new Error('pull request head SHA is missing');
+            }
+            return sha.toLowerCase();
+          }
+          async function publishSecurityComment(deps) {
+            const marker = '<!-- security-scan-summary -->';
+            const scanned = typeof deps.scannedSha === 'string' ? deps.scannedSha.toLowerCase() : '';
+            if (!/^[0-9a-f]{40}$/.test(scanned)) {
+              const message = 'Security summary comment failed: scanned commit SHA is missing';
+              deps.core.setFailed(message);
+              throw new Error(message);
+            }
+            let currentHead;
+            try {
+              currentHead = await pullRequestHeadSha(deps);
+            } catch (err) {
+              const message = `Security summary comment failed: could not read the pull request head: ${err}`;
+              deps.core.setFailed(message);
+              throw new Error(message);
+            }
+            if (currentHead !== scanned) {
+              deps.core.warning(
+                `Security summary not published: scanned commit ${scanned} is not the pull request head ${currentHead}`
+              );
+              return;
+            }
+            const shaLine = `Scanned commit: \`${scanned}\`\n\n`;
+            const fallback = `${marker}\n## Security Scan Results\n\n${shaLine}**ERROR:** The security summary could not be posted. The full report is in the security-summary workflow artifact and the job log. The previous result was replaced so it is not left in place.\n`;
+            const comments = await deps.github.paginate(deps.github.rest.issues.listComments, {
+              issue_number: deps.context.issue.number,
+              owner: deps.context.repo.owner,
+              repo: deps.context.repo.repo,
+              per_page: 100,
+            });
+            const poster = await resolveWorkflowPoster(deps);
+            let existing = null;
+            for (const comment of comments) {
+              if (!comment || !comment.body || !comment.body.includes(marker)) continue;
+              if (!commentOwnedByPoster(comment.user, poster)) continue;
+              existing = comment;
+              break;
+            }
+            async function upsert(text) {
+              if (existing) {
+                await deps.github.rest.issues.updateComment({
+                  owner: deps.context.repo.owner,
+                  repo: deps.context.repo.repo,
+                  comment_id: existing.id,
+                  body: text,
+                });
+              } else {
+                await deps.github.rest.issues.createComment({
+                  issue_number: deps.context.issue.number,
+                  owner: deps.context.repo.owner,
+                  repo: deps.context.repo.repo,
+                  body: text,
+                });
+              }
+            }
+            try {
+              await upsert(deps.body);
+            } catch (err) {
+              deps.core.warning(String(err));
+              try {
+                await upsert(fallback);
+              } catch (fallbackErr) {
+                const message = `Security summary comment failed and the previous result could not be replaced: ${fallbackErr}`;
+                deps.core.setFailed(message);
+                throw new Error(message);
+              }
+              const message = `Security summary comment failed; the previous result was replaced with a short notice: ${err}`;
+              deps.core.setFailed(message);
+              throw new Error(message);
+            }
+          }
+          // security-comment-lib:end
+          const summary = fs.existsSync('security-summary.md')
+            ? fs.readFileSync('security-summary.md', 'utf8')
+            : '**ERROR:** security summary was not generated; see the workflow logs.';
+          const scannedSha = process.env.SCANNED_SHA || '';
+          await publishSecurityComment({
+            github,
+            context,
+            core,
+            scannedSha,
+            body: boundSecurityComment(summary, scannedSha),
+          });

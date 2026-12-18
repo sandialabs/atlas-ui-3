@@ -85,11 +85,16 @@ describe('Retro Design System semantic components', () => {
   })
 
   it('lets the Gallery reveal the real component preview on request', () => {
+    // The workbench belongs to the Retro section, shown once a retro theme is permitted.
+    const policy = document.createElement('script')
+    policy.setAttribute('data-allowed-themes', 'dark,light,win95')
+    document.head.appendChild(policy)
     render(
       <ThemeProvider>
         <ThemePicker />
       </ThemeProvider>
     )
+    policy.remove()
     const summary = screen.getByText('Try live retro controls')
     expect(summary.closest('details')).not.toHaveAttribute('open')
     fireEvent.click(summary)

@@ -20,6 +20,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describeDropped } from '../utils/workingContext'
 import { renderHook, act } from '@testing-library/react'
 
 const LEVELS = [
@@ -50,6 +51,12 @@ const h = vi.hoisted(() => ({
   personas: [],
   features: { compliance_levels: true },
   defaultLevel: null,
+  noteLocalChange: vi.fn(),
+  autoApprove: false,
+  updateSettings: vi.fn(),
+  syncArgs: null,
+  levelsLoaded: true,
+  fullConfigLoaded: false,
 }))
 
 vi.mock('../contexts/WSContext', () => ({
@@ -69,11 +76,12 @@ vi.mock('../hooks/chat/useComplianceLevels', () => ({
     complianceLevels: h.levels,
     complianceMode: 'explicit_allowlist',
     defaultComplianceLevel: h.defaultLevel,
+    loaded: h.levelsLoaded,
   }),
 }))
 
 vi.mock('../hooks/usePersonas', () => ({
-  usePersonas: () => ({ personas: h.personas, loading: false, error: null, fetchPersonas: vi.fn() }),
+  usePersonas: () => ({ personas: h.personas, loading: false, loaded: h.personasLoaded, error: null, fetchPersonas: vi.fn() }),
 }))
 
 const TOOLS = [
@@ -111,7 +119,8 @@ vi.mock('../hooks/chat/useChatConfig', () => ({
     currentModel: h.currentModel,
     setCurrentModel: h.setCurrentModel,
     models: MODELS,
-    user: 'tester@example.com',
+    llmGateways: h.llmGateways || [],
+    user: h.user || 'tester@example.com',
     tools: TOOLS,
     prompts: PROMPTS,
     ragServers: RAG_SERVERS,
@@ -123,6 +132,7 @@ vi.mock('../hooks/chat/useChatConfig', () => ({
     setIsCanvasOpen: vi.fn(),
     agentMaxStepsLimit: 10,
     agentCeilingConfirmed: true,
+    fullConfigLoaded: h.fullConfigLoaded,
   }),
 }))
 
@@ -136,6 +146,7 @@ vi.mock('../hooks/chat/useSelections', async (importActual) => {
       activePrompts: h.activePrompts,
       activePromptKey: h.activePromptKey,
       clearActivePrompt: h.clearActivePrompt,
+      applyWorkingContext: vi.fn(),
       selectedDataSources: h.selectedDataSources,
       ragEnabled: h.ragEnabled,
       toggleRagEnabled: vi.fn(),
@@ -176,11 +187,17 @@ vi.mock('../hooks/chat/useFiles', () => ({
 }))
 
 vi.mock('../hooks/useSettings', () => ({
-  useSettings: () => ({ settings: { maxIterations: 10, llmTemperature: 0.7 }, updateSettings: vi.fn() }),
+  useSettings: () => ({ settings: { maxIterations: 10, llmTemperature: 0.7, autoApproveTools: h.autoApprove }, updateSettings: h.updateSettings }),
 }))
 
 vi.mock('../hooks/chat/usePersistentState', () => ({
   usePersistentState: (_key, initial) => [initial, vi.fn()],
+}))
+
+// The account sync is off in this deployment (no user_settings_sync); the
+// stub only records which actions count as local choices.
+vi.mock('../hooks/useWorkingContextSync', () => ({
+  useWorkingContextSync: (args) => { h.syncArgs = args; return { status: h.syncStatus || 'idle', noteLocalChange: h.noteLocalChange, reconsiderHeldBack: h.reconsiderHeldBack } },
 }))
 
 import { ChatProvider, useChat } from '../contexts/ChatContext'
@@ -465,5 +482,257 @@ describe('required compliance level (FEATURE_COMPLIANCE_LEVEL_REQUIRED)', () => 
     h.defaultLevel = 'HIPAA'
     renderChat()
     expect(h.setComplianceLevelFilter).not.toHaveBeenCalled()
+  })
+})
+
+describe('security-level choices and the account working context', () => {
+  it('counts the header level picker as a local choice, so a late load cannot replace it', () => {
+    const { result } = renderChat()
+    h.noteLocalChange.mockClear()
+    act(() => result.current.setComplianceLevelFilter('SOC2'))
+    expect(h.setComplianceLevelFilter).toHaveBeenCalledWith('SOC2')
+    expect(h.noteLocalChange).toHaveBeenCalled()
+    // Noted before the level changes, so the pre-edit context is captured.
+    expect(h.noteLocalChange.mock.invocationCallOrder[0])
+      .toBeLessThan(h.setComplianceLevelFilter.mock.invocationCallOrder.at(-1))
+  })
+
+  it('roams the save mode: the header choice is a local choice and part of the synced context', () => {
+    const { result } = renderChat()
+    expect(h.syncArgs.current.save_mode).toBe('none')
+    h.noteLocalChange.mockClear()
+    act(() => result.current.setSaveMode('server'))
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['save_mode'])
+  })
+
+  it('does not reset an upgrading browser\'s save mode, but does reset another account\'s', () => {
+    localStorage.removeItem('chatui-working-context-owner')
+    // A brand-new browser: nothing stored, so the default is not a choice.
+    localStorage.removeItem('chatui-save-mode')
+    renderChat()
+    expect(h.syncArgs.defaults.save_mode).toBe('none')
+    // No owner marker but a stored save mode: the cache predates roaming,
+    // so its save mode is kept.
+    localStorage.setItem('chatui-save-mode', JSON.stringify('server'))
+    renderChat()
+    expect(h.syncArgs.defaults).not.toHaveProperty('save_mode')
+    // Another account's cache starts from "not saved".
+    localStorage.setItem('chatui-working-context-owner', 'someone-else@example.com')
+    renderChat()
+    expect(h.syncArgs.defaults.save_mode).toBe('none')
+    localStorage.removeItem('chatui-working-context-owner')
+    localStorage.removeItem('chatui-save-mode')
+  })
+
+  it('gives a legacy save mode only to the first account this tab signs in as', () => {
+    localStorage.removeItem('chatui-working-context-owner')
+    localStorage.setItem('chatui-save-mode', JSON.stringify('server'))
+    h.user = 'first@example.com'
+    const { rerender } = renderChat()
+    expect(h.syncArgs.defaults).not.toHaveProperty('save_mode')
+    // The sync binds the first account and marks the cache as its own.
+    localStorage.setItem('chatui-working-context-owner', 'first@example.com')
+    rerender()
+    expect(h.syncArgs.defaults).not.toHaveProperty('save_mode')
+    // Another account signing in on the same tab does not inherit it ...
+    h.user = 'second@example.com'
+    rerender()
+    expect(h.syncArgs.defaults.save_mode).toBe('none')
+    // ... and the first account, back in this tab, does not get the
+    // browser's (now another account's) save mode handed back as legacy.
+    h.user = 'first@example.com'
+    rerender()
+    expect(h.syncArgs.defaults.save_mode).toBe('none')
+    h.user = undefined
+    localStorage.removeItem('chatui-working-context-owner')
+    localStorage.removeItem('chatui-save-mode')
+  })
+
+  it('holds back a saved "all levels" preference where a level is required', () => {
+    h.features = { compliance_levels: true, compliance_level_required: true }
+    renderChat()
+    expect(h.syncArgs.revalidate({ compliance_level_filter: null }).settings).not.toHaveProperty('compliance_level_filter')
+    h.features = { compliance_levels: true }
+  })
+
+  it('roams tool auto-approval: the settings toggle is a local choice, and a restore applies it', () => {
+    h.autoApprove = true
+    const { result } = renderChat()
+    expect(h.syncArgs.current.auto_approve_tools).toBe(true)
+    // Never carried over from another account's (or a pre-roaming) cache.
+    expect(h.syncArgs.defaults.auto_approve_tools).toBe(false)
+    h.noteLocalChange.mockClear()
+    h.updateSettings.mockClear()
+    act(() => { result.current.updateSettings({ autoApproveTools: false }) })
+    expect(h.noteLocalChange).toHaveBeenCalledWith(['auto_approve_tools'])
+    expect(h.updateSettings).toHaveBeenCalledWith({ autoApproveTools: false })
+    // Other settings are not part of the roaming context.
+    h.noteLocalChange.mockClear()
+    act(() => { result.current.updateSettings({ compactMessages: false }) })
+    expect(h.noteLocalChange).not.toHaveBeenCalled()
+    // The account's saved "off" replaces this browser's cached "on".
+    h.updateSettings.mockClear()
+    act(() => { h.syncArgs.apply({ auto_approve_tools: false }) })
+    expect(h.updateSettings).toHaveBeenCalledWith({ autoApproveTools: false })
+    h.autoApprove = false
+  })
+
+  it('keeps this browser\'s Always allow list on the frame a restore sends (#1310)', () => {
+    h.autoApprove = true
+    renderChat()
+    h.updateSettings.mockImplementation((patch) => ({
+      autoApproveTools: true, autoApproveToolNames: ['docs_search'], ...patch,
+    }))
+    h.sendMessage.mockClear()
+    act(() => { h.syncArgs.apply({ auto_approve_tools: false }) })
+    expect(h.sendMessage).toHaveBeenCalledWith({
+      type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: ['docs_search'],
+    })
+    h.updateSettings.mockImplementation(() => undefined)
+    h.autoApprove = false
+  })
+
+  it('never turns tool auto-approval on from a restore: a saved "on" is held back and the user is told', () => {
+    h.autoApprove = false
+    renderChat()
+    const { settings, dropped } = h.syncArgs.revalidate({ auto_approve_tools: true, selected_tools: [] })
+    expect(settings).not.toHaveProperty('auto_approve_tools')
+    expect(dropped.autoApprove).toBe(true)
+    expect(describeDropped(dropped)).toMatch(/auto-approval is on in your account but stays off in this browser/)
+    // A saved "off" always applies.
+    expect(h.syncArgs.revalidate({ auto_approve_tools: false }).settings.auto_approve_tools).toBe(false)
+    // Where it is already on here, the saved "on" is not news and applies.
+    h.autoApprove = true
+    renderChat()
+    expect(h.syncArgs.revalidate({ auto_approve_tools: true }).settings.auto_approve_tools).toBe(true)
+    h.autoApprove = false
+  })
+
+  it('holds back saved selections the level in effect here excludes, instead of restoring and pruning them', () => {
+    // Required mode: the account's "All levels" is held back, so this
+    // browser's HIPAA level stays in effect.
+    h.features = { compliance_levels: true, compliance_level_required: true }
+    renderChat()
+    const { settings, dropped } = h.syncArgs.revalidate({
+      compliance_level_filter: null,
+      selected_tools: ['soc2srv_evaluate', 'dualsrv_evaluate'],
+      selected_data_sources: ['rag:audit', 'rag:claims'],
+    })
+    expect(settings).not.toHaveProperty('compliance_level_filter')
+    // Left out (and so held back for the account by the sync), not restored
+    // only to be pruned and saved back shorter.
+    expect(settings.selected_tools).toEqual(['dualsrv_evaluate'])
+    expect(settings.selected_data_sources).toEqual(['rag:claims'])
+    expect(dropped.tools).toBe(1)
+    expect(dropped.sources).toBe(1)
+    // Scalars too: a SOC2-only active prompt and model are held back.
+    const scalars = h.syncArgs.revalidate({
+      compliance_level_filter: null, active_prompt_key: 'pubprompts_hello', selected_model: 'soc2-model',
+    }).settings
+    expect(scalars).not.toHaveProperty('active_prompt_key')
+    expect(scalars).not.toHaveProperty('selected_model')
+    expect(h.syncArgs.revalidate({ compliance_level_filter: null, selected_model: 'hipaa-model' }).settings.selected_model)
+      .toBe('hipaa-model')
+    // A saved persona is held back until the persona list (and its level) is in.
+    h.personas = [{ id: 'greeter', compliance_level: 'HIPAA' }]
+    h.personasLoaded = false
+    renderChat()
+    expect(h.syncArgs.revalidate({ compliance_level_filter: null, active_prompt_key: 'persona:greeter' }).settings)
+      .not.toHaveProperty('active_prompt_key')
+    h.personasLoaded = true
+    renderChat()
+    expect(h.syncArgs.revalidate({ compliance_level_filter: null, active_prompt_key: 'persona:greeter' }).settings.active_prompt_key)
+      .toBe('persona:greeter')
+    h.personasLoaded = undefined
+    // A restored level that allows them keeps them.
+    h.features = { compliance_levels: true }
+    renderChat()
+    expect(h.syncArgs.revalidate({ compliance_level_filter: 'SOC2', selected_tools: ['soc2srv_evaluate'] })
+      .settings.selected_tools).toEqual(['soc2srv_evaluate'])
+  })
+
+  it('holds back a saved persona the loaded catalog does not offer, with or without levels', () => {
+    h.personasLoaded = true
+    h.personas = [{ id: 'kept', name: 'Kept' }]
+    for (const features of [{ compliance_levels: true }, { compliance_levels: false }]) {
+      h.features = features
+      renderChat()
+      const gone = h.syncArgs.revalidate({ active_prompt_key: 'persona:gone' })
+      expect(gone.settings).not.toHaveProperty('active_prompt_key')
+      expect(gone.dropped.prompts).toBe(1)
+      // Before the catalog loads it is held back without a "not restored" note.
+      h.personasLoaded = false
+      renderChat()
+      const pending = h.syncArgs.revalidate({ active_prompt_key: 'persona:kept' })
+      expect(pending.settings).not.toHaveProperty('active_prompt_key')
+      expect(pending.dropped.prompts || 0).toBe(0)
+      h.personasLoaded = true
+    }
+    h.features = { compliance_levels: true }
+    h.personas = []
+    h.personasLoaded = undefined
+  })
+
+  it('leaves roaming settings off unless the server reports them enabled', () => {
+    renderChat()
+    expect(h.syncArgs.enabled).toBe(false)
+    h.features = { compliance_levels: true, user_settings_sync: true }
+    renderChat()
+    expect(h.syncArgs.enabled).toBe(true)
+    h.features = { compliance_levels: true }
+  })
+
+  it('judges a saved gateway model by its own level before restoring it', () => {
+    h.llmGateways = [{
+      name: 'gw', display_name: 'Gateway', compliance_level: 'HIPAA',
+      model_compliance_levels: { 'soc2-only': 'SOC2' },
+    }]
+    renderChat()
+    // HIPAA is in effect here: the SOC2-only gateway model is held back, not
+    // applied and later replaced by the pruning effect (and that saved).
+    const held = h.syncArgs.revalidate({ selected_model: 'gw::team1::soc2-only' })
+    expect(held.settings).not.toHaveProperty('selected_model')
+    expect(held.dropped.model).toBe(true)
+    // A gateway model the level allows is restored.
+    expect(h.syncArgs.revalidate({ selected_model: 'gw::team1::other' }).settings.selected_model)
+      .toBe('gw::team1::other')
+    h.llmGateways = undefined
+  })
+
+  it('reconsiders held-back values once the persona list has loaded', () => {
+    h.reconsiderHeldBack = vi.fn()
+    h.syncStatus = 'ready'
+    h.personasLoaded = false
+    const { rerender } = renderChat()
+    const before = h.reconsiderHeldBack.mock.calls.length
+    h.personasLoaded = true
+    rerender()
+    expect(h.reconsiderHeldBack.mock.calls.length).toBeGreaterThan(before)
+    h.personasLoaded = undefined
+    h.syncStatus = undefined
+    h.reconsiderHeldBack = undefined
+  })
+
+  it('reconsiders held-back selections when the security level changes', () => {
+    h.reconsiderHeldBack = vi.fn()
+    h.syncStatus = 'ready'
+    const { rerender } = renderChat()
+    const before = h.reconsiderHeldBack.mock.calls.length
+    h.filter = 'SOC2'
+    rerender()
+    expect(h.reconsiderHeldBack.mock.calls.length).toBeGreaterThan(before)
+    h.syncStatus = undefined
+    h.reconsiderHeldBack = undefined
+  })
+
+  it('does not restore the saved context until the level definitions have loaded', () => {
+    h.fullConfigLoaded = true
+    h.levelsLoaded = false
+    const { rerender } = renderChat()
+    expect(h.syncArgs.ready).toBe(false)
+    h.levelsLoaded = true
+    rerender()
+    expect(h.syncArgs.ready).toBe(true)
+    h.fullConfigLoaded = false
   })
 })
