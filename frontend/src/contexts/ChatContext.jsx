@@ -1,6 +1,8 @@
 // Slim ChatContext (clean refactor)
 import { createContext, useContext, useEffect, useState, useCallback, useMemo, useRef } from 'react'
 import { useWS } from './WSContext'
+import { useOptionalTheme } from './ThemeContext'
+import { themeWorkingContext, THEME_SETTINGS_DEFAULTS } from '../themes/themeWorkingContext'
 import { useToast } from '../components/ui/toastContext'
 import { useChatConfig } from '../hooks/chat/useChatConfig'
 import { useSelections, isUserPromptKey, userPromptIdFromKey, isPersonaKey, personaIdFromKey, personaSurvivesComplianceFilter, isLibraryPromptKey, isLibraryDraftKey, libraryPromptKey } from '../hooks/chat/useSelections'
@@ -867,6 +869,7 @@ export const ChatProvider = ({ children }) => {
 	// the user to another browser or device. See useWorkingContextSync for
 	// the precedence between defaults, the saved context and local choices.
 	const workingContextSyncEnabled = !!config.features?.user_settings_sync
+	const { selectedTheme, customization, applyThemeSettings, subscribeThemeEdits } = useOptionalTheme() || {}
 	const workingContext = useMemo(() => {
 		// A library draft under test is left out (see selectionWorkingContext).
 		const ctx = selectionWorkingContext({
@@ -889,8 +892,10 @@ export const ChatProvider = ({ children }) => {
 		// Where conversations are kept is the user's choice and roams too.
 		ctx.save_mode = saveMode
 		ctx.auto_approve_tools = settings?.autoApproveTools === true
+		// Sync the saved choice, not a light/dark fallback rendered under retro policy.
+		if (customization) Object.assign(ctx, themeWorkingContext(selectedTheme, customization))
 		return ctx
-	}, [saveMode, settings?.autoApproveTools, selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
+	}, [saveMode, settings?.autoApproveTools, selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled, selectedTheme, customization])
 	const { applyWorkingContext } = selections
 	const autoApproveOnRef = useRef(false)
 	autoApproveOnRef.current = settings?.autoApproveTools === true
@@ -922,12 +927,13 @@ export const ChatProvider = ({ children }) => {
 			else if (level === null && !complianceRequired) storeComplianceFilter(null)
 		}
 		if (typeof ctx.save_mode === 'string') setSaveMode(ctx.save_mode)
+		applyThemeSettings?.(ctx)
 		if (typeof ctx.auto_approve_tools === 'boolean') {
 			updateSettings({ autoApproveTools: ctx.auto_approve_tools })
 			// The server-side run state follows the restored choice at once.
 			publishAutoApproveRef.current?.(ctx.auto_approve_tools)
 		}
-	}, [updateSettings, applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode])
+	}, [updateSettings, applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode, applyThemeSettings])
 	const revalidateServerWorkingContext = useCallback(ctx => {
 		const result = revalidateWorkingContext(ctx, {
 			tools: config.tools,
@@ -1055,7 +1061,8 @@ export const ChatProvider = ({ children }) => {
 		// settings (or another account) never carries it over.
 		auto_approve_tools: false,
 		...(legacyWorkingContextCache ? {} : { save_mode: 'none' }),
-	}), [legacyWorkingContextCache])
+		...(applyThemeSettings ? THEME_SETTINGS_DEFAULTS : {}),
+	}), [legacyWorkingContextCache, applyThemeSettings])
 	const workingContextSync = useWorkingContextSync({
 		enabled: workingContextSyncEnabled,
 		user: config.user,
@@ -1070,6 +1077,7 @@ export const ChatProvider = ({ children }) => {
 		toast,
 	})
 	noteLocalContextChangeRef.current = workingContextSync.noteLocalChange
+	useEffect(() => subscribeThemeEdits?.(keys => noteLocalContextChangeRef.current(keys)), [subscribeThemeEdits])
 	// Saved values this device held back are looked at again whenever what it
 	// can use changes: the persona list loading (a saved persona's level is
 	// unknown before then), the security level changing, or the catalogs

@@ -174,7 +174,12 @@ Failures are never reported as success:
 - An account's first save stores only what differs from the built-in
   defaults; a default the user never changed (such as "not saved" or
   auto-approval off) is not stored as a choice.
-  Other display and chat preferences in **Settings** stay per browser.
+- The theme and its accent, density, message width and font follow the account
+  too. They load from `/api/user-settings` after sign-in; the browser keeps a
+  cache for first paint. A retro theme that is unavailable here uses its
+  light/dark fallback without replacing the saved choice. When sync is off,
+  theme preferences stay browser-only. Other display and chat preferences in
+  **Settings** remain per browser.
 - Signing out stops all pending saves and retries for that account, and the
   browser's cached selections are marked as the signed-in account's as soon as
   it is known, so another account never inherits them, even during an outage.

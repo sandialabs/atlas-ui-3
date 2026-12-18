@@ -3,7 +3,7 @@
  *
  * The working context is what a user has currently chosen -- active
  * workspace, tools, prompts, RAG sources and toggle, active prompt, model and
- * agent mode. It is stored per user on the server (/api/user-settings) so it
+ * agent mode, and theme preferences. It is stored per user on the server (/api/user-settings) so it
  * follows the user across browsers and devices; browser storage is only a
  * cache of it. These helpers are pure so the sync hook stays thin and the
  * rules are unit-testable.
@@ -12,6 +12,7 @@ import { parseGatewayModelKey } from './gatewayModels'
 import { isNonMcpPromptKey, isLibraryDraftKey, isUserPromptKey, isLibraryPromptKey } from '../hooks/chat/useSelections'
 import { CANVAS_TOOL } from '../constants/atlasTools'
 import { SAVE_MODES } from './saveModeConfig'
+import { revalidateThemeSettings, THEME_SETTING_KEYS } from '../themes/themeWorkingContext'
 
 // Which account the browser's cached working context belongs to. Selection
 // keys in localStorage are shared by everyone on a browser profile, so a new
@@ -39,6 +40,7 @@ export const WORKING_CONTEXT_KEYS = [
   // Whether eligible tools run without asking: a security choice, so a
   // browser's cached "on" must never outrank the account's "off".
   'auto_approve_tools',
+  ...THEME_SETTING_KEYS,
 ]
 
 const LIST_KEYS = new Set(['selected_tools', 'selected_prompts', 'selected_data_sources'])
@@ -244,6 +246,7 @@ export function revalidateWorkingContext(settings, cfg) {
     }
   }
 
+  revalidateThemeSettings(out)
   return { settings: out, dropped }
 }
 

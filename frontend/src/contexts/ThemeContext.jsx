@@ -7,6 +7,7 @@ import { forgetFailedRetroThemeCss, loadRetroThemeCss, retroThemeCssStatus } fro
 import {
   applyCustomization, readCustomization, sanitizeCustomization, themeSupportsAccent, writeCustomization,
 } from '../themes/themeCustomization'
+import { customizationEditKeys, customizationFromSettings } from '../themes/themeWorkingContext'
 
 const ThemeContext = createContext()
 
@@ -71,6 +72,12 @@ export function useTheme() {
   return ctx
 }
 
+// Allow standalone ChatProvider consumers without the presentation provider.
+// eslint-disable-next-line react-refresh/only-export-components
+export function useOptionalTheme() {
+  return useContext(ThemeContext)
+}
+
 export function ThemeProvider({ children }) {
   // The saved choice, kept even while retro themes are unavailable so that
   // re-enabling the feature restores it.
@@ -132,10 +139,32 @@ export function ThemeProvider({ children }) {
     writeCustomization(customization)
   }, [customization])
 
+  // ChatProvider owns the one account-settings sync; notify it before a UI
+  // edit so it can distinguish the user's choice from a delayed restore.
+  const onThemeEdit = useRef(null)
+  const subscribeThemeEdits = useCallback(listener => {
+    onThemeEdit.current = listener
+    return () => { onThemeEdit.current = null }
+  }, [])
+
+  const applyThemeSettings = useCallback(settings => {
+    // Restore the choice, not the visible fallback. effectiveThemeId still
+    // enforces the stamped policy before any retro stylesheet is requested.
+    if (isKnownThemeId(settings.theme)) setSelectedTheme(settings.theme)
+    const patch = customizationFromSettings(settings)
+    if (Object.keys(patch).length) {
+      setCustomizationState(current => sanitizeCustomization({ ...current, ...patch }))
+    }
+  }, [])
+
   // Accepts a partial update; unknown keys and non-enum values are dropped.
   const setCustomization = useCallback(update => {
+    const functional = typeof update === 'function'
+    const keys = functional ? undefined : customizationEditKeys(update)
+    if (keys?.length === 0) return
+    onThemeEdit.current?.(keys)
     setCustomizationState(current => sanitizeCustomization({
-      ...current, ...(typeof update === 'function' ? update(current) : update),
+      ...current, ...(functional ? update(current) : update),
     }))
   }, [])
 
@@ -147,6 +176,7 @@ export function ThemeProvider({ children }) {
     // user can still restyle their own tab through devtools.
     if (!isKnownThemeId(next) ||
         !isThemePermitted(next, retroThemesAvailable, allowedThemeIds)) return
+    onThemeEdit.current?.(['theme'])
     forgetFailedRetroThemeCss(next)
     cssSettled()
     setSelectedTheme(next)
@@ -173,7 +203,7 @@ export function ThemeProvider({ children }) {
 
   // Atlas intentionally defaults to dark, not the OS color-scheme preference.
   // Keep the legacy toggle API while the new gallery supports every preset.
-  const toggleTheme = () => setSelectedTheme(() => (definition.mode === 'dark' ? 'light' : 'dark'))
+  const toggleTheme = () => setTheme(definition.mode === 'dark' ? 'light' : 'dark')
 
   return (
     <ThemeContext.Provider value={{
@@ -189,6 +219,8 @@ export function ThemeProvider({ children }) {
       setRetroThemesEnabled,
       customization,
       setCustomization,
+      applyThemeSettings,
+      subscribeThemeEdits,
       accentAvailable: themeSupportsAccent(theme),
     }}>
       {children}
