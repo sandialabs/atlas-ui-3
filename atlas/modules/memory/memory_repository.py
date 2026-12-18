@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 from typing import Iterator, List, Optional
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.orm import defer, undefer
 
 from atlas.modules.chat_history.memory_models import (
@@ -189,6 +189,22 @@ class MemoryRepository:
             )
         session.flush()
         session.refresh(record)
+
+    @staticmethod
+    def _lock_partition_quota(session, partition: MemoryPartition) -> None:
+        """Serialize quota checks and inserts for one partition until commit.
+
+        Without this, two writers (tool calls or requests, on any replica) can
+        both count below ``max_per_partition`` and both insert. On PostgreSQL a
+        transaction-scoped advisory lock keyed by the partition makes the count
+        and the insert one step; it is released at commit or rollback. A hash
+        collision between partitions only serializes them, never mixes data.
+        DuckDB is single-process development storage and needs no lock.
+        """
+        if session.get_bind().dialect.name != "postgresql":
+            return
+        key = f"atlas-memory-quota\x1f{partition.user_email}\x1f{partition.classification}"
+        session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": key})
 
     @staticmethod
     def _lock_successor(
@@ -428,6 +444,7 @@ class MemoryRepository:
         """Insert a validated memory. Callers validate fields first."""
         now = utcnow()
         with self._session_factory() as session:
+            self._lock_partition_quota(session, partition)
             existing = (
                 session.query(func.count(MemoryRecord.id))
                 .filter(*_in_partition(MemoryRecord, partition))
