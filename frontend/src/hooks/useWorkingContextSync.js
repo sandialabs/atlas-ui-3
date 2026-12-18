@@ -144,8 +144,16 @@ async function errorMessage(res) {
  * `apply(settings)` sets UI state from server values; `revalidate(settings)`
  * returns `{ settings, dropped }`; `defaults` is applied when the cached
  * context belongs to another account.
+ *
+ * `keepLocal` maps device-presentation keys (the theme and its options) to
+ * their built-in defaults. While the account has no saved value for one, the
+ * browser keeps showing its own: it is not replaced by a default (not even
+ * when the cache belongs to another account), and it is not written over an
+ * existing record just because this browser loaded first, which would push
+ * one device's look to every other. It is saved when the user chooses it,
+ * or with the one-time seed of an account that has nothing saved yet.
  */
-export function useWorkingContextSync({ enabled, user, ready, current, apply, revalidate, defaults, toast }) {
+export function useWorkingContextSync({ enabled, user, ready, current, apply, revalidate, defaults, keepLocal, toast }) {
   const [status, setStatus] = useState('idle')
   const versionRef = useRef(0)
   const baselineRef = useRef(null)
@@ -202,8 +210,8 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
 
   const active = !!enabled && isKnownUser(user)
 
-  const latest = useRef({ current, apply, revalidate, defaults, toast, active, user })
-  latest.current = { current, apply, revalidate, defaults, toast, active, user }
+  const latest = useRef({ current, apply, revalidate, defaults, keepLocal, toast, active, user })
+  latest.current = { current, apply, revalidate, defaults, keepLocal, toast, active, user }
   // Values applied from the record that this render may not show yet. A
   // render shows every state update made before it, so each one clears it.
   const unrenderedRef = useRef({})
@@ -285,6 +293,16 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
     const defaultsHere = Object.fromEntries(Object.entries(latest.current.defaults || {})
       .filter(([k]) => !withheld.has(k)))
     const target = foreignCache ? { ...defaultsHere, ...usable } : usable
+    // Keys this browser keeps while the account has none saved (`keepLocal`).
+    // Recording the shown value as already saved keeps it out of the next
+    // write. Only an account with nothing saved at all is seeded from this
+    // browser's own cache: there the built-in default is the baseline, so a
+    // value the user had changed is migrated like the rest of the cache.
+    const keepDefaults = latest.current.keepLocal || {}
+    const seeding = versionRef.current === 0 && !foreignCache
+    const keptLocal = (live, edited = {}) => Object.fromEntries(Object.keys(keepDefaults)
+      .filter(k => !(k in server) && !(k in edited) && (seeding || k in live))
+      .map(k => [k, seeding ? keepDefaults[k] : live[k]]))
     if (localChangeRef.current) {
       // The user (or a conversation restore) already chose: keep exactly the
       // keys they changed and write them on top of the server copy. Every
@@ -302,13 +320,14 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       // its built-in default is not a choice, so it is not seeded.
       const unchosenDefaults = foreignCache ? {} : Object.fromEntries(
         Object.entries(defaultsHere).filter(([k]) => !(k in edited)))
-      baselineRef.current = { ...unchosenDefaults, ...server, ...untouched, ...held }
+      baselineRef.current = { ...unchosenDefaults, ...keptLocal(live, edited), ...server, ...untouched, ...held }
       // Nothing saved yet: the untouched rest of the cache is a migration,
       // which yields if another browser saves first. Another account's cache
       // was replaced by the defaults, which are not a migration.
       seedRef.current = versionRef.current > 0 || foreignCache ? null : { ...before, ...untouched }
     } else {
       const held = heldBackKeys(server, target, latest.current.current)
+      const kept = keptLocal(latest.current.current)
       latest.current.apply(target)
       // What was applied is what the server holds for those keys, so it is
       // not written back -- a selection this device could not restore stays
@@ -325,16 +344,16 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
         // a default is not a choice, so it is not saved over the account
         // (and from there to other devices) just because this browser shows
         // it. A value that differs from the default still is.
-        baselineRef.current = { ...defaultsHere, ...server, ...target, ...held }
+        baselineRef.current = { ...defaultsHere, ...kept, ...server, ...target, ...held }
         seedRef.current = null
       } else if (foreignCache) {
-        baselineRef.current = { ...target }
+        baselineRef.current = { ...kept, ...target }
         seedRef.current = null
       } else {
         // Only what differs from the built-in defaults is written: a value
         // the user never changed (e.g. "not saved", auto-approval off) is not
         // a choice, and saving it would override another browser's real one.
-        baselineRef.current = { ...defaultsHere }
+        baselineRef.current = { ...defaultsHere, ...kept }
         seedRef.current = { ...latest.current.current, ...target }
       }
       const note = describeDropped(dropped)
@@ -732,6 +751,13 @@ export function useWorkingContextSync({ enabled, user, ready, current, apply, re
       let replaced = false
       const next = { ...baselineRef.current }
       for (const k of keys) {
+        // A kept-local key the account has not saved: choosing it, even at
+        // the value already shown, is what saves it.
+        if (!(k in server) && k in (latest.current.keepLocal || {}) && k in next) {
+          delete next[k]
+          replaced = true
+          continue
+        }
         if (LIST_KEYS.includes(k) || !(k in server) || same(next[k], server[k])) continue
         next[k] = server[k]
         replaced = true

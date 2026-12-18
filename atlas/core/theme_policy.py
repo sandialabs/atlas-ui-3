@@ -1,4 +1,4 @@
-"""Administrator-controlled allowlist of Atlas retro themes.
+"""Atlas theme catalogs and the administrator-controlled retro allowlist.
 
 The base Light/Dark themes always remain permitted so disabled build/runtime
 feature gates and revoked retro choices have an unambiguous safe fallback.
@@ -10,6 +10,12 @@ frontend, like Light/Dark, so they never need to appear in this policy.
 from __future__ import annotations
 
 BASE_THEME_IDS = ("dark", "light")
+MODERN_THEME_IDS = frozenset((
+    "oled-black", "warm-paper", "focus-minimal", "nord", "catppuccin-mocha",
+    "catppuccin-latte", "tokyo-night", "gruvbox-dark", "solarized-dark",
+    "solarized-light", "rose-pine", "high-contrast-dark", "high-contrast-light",
+    "colorblind-safe-dark", "colorblind-safe-light",
+))
 RETRO_THEME_IDS = frozenset((
     "8bit-arcade",
     "amiga-workbench",
@@ -65,6 +71,11 @@ RETRO_THEME_IDS = frozenset((
     "wireframe-sketch",
     "y2k-chrome",
 ))
+
+
+# Storage recognizes the entire catalog, independently of the retro policy.
+# A deployment that suppresses a retro theme must not erase that preference.
+KNOWN_THEME_IDS = frozenset(BASE_THEME_IDS) | MODERN_THEME_IDS | RETRO_THEME_IDS
 
 
 def parse_allowed_themes(raw: str | None) -> tuple[str, ...]:
