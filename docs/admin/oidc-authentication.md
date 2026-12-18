@@ -1,6 +1,6 @@
 # OIDC Login, Confidential-Client Authentication, and Delegated Credentials
 
-Last updated: 2026-12-09
+Last updated: 2026-12-15
 
 Atlas can authenticate users itself as an OpenID Connect relying party, instead
 of trusting an identity header set by a reverse proxy. This is an **opt-in
@@ -376,10 +376,15 @@ call sites:
   through the scope; a configured audience becomes `<audience>/.default` when no
   explicit scope is given.
 
-Delegated tokens are cached per user, audience, and scope, and re-minted once
-fewer than `OIDC_DELEGATION_MIN_TTL_SECONDS` remain. A token whose issuer
-advertises no expiry is never cached across calls. Logging out discards the
-user's cached delegated tokens along with the session.
+Delegated tokens are cached per user, audience, resource, and scope, and
+re-minted once fewer than `OIDC_DELEGATION_MIN_TTL_SECONDS` remain. A token
+whose issuer advertises no expiry is never cached across calls. Logging out
+discards the user's cached delegated tokens along with the session. Cache misses
+for the same user, audience, resource and scope are exchanged one at a time, and
+a waiting request reuses the token the first one cached, or exchanges its own
+when that token had no expiry and so was not cached; misses for any other
+combination are exchanged in parallel, so a slow identity provider response
+holds up only the requests waiting for that token.
 
 The token Atlas exchanges comes from the user's newest login session that still
 has a usable access token, whichever browser the request comes from. A user
