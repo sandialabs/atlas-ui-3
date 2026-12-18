@@ -1,10 +1,11 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { Check, X, Archive, Trash2, Power } from 'lucide-react'
 import { useDialog } from './ui/toastContext'
 import { isRetired } from '../hooks/useMemory'
+import { FOCUS_RING } from '../utils/focusRing'
 
 const INPUT = 'w-full px-3 py-2 bg-gray-800 text-gray-50 rounded-lg border border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm'
-const BTN = 'flex items-center gap-1 px-3 py-2 rounded-lg transition-colors text-sm'
+const BTN = `flex items-center gap-1 px-3 py-2 rounded-lg transition-colors text-sm ${FOCUS_RING}`
 const CONFIDENCE = ['observed', 'stated', 'inferred']
 
 const dateOnly = (value) => (value ? String(value).slice(0, 10) : '')
@@ -37,6 +38,16 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
   const { read } = api
+  const headingRef = useRef(null)
+
+  // Opening an editor moves keyboard focus into it and brings it into view,
+  // so keyboard and screen-reader users land on what they just opened.
+  useEffect(() => {
+    const el = headingRef.current
+    if (!el) return
+    el.focus({ preventScroll: true })
+    el.closest('section')?.scrollIntoView?.({ block: 'nearest' })
+  }, [])
 
   const load = useCallback(async () => {
     if (!id) return
@@ -133,7 +144,7 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
 
   return (
     <section aria-label={id ? 'Memory details' : 'New memory'} className="bg-gray-700 rounded-lg p-4 space-y-3 border border-gray-600">
-      <h3 className="text-sm font-medium text-gray-200">{id ? 'Memory' : 'New memory'}</h3>
+      <h3 ref={headingRef} tabIndex={-1} className="text-sm font-medium text-gray-200 focus:outline-none">{id ? 'Memory' : 'New memory'}</h3>
       {id && current?.disabled && <p className="text-xs text-yellow-300">Disabled: hidden from the assistant until enabled.</p>}
       {pending && !err && <p role="status" className="text-xs text-gray-400">Loading memory...</p>}
       {retired && (
@@ -174,7 +185,9 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
         </label>
       </div>
       {err && <p role="alert" className="text-sm text-red-300">{err}</p>}
-      <div className="flex flex-wrap items-center justify-end gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {/* Lifecycle actions on the left, away from Save, so Delete is never
+            the button next to the one the user meant to press. */}
         {id && (
           <>
             {!retired && (
@@ -192,6 +205,7 @@ const MemoryEditor = ({ memory = null, topics = [], api, onClose }) => {
             </button>
           </>
         )}
+        <span className="flex-1" aria-hidden="true" />
         <button type="button" onClick={onClose} className={`${BTN} bg-gray-600 hover:bg-gray-500 text-gray-200`}>
           <X className="w-4 h-4" /> {id ? 'Close' : 'Cancel'}
         </button>

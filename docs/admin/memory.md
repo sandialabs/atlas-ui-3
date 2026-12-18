@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-17
 
-Built-in memory lets the model keep durable facts about a user across conversations: preferences, decisions and their reasons, stable facts about their work, lessons learned. Users manage their memories in the **Memory** tab of Tools & Settings and decide per browser whether the assistant may use them (**Use memory**, off by default). The switch is remembered per user in that browser, so on a shared browser one user's choice never carries into another user's session.
+Built-in memory lets the model keep durable facts about a user across conversations: preferences, decisions and their reasons, stable facts about their work, lessons learned. Users manage their memories in the **Memory** tab of Tools & Settings and decide per browser whether the assistant may use them (**Use memory**, off by default). The switch is remembered per user in that browser, so on a shared browser one user's choice never carries into another user's session. The same switch appears in the Active Tools bar above the message box (On, Off, or Paused when the open chat cannot use memory: not saved to the server, or no compliance level); the Paused state mirrors the server's per-turn checks for display only, and the server still decides every turn.
 
 Memory runs inside ATLAS. There is no MCP server to deploy: memories live in the chat-history database (DuckDB locally, PostgreSQL in production), and the model reaches them through built-in `atlas_memory_*` tools.
 

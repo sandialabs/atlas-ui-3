@@ -1,12 +1,60 @@
 import { useChat } from '../contexts/ChatContext'
-import { X, ChevronDown, ChevronUp, Wrench } from 'lucide-react'
+import { X, ChevronDown, ChevronUp, Wrench, Brain } from 'lucide-react'
 import { useState } from 'react'
 import { getMcpNameFromKey } from '../utils/mcpKeys'
 import { describeAutoApprove } from '../utils/toolApproval'
 import { FOCUS_RING } from '../utils/focusRing'
+import { memoryBlockReason } from '../utils/memoryAvailability'
+import { complianceDisplayName } from '../utils/complianceDisplay'
+
+/**
+ * Built-in memory status for the strip: whether the assistant may use memory
+ * in this chat, and why not when the switch is on but the chat cannot use it.
+ * The same switch as Settings > Memory > Use memory, next to Auto-approve so
+ * what the assistant may do stays visible while chatting.
+ */
+const MemorySwitch = ({ on, setOn, reason, levelLabel, alignTop }) => {
+  const state = !on ? 'off' : reason ? 'paused' : 'on'
+  const description = state === 'off'
+    ? 'Memory is off: the assistant does not read or save memories.'
+    : state === 'paused'
+      ? `Memory is on but not used in this chat. ${reason}`
+      : `Memory is on: the assistant can search and save ${levelLabel ? `${levelLabel} ` : ''}memories in this chat.`
+  const text = { off: 'Off', on: 'On', paused: 'Paused' }[state]
+  return (
+    <>
+      <span id="active-tools-memory-help" className="sr-only">{description}</span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={on}
+        aria-label="Use memory"
+        aria-describedby="active-tools-memory-help"
+        data-memory-state={state}
+        onClick={() => setOn?.(!on)}
+        title={`${description} Click to turn it ${on ? 'off' : 'on'}.`}
+        className={`flex-shrink-0 flex items-center gap-1 px-2 py-1 rounded border transition-colors cursor-pointer ${FOCUS_RING} ${alignTop ? 'mt-0.5' : ''} ${
+          state === 'on'
+            ? 'bg-blue-600 text-white border-blue-500 hover:bg-blue-700'
+            : state === 'paused'
+              ? 'bg-gray-700 border-gray-600 hover:bg-gray-600 approval-warning-text'
+              : 'bg-gray-700 text-gray-300 border-gray-600 hover:bg-gray-600 hover:text-gray-50'
+        }`}
+      >
+        <Brain className="w-3 h-3 sm:hidden" aria-hidden="true" />
+        <span className="sm:hidden">{text}</span>
+        <span className="hidden sm:inline">Memory: {text}</span>
+      </button>
+    </>
+  )
+}
 
 const EnabledToolsIndicator = () => {
-  const { selectedTools, toggleTool, settings, updateSettings, tools = [] } = useChat()
+  const {
+    selectedTools, toggleTool, settings, updateSettings, tools = [],
+    features, useMemory: memoryOn = false, setUseMemory, memoryLevel = null,
+    complianceEnabled = false, complianceLevels, saveMode,
+  } = useChat()
   const [isExpanded, setIsExpanded] = useState(false)
   const autoApproveOn = Boolean(settings?.autoApproveTools)
 
@@ -14,8 +62,24 @@ const EnabledToolsIndicator = () => {
     return { name: getMcpNameFromKey(key, tools), key, type: 'tool' }
   })
 
+  // Memory shows whenever the strip does, and on its own while it is on, so
+  // a chat the assistant may write memories from always says so.
+  const memoryAvailable = !!features?.memory
+  const showMemory = memoryAvailable && (memoryOn || allTools.length > 0)
+  const memoryLevelLabel = complianceEnabled && memoryLevel
+    ? (complianceDisplayName(complianceLevels, memoryLevel) || memoryLevel)
+    : null
+  const memoryReason = memoryOn ? memoryBlockReason({ complianceEnabled, memoryLevel, saveMode }) : null
+
   // Only show tools (prompts are now in the PromptSelector)
-  if (allTools.length === 0) return null
+  if (allTools.length === 0) {
+    if (!showMemory) return null
+    return (
+      <div className="flex gap-2 text-xs text-gray-400 mb-2 items-center">
+        <MemorySwitch on={memoryOn} setOn={setUseMemory} reason={memoryReason} levelLabel={memoryLevelLabel} />
+      </div>
+    )
+  }
 
   // Threshold for showing compact view
   const COMPACT_THRESHOLD = 5
@@ -134,6 +198,9 @@ const EnabledToolsIndicator = () => {
         <span className="sm:hidden">{autoApproveOn ? 'Auto: On' : 'Auto: Off'}</span>
         <span className="hidden sm:inline">{autoApproveOn ? 'Auto-approve: On' : 'Auto-approve: Off'}</span>
       </button>
+      {showMemory && (
+        <MemorySwitch on={memoryOn} setOn={setUseMemory} reason={memoryReason} levelLabel={memoryLevelLabel} alignTop={isExpandedLayout} />
+      )}
     </div>
   )
 }
