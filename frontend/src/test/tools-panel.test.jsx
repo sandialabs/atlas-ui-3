@@ -1669,6 +1669,10 @@ describe('ToolsPanel - servers that require authorization but have no tools', ()
       getFilteredPrompts: vi.fn(() => []),
       // The real rule: strict, and a resource with no classifications never
       // matches. `secret` lists Public in allowed_with, which no longer widens.
+      complianceLevels: [
+        { name: 'Public', aliases: [], allowed_with: ['Public'] },
+        { name: 'secret', aliases: [], allowed_with: ['secret', 'Public'] },
+      ],
       isComplianceAccessible: vi.fn(
         (userLevel, classifications) => isComplianceAccessibleFor(
           [

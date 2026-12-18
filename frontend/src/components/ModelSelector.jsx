@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react'
 import { ChevronDown, Wrench, Shield, ShieldOff, Key, Eye, Info } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
 import { useOptionalMarketplace } from '../contexts/MarketplaceContext'
-import { classificationsOf, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
+import { isSecurityLevelRestricted, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
 import { complianceDisplayName, classificationsDisplayLabel } from '../utils/complianceDisplay'
 import { useEscapeKey } from '../hooks/useEscapeKey'
 import { useLLMAuthStatus } from '../hooks/useLLMAuthStatus'
@@ -32,7 +32,9 @@ const ModelSelector = () => {
     complianceLevels,
   } = useChat()
   const marketplace = useOptionalMarketplace()
-  const isComplianceAccessible = marketplace?.isComplianceAccessible
+  // The level definitions the other pickers judge by. Without a marketplace
+  // provider (test harnesses, embeds) nothing is restricted.
+  const securityLevels = marketplace?.complianceLevels ?? complianceLevels
   // The selected level renders as its friendly label where one is configured
   // (issue #1117); filtering keeps comparing the canonical value.
   const filterLabel = complianceDisplayName(complianceLevels, complianceLevelFilter)
@@ -61,7 +63,7 @@ const ModelSelector = () => {
     setExpandedModelInfo(null)
   }
 
-  const complianceEnabled = features?.compliance_levels && !!isComplianceAccessible
+  const complianceEnabled = features?.compliance_levels && !!marketplace
   const currentEntry = models.find(m => (typeof m === 'string' ? m : m.name) === currentModel)
   const currentObj = typeof currentEntry === 'string' ? { name: currentEntry } : currentEntry
   // A gateway model key is long and opaque; show the model and its team.
@@ -73,8 +75,11 @@ const ModelSelector = () => {
   // disabled, with the reason (issue #1333): the list is the same at every
   // level, so a model never looks removed or misconfigured. Only models the
   // user is authorized for reach the browser in the first place.
-  const isRestricted = model => complianceFiltering &&
-    !isComplianceAccessible(complianceLevelFilter, typeof model === 'string' ? undefined : classificationsOf(model))
+  // The shared rule (utils/complianceAccess), so this picker agrees with the
+  // tool and data source pickers -- including while the level definitions
+  // are still loading, when nothing is restricted yet.
+  const isRestricted = model => complianceFiltering && isSecurityLevelRestricted(
+    securityLevels, complianceLevelFilter, typeof model === 'string' ? { name: model } : model)
   // The selected model can sit outside the filter (a persisted choice, or no
   // compliant replacement existed when the level changed). Flag it on the
   // button too, instead of leaving it looking normal while the menu is shut.
@@ -94,8 +99,7 @@ const ModelSelector = () => {
       placement={gatewaysFirst ? 'before_models' : 'after_models'}
     />
   ))
-  const currentOutsideFilter = complianceFiltering && !!currentObj &&
-    !isComplianceAccessible(complianceLevelFilter, classificationsOf(currentObj))
+  const currentOutsideFilter = !!currentObj && isRestricted(currentObj)
   const buttonTitle = currentModel
     ? (currentOutsideFilter
       ? `Model: ${currentLabel} is outside the ${filterLabel} security level; choose a compliant model`

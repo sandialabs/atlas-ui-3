@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { memo, useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useMarketplace } from '../contexts/MarketplaceContext'
-import { classificationsOf, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
+import { isSecurityLevelRestricted, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
 import { classificationsDisplayLabel, permitsAllClassifications } from '../utils/complianceDisplay'
 import UnsavedChangesDialog from './UnsavedChangesDialog'
 import TokenInputModal from './TokenInputModal'
@@ -184,7 +184,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     currentModel,
     models
   } = useChat()
-  const { getToolsForSecurityLevel, getPromptsForSecurityLevel, getFilteredTools, getFilteredPrompts, isComplianceAccessible, complianceLevels } = useMarketplace()
+  const { getToolsForSecurityLevel, getPromptsForSecurityLevel, getFilteredTools, getFilteredPrompts, complianceLevels } = useMarketplace()
   
   // Local state for pending changes
   const [pendingSelectedTools, setPendingSelectedTools] = useState(new Set())
@@ -719,13 +719,12 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     // strict rule as the discovered ones and, like them, are shown disabled
     // rather than dropped (issue #1333). The status endpoint lists only
     // servers the user is authorized for.
-    const complianceFilterActive = complianceEnabled && !!complianceLevelFilter
     Object.values(authStatus || {}).forEach(status => {
       const name = status?.server_name
       if (!name || allServers[name]) return
       if (!status.auth_required || status.authenticated) return
-      const securityLevelRestricted = complianceFilterActive &&
-        !isComplianceAccessible(complianceLevelFilter, classificationsOf(status))
+      const securityLevelRestricted = !!complianceEnabled &&
+        isSecurityLevelRestricted(complianceLevels, complianceLevelFilter, status)
       allServers[name] = {
         server: name,
         description: status.description || '',
@@ -746,7 +745,7 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     })
 
     return sortAtlasFirst(Object.values(allServers))
-  }, [tools, prompts, authStatus, complianceEnabled, complianceLevelFilter, isComplianceAccessible])
+  }, [tools, prompts, authStatus, complianceEnabled, complianceLevelFilter, complianceLevels])
 
   // Filter servers based on search term
   const filteredServers = serverList.filter(server => {

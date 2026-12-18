@@ -19,9 +19,13 @@ const LEVELS = [
   { name: 'HIPAA', allowed_with: ['HIPAA', 'SOC2'] },
 ]
 
+// What the marketplace has loaded; emptied to model definitions still loading.
+const marketplaceLevels = vi.hoisted(() => ({ current: [] }))
+
 vi.mock('../contexts/ChatContext')
 vi.mock('../contexts/MarketplaceContext', () => ({
   useOptionalMarketplace: () => ({
+    complianceLevels: marketplaceLevels.current,
     isComplianceAccessible: (user, resource) => isComplianceAccessible(LEVELS, user, resource),
   }),
 }))
@@ -59,7 +63,10 @@ function setup({ currentModel = 'public-model', complianceLevelFilter = null, mo
 
 const UNAVAILABLE = 'Unavailable at the selected security level.'
 
-beforeEach(() => vi.clearAllMocks())
+beforeEach(() => {
+  vi.clearAllMocks()
+  marketplaceLevels.current = LEVELS
+})
 
 describe('ModelSelector - compliance filter', () => {
   it('flags a selected model outside the active level', () => {
@@ -113,6 +120,15 @@ describe('ModelSelector - compliance filter', () => {
     setup({ currentModel: 'public-model' })
     fireEvent.click(screen.getByRole('button', { name: /Select chat model/ }))
     MODELS.forEach(m => expect(screen.getByTitle(m.name)).not.toHaveAttribute('aria-disabled'))
+    expect(screen.queryByTitle(UNAVAILABLE)).not.toBeInTheDocument()
+  })
+
+  it('restricts nothing until the level definitions have loaded, like the other pickers', () => {
+    marketplaceLevels.current = []
+    setup({ currentModel: 'public-model', complianceLevelFilter: 'HIPAA' })
+    const button = screen.getByRole('button', { name: /Select chat model/ })
+    expect(button.getAttribute('aria-label')).not.toMatch(/outside/)
+    fireEvent.click(button)
     expect(screen.queryByTitle(UNAVAILABLE)).not.toBeInTheDocument()
   })
 

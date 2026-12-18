@@ -2,7 +2,7 @@ import { useMemo, useState, useCallback } from 'react'
 import { X, Search, CheckSquare, Square, ShieldOff } from 'lucide-react'
 import { useChat } from '../contexts/ChatContext'
 import { useMarketplace } from '../contexts/MarketplaceContext'
-import { classificationsOf, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
+import { classificationsOf, isSecurityLevelRestricted, SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
 import { classificationsDisplayLabel } from '../utils/complianceDisplay'
 
 /**
@@ -22,7 +22,7 @@ const DataSourcesSelector = () => {
     features,
     complianceLevelFilter
   } = useChat()
-  const { isComplianceAccessible, complianceLevels } = useMarketplace()
+  const { complianceLevels } = useMarketplace()
 
   const [searchQuery, setSearchQuery] = useState('')
 
@@ -52,18 +52,16 @@ const DataSourcesSelector = () => {
   //                                 rag-sources.json
   // The server checks both against the active level on every turn and at
   // query time (issue #1032), so a row is disabled when either does not list
-  // it. An empty or unloaded level list disables the check, so a failed fetch
-  // does not grey out the panel.
-  const boundaryActive =
-    complianceLevelsEnabled &&
-    !!complianceLevelFilter &&
-    (complianceLevels || []).length > 0
-
+  // it. The shared rule (utils/complianceAccess) restricts nothing until the
+  // level definitions have loaded, so a failed fetch does not grey out the
+  // panel.
   const isOutOfBoundary = useCallback((source) => {
-    if (!boundaryActive) return false
-    return !isComplianceAccessible(complianceLevelFilter, source.serverClassifications) ||
-      !isComplianceAccessible(complianceLevelFilter, classificationsOf(source))
-  }, [boundaryActive, complianceLevelFilter, isComplianceAccessible])
+    if (!complianceLevelsEnabled) return false
+    const restricted = resource =>
+      isSecurityLevelRestricted(complianceLevels, complianceLevelFilter, resource)
+    return restricted({ allowed_data_classifications: source.serverClassifications ?? null }) ||
+      restricted(source)
+  }, [complianceLevelsEnabled, complianceLevels, complianceLevelFilter])
 
   // Apply the search query
   const filteredDataSources = useMemo(() => {

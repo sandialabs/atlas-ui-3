@@ -303,6 +303,8 @@ describe('admin-allowlisted gateway models with their own classifications', () =
   const LEVELS = [
     { name: 'Public', aliases: [], allowed_with: ['Public'] },
     { name: 'Internal', aliases: [], allowed_with: ['Internal', 'Public'] },
+    // Defined, but no gateway model is approved for it.
+    { name: 'Secret', aliases: [], allowed_with: ['Secret'] },
   ]
 
   beforeEach(() => {
@@ -314,6 +316,7 @@ describe('admin-allowlisted gateway models with their own classifications', () =
     })
     // The real shared rule, as MarketplaceContext binds it.
     mocks.marketplace = {
+      complianceLevels: LEVELS,
       isComplianceAccessible: (filter, classifications) =>
         isComplianceAccessible(LEVELS, filter, classifications),
     }
