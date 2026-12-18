@@ -1,4 +1,4 @@
-"""Token exchanges are serialised per cache key, not across the whole process (issue #1024)."""
+"""Token exchanges are serialized per cache key, not across the whole process (issue #1024)."""
 
 import asyncio
 import time
@@ -65,6 +65,8 @@ async def test_concurrent_misses_for_one_key_share_a_single_exchange():
     await stalled.wait()
     second = asyncio.create_task(manager.get_token(request_for("user@example.gov")))
     await asyncio.sleep(0)
+    (slot,) = manager._locks.values()
+    assert slot.callers == 2 and not second.done(), "the second miss must be waiting on the lock"
 
     release.set()
     tokens = await asyncio.gather(first, second)
