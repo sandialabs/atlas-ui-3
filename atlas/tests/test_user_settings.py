@@ -704,6 +704,22 @@ def test_auto_approve_tools_roams_as_a_bool():
     assert normalize_settings({"auto_approve_tools": None}) == {}
 
 
+def test_use_memory_roams_as_a_bool():
+    assert normalize_settings({"use_memory": False}) == {"use_memory": False}
+    assert normalize_settings({"use_memory": True}) == {"use_memory": True}
+    for bad in (None, "true", 1):
+        assert normalize_settings({"use_memory": bad}) == {}
+
+
+def test_use_memory_round_trips_through_the_api(api):
+    saved = api.patch("/api/user-settings", json={"changes": {"use_memory": True}, "expected_version": 0})
+    assert saved.status_code == 200
+    assert saved.json()["settings"]["use_memory"] is True
+    turned_off = api.patch("/api/user-settings", json={"changes": {"use_memory": False}, "expected_version": 1})
+    assert turned_off.status_code == 200
+    assert api.get("/api/user-settings").json()["settings"]["use_memory"] is False
+
+
 def test_blank_identity_is_refused_by_the_repositories(repo):
     from atlas.modules.chat_history import WorkspaceRepository
 

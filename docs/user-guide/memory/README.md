@@ -6,7 +6,7 @@ When your administrator has turned it on, ATLAS can remember durable facts about
 
 ## Turning it on
 
-Open **Tools & Settings** and choose the **Memory** tab. Switch on **Use memory**. It is off until you turn it on, and the choice is remembered in this browser for your account only: someone else signing in on the same browser starts with it off.
+Open **Tools & Settings** and choose the **Memory** tab. Switch on **Use memory**. It is off until you turn it on, and the choice is remembered for your account only: someone else signing in on the same browser starts with it off. If your administrator has turned on roaming settings, turning memory off on one device turns it off on all of them; turning it on elsewhere does not switch it on in a browser where it is off. That browser tells you, and you turn it on there yourself.
 
 While it is on, the assistant can search your memories and save new ones in your chats.
 

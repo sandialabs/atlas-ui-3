@@ -867,6 +867,7 @@ export const ChatProvider = ({ children }) => {
 	// the user to another browser or device. See useWorkingContextSync for
 	// the precedence between defaults, the saved context and local choices.
 	const workingContextSyncEnabled = !!config.features?.user_settings_sync
+	const memoryFeatureOn = !!config.features?.memory
 	const workingContext = useMemo(() => {
 		// A library draft under test is left out (see selectionWorkingContext).
 		const ctx = selectionWorkingContext({
@@ -889,11 +890,18 @@ export const ChatProvider = ({ children }) => {
 		// Where conversations are kept is the user's choice and roams too.
 		ctx.save_mode = saveMode
 		ctx.auto_approve_tools = settings?.autoApproveTools === true
+		// Whether the assistant may use memory: a security choice like
+		// auto-approval, so turning it off on one device turns it off on all.
+		// Synced only where the deployment offers memory.
+		if (memoryFeatureOn) ctx.use_memory = selections.useMemory === true
 		return ctx
-	}, [saveMode, settings?.autoApproveTools, selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
+	}, [memoryFeatureOn, selections.useMemory, saveMode, settings?.autoApproveTools, selections.selectedTools, selections.selectedPrompts, selections.selectedDataSources, selections.ragEnabled, selections.activePromptKey, selections.complianceLevelFilter, complianceEnabled, workspacesEnabled, activeWorkspaceId, config.currentModel, config.currentModelAuto, agent.agentModeAvailable, agent.agentModeEnabled])
 	const { applyWorkingContext } = selections
 	const autoApproveOnRef = useRef(false)
 	autoApproveOnRef.current = settings?.autoApproveTools === true
+	const memoryOnRef = useRef(false)
+	memoryOnRef.current = selections.useMemory === true
+	const { setUseMemory: setUseMemoryRaw } = selections
 	const { setCurrentModel: setConfigModel, resetCurrentModelToDefault, currentModelAuto } = config
 	const { setAgentModeEnabled, agentModeAvailable } = agent
 	const applyServerWorkingContext = useCallback(incoming => {
@@ -927,7 +935,8 @@ export const ChatProvider = ({ children }) => {
 			// The server-side run state follows the restored choice at once.
 			publishAutoApproveRef.current?.(ctx.auto_approve_tools)
 		}
-	}, [updateSettings, applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode])
+		if (memoryFeatureOn && typeof ctx.use_memory === 'boolean') setUseMemoryRaw?.(ctx.use_memory)
+	}, [memoryFeatureOn, setUseMemoryRaw, updateSettings, applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode])
 	const revalidateServerWorkingContext = useCallback(ctx => {
 		const result = revalidateWorkingContext(ctx, {
 			tools: config.tools,
@@ -949,6 +958,14 @@ export const ChatProvider = ({ children }) => {
 		if (result.settings.auto_approve_tools === true && !autoApproveOnRef.current) {
 			delete result.settings.auto_approve_tools
 			result.dropped = { ...result.dropped, autoApprove: true }
+		}
+		// Memory lets the assistant read and save the account's memories. Like
+		// auto-approval, a saved "on" never turns it on by itself where it is
+		// off here (it is held back and the user is told); a saved "off"
+		// always applies, so turning memory off anywhere turns it off here.
+		if (result.settings.use_memory === true && !memoryOnRef.current) {
+			delete result.settings.use_memory
+			result.dropped = { ...result.dropped, memory: true }
 		}
 		// Selections the level in effect here excludes would be pruned right
 		// after the restore, and that shorter list saved over the account. They
@@ -1054,6 +1071,8 @@ export const ChatProvider = ({ children }) => {
 		// Off unless this account turned it on: a cache from before roaming
 		// settings (or another account) never carries it over.
 		auto_approve_tools: false,
+		// Memory is off unless this account turned it on (same reasoning).
+		use_memory: false,
 		...(legacyWorkingContextCache ? {} : { save_mode: 'none' }),
 	}), [legacyWorkingContextCache])
 	const workingContextSync = useWorkingContextSync({
@@ -1099,6 +1118,12 @@ export const ChatProvider = ({ children }) => {
 		noteLocalContextChangeRef.current(['save_mode'])
 		setSaveMode(next)
 	}, [setSaveMode])
+	// The Use memory switches (Settings and the Active Tools strip) are local
+	// choices; a restore uses the raw setter.
+	const userSetUseMemory = useCallback(value => {
+		noteLocalContextChangeRef.current(['use_memory'])
+		setUseMemoryRaw?.(value)
+	}, [setUseMemoryRaw])
 	const userSetAgentModeEnabled = useCallback(value => {
 		noteLocalContextChangeRef.current(['agent_mode_enabled'])
 		setAgentModeEnabled(value)
@@ -3680,7 +3705,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// Built-in memory: the per-browser switch and the compliance level whose
 		// memories apply (the open conversation's locked level, else the filter).
 		useMemory: selections.useMemory === true,
-		setUseMemory: selections.setUseMemory,
+		setUseMemory: userSetUseMemory,
 		memoryLevel: activeConversationClassification?.level ?? activeComplianceFilter ?? null,
 		complianceLevels,
 		complianceMode,
