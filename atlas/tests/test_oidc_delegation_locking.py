@@ -64,9 +64,11 @@ async def test_concurrent_misses_for_one_key_share_a_single_exchange():
     first = asyncio.create_task(manager.get_token(request_for("user@example.gov")))
     await stalled.wait()
     second = asyncio.create_task(manager.get_token(request_for("user@example.gov")))
-    await asyncio.sleep(0)
     (slot,) = manager._locks.values()
-    assert slot.callers == 2 and not second.done(), "the second miss must be waiting on the lock"
+    async with asyncio.timeout(1):
+        while slot.callers < 2:
+            await asyncio.sleep(0)
+    assert not second.done(), "the second miss must be waiting on the lock"
 
     release.set()
     tokens = await asyncio.gather(first, second)
@@ -93,7 +95,10 @@ async def test_locks_are_dropped_after_a_failed_or_cancelled_exchange():
     holder = asyncio.create_task(manager.get_token(request_for("user@example.gov")))
     await stalled.wait()
     waiter = asyncio.create_task(manager.get_token(request_for("user@example.gov")))
-    await asyncio.sleep(0)
+    (slot,) = manager._locks.values()
+    async with asyncio.timeout(1):
+        while slot.callers < 2:
+            await asyncio.sleep(0)
     waiter.cancel()
     holder.cancel()
     await asyncio.gather(holder, waiter, return_exceptions=True)

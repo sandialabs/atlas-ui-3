@@ -381,7 +381,8 @@ re-minted once fewer than `OIDC_DELEGATION_MIN_TTL_SECONDS` remain. A token
 whose issuer advertises no expiry is never cached across calls. Logging out
 discards the user's cached delegated tokens along with the session. Cache misses
 for the same user, audience, resource and scope are exchanged one at a time, and
-a waiting request uses the token the first one cached; misses for any other
+a waiting request reuses the token the first one cached, or exchanges its own
+when that token had no expiry and so was not cached; misses for any other
 combination are exchanged in parallel, so a slow identity provider response
 holds up only the requests waiting for that token.
 
