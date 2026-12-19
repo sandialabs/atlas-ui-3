@@ -123,7 +123,7 @@ DEBUG: Invalid tool listing from 'docs': the MCP SDK refused the server's whole 
 
 The same reason is the server's `error` in `GET /admin/mcp/status`. Fixing those fields on the server and refreshing it brings all of its tools back.
 
-If the SDK refuses a tool list with a validation error that names no tool position (for example after an SDK change to the error format), discovery falls back to its generic failure message, logs a warning that the refusal was not mapped, and, with metrics logging on, writes a `[METRIC]` line `mcp_tool_listing_unmapped_validation_error` with the server name and error count.
+If the SDK refuses a tool list with a validation error that names no tool position (for example after an SDK change to the error format), discovery logs that the list was refused along with the raw validation error, and, with metrics logging on, writes a `[METRIC]` line `mcp_tool_listing_unmapped_validation_error` with the server name and error count. The metric counts refused discovery attempts, not servers: per-user discovery writes one for each user and attempt. A validation error during the MCP handshake (`initialize`) is not a refused tool list, so it keeps the generic failure message and is not counted.
 
 ## MCP Server Authentication
 

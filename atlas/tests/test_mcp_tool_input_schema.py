@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from atlas.modules.mcp_tools.client import MCPToolManager
 from atlas.modules.mcp_tools.mcp_discovery import (
+    ToolListingRefused,
     _input_schema_problem,
     describe_rejected_tool_listing,
     rejected_tool_listing,
@@ -200,7 +201,10 @@ def _sdk_rejection():
 
 
 def test_rejected_tool_listing_names_each_refused_tool_and_field():
-    assert rejected_tool_listing(_sdk_rejection()) == {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
+    assert rejected_tool_listing(ToolListingRefused(_sdk_rejection())) == {
+        0: ["inputSchema.type"],
+        2: ["inputSchema.required"],
+    }
     assert rejected_tool_listing(ValueError("boom")) is None
     assert "counted from 0: 0 (inputSchema.type); 2 (inputSchema.required)." in describe_rejected_tool_listing(
         {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
@@ -219,12 +223,12 @@ def test_rejected_tool_listing_names_fields_other_than_the_input_schema():
     # The SDK refuses a listing over any invalid tool field, so the message
     # must not send the admin to inputSchema when the fault is elsewhere.
     raw = {"tools": [{"inputSchema": OBJECT_SCHEMA, "outputSchema": STRING_SCHEMA}]}
-    assert rejected_tool_listing(_rejection_of(raw)) == {0: ["name", "outputSchema.type"]}
+    assert rejected_tool_listing(ToolListingRefused(_rejection_of(raw))) == {0: ["name", "outputSchema.type"]}
 
 
 def test_rejected_tool_listing_ignores_a_listing_refused_without_a_tool_at_fault():
     # No tool is to blame here, so discovery keeps its generic diagnosis.
-    assert rejected_tool_listing(_rejection_of({"tools": "not a list"})) is None
+    assert rejected_tool_listing(ToolListingRefused(_rejection_of({"tools": "not a list"}))) is None
 
 
 def test_rejected_tool_listing_does_not_depend_on_the_sdk_model_title():
@@ -238,17 +242,29 @@ def test_rejected_tool_listing_does_not_depend_on_the_sdk_model_title():
         ],
     )
     assert renamed.title == "RenamedToolsResult"
-    assert rejected_tool_listing(renamed) == {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
+    assert rejected_tool_listing(ToolListingRefused(renamed)) == {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
 
 
-def test_an_unmapped_listing_validation_error_is_logged_and_counted(caplog):
+def test_a_validation_error_outside_tools_list_is_not_a_refused_listing():
+    # Same error locations, but not raised by list_server_tools: a handshake
+    # error must keep the generic diagnosis.
+    assert rejected_tool_listing(_sdk_rejection()) is None
+
+
+def test_an_unmapped_listing_refusal_is_explained_and_counted_without_its_own_warning(caplog):
+    # The caller logs the returned line, so the helper itself logs nothing:
+    # one refused attempt is one warning and one metric.
     with patch("atlas.modules.mcp_tools.mcp_discovery.log_metric") as metric, caplog.at_level(
         logging.WARNING, logger="atlas.modules.mcp_tools.mcp_discovery"
     ):
-        reason = tool_listing_rejection_reason("docs", _rejection_of({"tools": "not a list"}))
+        reason = tool_listing_rejection_reason(
+            "docs", ToolListingRefused(_rejection_of({"tools": "not a list"}))
+        )
 
-    assert reason is None
-    assert "refused its tools/list result with a validation error that names no tool position" in caplog.text
+    assert reason.startswith(
+        "the MCP SDK refused the server's tool list with a validation error that names no tool position (1 error(s))"
+    )
+    assert caplog.text == ""
     metric.assert_called_once_with(
         "mcp_tool_listing_unmapped_validation_error", server="docs", error_count=1
     )
@@ -259,10 +275,75 @@ def test_other_discovery_errors_are_not_counted_as_unmapped_listings(caplog):
         logging.WARNING, logger="atlas.modules.mcp_tools.mcp_discovery"
     ):
         assert tool_listing_rejection_reason("docs", TimeoutError("slow")) is None
-        assert tool_listing_rejection_reason("docs", _sdk_rejection()).startswith("the MCP SDK refused")
+        # A validation error from the handshake, not from tools/list.
+        assert tool_listing_rejection_reason("docs", _rejection_of({"tools": "not a list"})) is None
+        assert tool_listing_rejection_reason("docs", ToolListingRefused(_sdk_rejection())).startswith(
+            "the MCP SDK refused"
+        )
 
     metric.assert_not_called()
     assert "names no tool position" not in caplog.text
+
+
+def _handshake_rejection():
+    # A schema-invalid initialize result, refused the way the SDK refuses one.
+    try:
+        validate_server_result("initialize", "2025-11-25", {"protocolVersion": "2025-11-25"})
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("the SDK accepted an initialize result without capabilities")
+
+
+@pytest.mark.asyncio
+async def test_startup_discovery_does_not_read_a_handshake_error_as_a_refused_listing(caplog):
+    manager = MCPToolManager(config_path="/tmp/nonexistent_mcp_test.json")
+    manager.servers_config["docs"] = {}
+    client = _client([])
+    client.__aenter__.side_effect = _handshake_rejection()
+
+    with patch("atlas.modules.mcp_tools.mcp_discovery.log_metric") as metric, caplog.at_level(
+        logging.WARNING, logger="atlas.modules.mcp_tools.mcp_discovery"
+    ):
+        server_data = await manager._discover_tools_for_server("docs", client)
+
+    assert server_data["tools"] == []
+    client.list_tools.assert_not_called()
+    metric.assert_not_called()
+    assert "Invalid tool listing" not in caplog.text
+    assert "refused the server's" not in manager._failed_servers["docs"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_per_user_discovery_does_not_read_a_handshake_error_as_a_refused_listing(caplog):
+    manager = MCPToolManager.__new__(MCPToolManager)
+    client = _client([])
+    client.__aenter__.side_effect = _handshake_rejection()
+
+    with patch.object(MCPToolManager, "_discovery_timeout", return_value=5), patch(
+        "atlas.modules.mcp_tools.mcp_discovery.log_metric"
+    ) as metric, caplog.at_level(logging.WARNING):
+        assert await manager._list_tools_with_client("docs", client) is None
+
+    metric.assert_not_called()
+    assert "refused the server's" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_per_user_discovery_logs_one_warning_and_one_metric_per_unmapped_refusal(caplog):
+    manager = MCPToolManager.__new__(MCPToolManager)
+    client = _client([])
+    client.list_tools = AsyncMock(side_effect=_rejection_of({"tools": "not a list"}))
+    client.__aenter__.return_value = client
+
+    with patch.object(MCPToolManager, "_discovery_timeout", return_value=5), patch(
+        "atlas.modules.mcp_tools.mcp_discovery.log_metric"
+    ) as metric, caplog.at_level(logging.WARNING):
+        assert await manager._list_tools_with_client("docs", client) is None
+
+    warnings_logged = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert len(warnings_logged) == 1, [record.getMessage() for record in warnings_logged]
+    assert "names no tool position" in warnings_logged[0].getMessage()
+    metric.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -347,5 +428,5 @@ async def test_per_user_discovery_explains_a_rejected_tool_listing(caplog):
         tools = await manager._list_tools_with_client("docs", client)
 
     assert tools is None
-    assert "Per-user tool discovery failed for server 'docs': ValidationError: the MCP SDK refused" in caplog.text
+    assert "Per-user tool discovery failed for server 'docs': ToolListingRefused: the MCP SDK refused" in caplog.text
     assert "0 (inputSchema.type); 2 (inputSchema.required)" in caplog.text

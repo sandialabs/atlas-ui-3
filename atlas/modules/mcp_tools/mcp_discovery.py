@@ -185,6 +185,32 @@ def _input_schema_problem(schema: Any) -> Optional[str]:
     return None
 
 
+class ToolListingRefused(Exception):
+    """The MCP SDK refused a server's tools/list result.
+
+    Raised only by list_server_tools, so a validation error from the handshake
+    (a schema-invalid initialize result, for example) is never read as a
+    refused tool listing.
+    """
+
+    def __init__(self, validation_error: ValidationError):
+        super().__init__(str(validation_error))
+        self.validation_error = validation_error
+
+
+async def list_server_tools(client: Any) -> List[Any]:
+    """client.list_tools(), raising ToolListingRefused when the SDK refuses the list.
+
+    MCP Python SDK 2.x checks every inbound result against the protocol
+    schema. Only a validation error raised by this call means the tool list
+    itself was refused; the handshake runs before it and keeps its own errors.
+    """
+    try:
+        return await client.list_tools()
+    except ValidationError as exc:
+        raise ToolListingRefused(exc) from exc
+
+
 def rejected_tool_listing(exc: BaseException) -> Optional[Dict[int, List[str]]]:
     """The tools that made the MCP SDK refuse a tools/list result, by position.
 
@@ -196,14 +222,14 @@ def rejected_tool_listing(exc: BaseException) -> Optional[Dict[int, List[str]]]:
     fields the SDK named, such as "inputSchema.type". Returns None for any
     other error, including a listing refused for a reason no tool is named in.
 
-    Pass only an error raised by list_tools(). The match is on the shape of
-    each error location, ("tools", <position>, <field>...), not on the
-    pydantic model title, which is not a stable SDK contract.
+    Only a ToolListingRefused from list_server_tools is read. The match is on
+    the shape of each error location, ("tools", <position>, <field>...), not
+    on the pydantic model title, which is not a stable SDK contract.
     """
-    if not isinstance(exc, ValidationError):
+    if not isinstance(exc, ToolListingRefused):
         return None
     refused: Dict[int, List[str]] = {}
-    for error in exc.errors():
+    for error in exc.validation_error.errors():
         loc = error.get("loc") or ()
         if len(loc) >= 2 and loc[0] == "tools" and isinstance(loc[1], int):
             field = ".".join(str(part) for part in loc[2:]) or "the tool itself"
@@ -227,31 +253,32 @@ def describe_rejected_tool_listing(refused: Dict[int, List[str]]) -> str:
 
 
 def tool_listing_rejection_reason(server_name: str, exc: BaseException) -> Optional[str]:
-    """Why list_tools() raised, when the MCP SDK refused the listing itself.
+    """Why list_server_tools raised, when the MCP SDK refused the listing itself.
 
-    Returns the line from describe_rejected_tool_listing when the error names
-    refused tools. A validation error that names none (a listing shape this
-    code does not map, for example after an SDK change) returns None and is
-    logged and counted, so the gap shows up instead of reading as a generic
-    discovery failure.
+    Returns None for any other error, so the caller keeps its own diagnosis.
+    For a refused listing it returns one line for the caller to log: the
+    refused tools from describe_rejected_tool_listing, or, when the error names
+    no tool position (a listing shape this code does not map, for example
+    after an SDK change), a line saying so. An unmapped refusal also writes the
+    mcp_tool_listing_unmapped_validation_error metric. Callers run once per
+    discovery attempt, so the metric counts refused attempts (per user, on the
+    per-user path), not servers.
     """
+    if not isinstance(exc, ToolListingRefused):
+        return None
     refused = rejected_tool_listing(exc)
     if refused is not None:
         return describe_rejected_tool_listing(refused)
-    if isinstance(exc, ValidationError):
-        logger.warning(
-            "MCP server '%s': the MCP SDK refused its tools/list result with a "
-            "validation error that names no tool position (%d error(s)); tool "
-            "discovery reports it as a generic failure",
-            sanitize_for_logging(server_name),
-            exc.error_count(),
-        )
-        log_metric(
-            "mcp_tool_listing_unmapped_validation_error",
-            server=server_name,
-            error_count=exc.error_count(),
-        )
-    return None
+    error_count = exc.validation_error.error_count()
+    log_metric(
+        "mcp_tool_listing_unmapped_validation_error",
+        server=server_name,
+        error_count=error_count,
+    )
+    return sanitize_for_logging(
+        "the MCP SDK refused the server's tool list with a validation error that "
+        f"names no tool position ({error_count} error(s)): {exc.validation_error}"
+    )
 
 
 def usable_tools(server_name: str, tools) -> List[Any]:
@@ -313,7 +340,7 @@ class DiscoveryMixin:
             logger.debug("Opening client connection for %s", safe_server_name)
             async with connected_client(client, discovery_timeout):
                 logger.debug("Client connected for %s; listing tools", safe_server_name)
-                tools = await asyncio.wait_for(client.list_tools(), timeout=discovery_timeout)
+                tools = await asyncio.wait_for(list_server_tools(client), timeout=discovery_timeout)
                 tools = usable_tools(server_name, tools)
                 logger.debug("Got %d tools from %s: %s", len(tools), safe_server_name, [tool.name for tool in tools])
 
