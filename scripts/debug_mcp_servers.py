@@ -28,7 +28,9 @@ def serialize_tool(tool) -> Dict[str, Any]:
         return {
             "name": getattr(tool, 'name', None),
             "description": getattr(tool, 'description', None),
-            "inputSchema": getattr(tool, 'inputSchema', None),
+            # MCP SDK v2 names the attribute input_schema; the camelCase
+            # spelling only resolves through FastMCP's deprecated bridge.
+            "inputSchema": getattr(tool, 'input_schema', None),
             "type": str(type(tool).__name__)
         }
     except Exception as e:

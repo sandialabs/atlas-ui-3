@@ -1,6 +1,6 @@
 # MCP Server Configuration
 
-Last updated: 2026-12-13
+Last updated: 2026-12-18
 
 The `mcp.json` file defines the MCP (Model Context Protocol) servers that the application can connect to. These servers provide the tools and capabilities available to the LLM.
 
@@ -107,13 +107,23 @@ An LLM provider that validates function schemas rejects a whole request when one
 - `properties` is set and is not an object (for example a list), or
 - `required` is set and is not a list of names.
 
-The server's other tools are unaffected. Each skipped tool is logged at WARNING with its server and the reason:
+When Atlas sees the listing, the server's other tools are unaffected. Each skipped tool is logged at WARNING with its server and the reason:
 
 ```
 Skipping tool 'lookup' from MCP server 'docs': inputSchema type is 'string', not 'object'. The tool is left out of the inventory until the server advertises a usable schema for it.
 ```
 
 The tool does not appear in the tool list, and a conversation that had it selected runs without it; the log line is the only place the reason is recorded. Fix the schema on the server and refresh it (`POST /admin/mcp/refresh`) to bring the tool back. Only the top level of the schema is checked, so a provider can still reject a tool for other reasons, such as a missing `type` or a problem inside `properties`. That request fails with the provider's error, which names the tool when the provider's message does and otherwise lists the tools that were in the request.
+
+**One invalid tool currently hides the whole server.** The MCP Python SDK that Atlas uses (2.x) checks the server's whole tool list against the protocol schema and refuses all of it when one tool is invalid, before Atlas can leave that tool out (reported upstream as [modelcontextprotocol/python-sdk#4149](https://github.com/modelcontextprotocol/python-sdk/issues/4149)). All three cases above are caught this way, so until that changes, such a server shows no tools at all and discovery logs each refused tool's position in the list (counted from 0) and the field at fault. The SDK refuses the list over other invalid tool fields too, such as a missing `name` or an `outputSchema` that is not an object, and the log names those the same way:
+
+```
+DEBUG: Invalid tool listing from 'docs': the MCP SDK refused the server's whole tool list because of these tools, by position in the list counted from 0: 0 (inputSchema.type); 1 (inputSchema.properties). None of this server's tools are available until those fields are fixed on the server and it is refreshed (modelcontextprotocol/python-sdk#4149)
+```
+
+The same reason is the server's `error` in `GET /admin/mcp/status`. Fixing those fields on the server and refreshing it brings all of its tools back.
+
+If the SDK refuses a tool list with a validation error that names no tool position (for example after an SDK change to the error format), discovery logs that the list was refused along with the raw validation error, and, with metrics logging on, writes a `[METRIC]` line `mcp_tool_listing_unmapped_validation_error` with the server name and error count. The metric counts refused discovery attempts, not servers: per-user discovery writes one for each user and attempt. A validation error during the MCP handshake (`initialize`) is not a refused tool list, so it keeps the generic failure message and is not counted.
 
 ## MCP Server Authentication
 

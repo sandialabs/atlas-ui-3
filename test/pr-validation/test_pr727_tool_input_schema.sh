@@ -2,13 +2,19 @@
 # Test script for issue #727: an MCP tool whose inputSchema is not an object
 # schema is left out of the inventory instead of failing every request.
 #
-# Test plan (a stdio MCP server discovered through MCPToolManager; see
-# fixtures/pr727/bad_schema_tools.py). The server advertises `lookup`
+# Test plan (a raw JSON-RPC stdio MCP server discovered through MCPToolManager;
+# see fixtures/pr727/bad_schema_server.py). The server advertises `lookup`
 # ({"type": "string"}), `search` (properties is a list) and `healthy`.
-# - Only `healthy` is in the inventory after discovery.
-# - A turn that selects all three is sent only `healthy`, with an object schema.
-# - `healthy` still runs.
-# - Each skipped tool is logged at WARNING with its server and the reason.
+# MCP Python SDK 2.x refuses the whole tools/list result when one tool is
+# invalid (modelcontextprotocol/python-sdk#4149), so until that changes the
+# script checks the known gap:
+# - No tool from the refused listing is sent to the provider or runs.
+# - The failure is logged with the server, each refused tool's position and
+#   field, and the SDK issue.
+# Once the SDK keeps valid tools, the driver fails on purpose until its
+# known-gap branch is removed (with the xfail marker in
+# atlas/tests/test_mcp_tool_input_schema.py), and then checks that only
+# `healthy` is in the inventory, is sent, and runs.
 # - Unit tests: atlas/tests/test_mcp_tool_input_schema.py and
 #   atlas/tests/test_mcp_user_discovery.py, then the backend suite.
 
