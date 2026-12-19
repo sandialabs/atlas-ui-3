@@ -312,3 +312,42 @@ class TestRecordCap:
         assert summary["latency_ms"] == calls
         assert summary["model"] == "final" and summary["finish_reason"] == "stop"
         assert summary["models"] == ["final", "m"]
+
+
+class TestCallOutcomes:
+    def test_an_empty_stream_is_an_error_not_a_success(self):
+        from atlas.modules.llm.litellm_streaming import _stream_call_facts
+
+        facts = _stream_call_facts({}, 0, None, None, True, "LLMEmptyStreamError")
+        assert facts["status"] == "error"
+        assert _stream_call_facts({}, 0, None, "stop", True, None)["status"] == "success"
+        assert _stream_call_facts({}, 0, None, None, False, None)["status"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_non_streaming_call_is_recorded(self, monkeypatch):
+        import asyncio
+
+        from atlas.modules.llm import litellm_caller as caller_module
+        from atlas.modules.llm.litellm_caller import LiteLLMCaller
+
+        started = asyncio.Event()
+
+        async def hanging_acompletion(**kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        monkeypatch.setattr(caller_module, "acompletion", hanging_acompletion)
+        caller = LiteLLMCaller.__new__(LiteLLMCaller)
+        sink = UsageSink()
+
+        async def call():
+            with usage_scope(sink):
+                await caller._acompletion_with_retry(atlas_model="m", model="openai/x", messages=[])
+
+        task = asyncio.create_task(call())
+        await asyncio.wait_for(started.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert [r["status"] for r in sink.invocations] == ["cancelled"]
+        assert sink.invocations[0]["input_tokens"] is None and sink.invocations[0]["model"] == "m"

@@ -65,8 +65,7 @@ from atlas.modules.config.config_manager import resolve_env_var
 from atlas.modules.config.litellm_gateway_models import parse_gateway_model_key, resolve_gateway_ref
 from atlas.modules.config.models import LLMConfig, lookup_model_config
 
-from .invocation_identity import model_identity
-from .litellm_gateway_client import get_gateway_client, mint_delegated_llm_token
+from .litellm_gateway_client import cached_team_label, get_gateway_client, mint_delegated_llm_token
 from .litellm_streaming import KNOWN_FINISH_REASONS, LiteLLMStreamingMixin
 from .models import LLMResponse, PlainCompletion, split_provider
 from .reasoning_capture import extract_reasoning, reattach_reasoning, strip_reasoning
@@ -145,6 +144,33 @@ BUDGET_ALLOWANCE_QUALIFIERS = re.compile(
 # The only HTTP codes LiteLLM uses for a budget refusal. A fallback match under
 # any other code is treated as unrelated text.
 BUDGET_EXCEEDED_STATUS_CODES = frozenset({400, 422, 429})
+
+
+def model_identity(model_name: Optional[str], litellm_model: Optional[str]) -> Dict[str, Optional[str]]:
+    """Atlas model key, provider, LiteLLM model and gateway team of a call (#1328).
+
+    The team id comes from a gateway model key (``<gateway>::<team>::<model>``);
+    its display name from the gateway client's team cache when one is warm --
+    never from a new request. Anything not known stays None.
+    """
+    provider: Optional[str] = None
+    if litellm_model:
+        provider, _ = split_provider(litellm_model)
+        if provider == "unknown":
+            provider = None
+    team_id: Optional[str] = None
+    team_name: Optional[str] = None
+    ref = parse_gateway_model_key(model_name) if model_name else None
+    if ref is not None:
+        team_id = ref.team_id
+        team_name = cached_team_label(ref.gateway, ref.team_id)
+    return {
+        "model": model_name or None,
+        "provider": provider,
+        "provider_model": litellm_model or None,
+        "team_id": team_id,
+        "team_name": team_name,
+    }
 
 
 def _llm_response_attrs(response: Any, attempt: int) -> Dict[str, Any]:
@@ -730,6 +756,9 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
 
         return False
 
+    def _invocation_identity(self, model_name: Optional[str], litellm_model: Optional[str]) -> Dict[str, Any]:
+        return model_identity(model_name, litellm_model)
+
     async def _acompletion_with_retry(self, atlas_model: Optional[str] = None, **kwargs):
         """Call litellm.acompletion with automatic retry for transient errors.
 
@@ -743,7 +772,7 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
         attempt is recorded under it in the turn's usage sink (issue #1328).
         """
         litellm_model = kwargs.get("model", "")
-        identity = model_identity(atlas_model, litellm_model)
+        identity = self._invocation_identity(atlas_model, litellm_model)
         provider, model_suffix = split_provider(litellm_model)
         initial_attrs = {
             "model": litellm_model,
@@ -777,6 +806,18 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
                         "latency_ms": (time.monotonic_ns() - start_ns) // 1_000_000,
                     })
                     return response
+                except asyncio.CancelledError:
+                    # A Stop during the call: the attempt was made, its usage
+                    # is unknown, and the cancelled turn's summary must still
+                    # count it.
+                    record_invocation(
+                        None,
+                        streaming=False,
+                        latency_ms=(time.monotonic_ns() - attempt_start_ns) // 1_000_000,
+                        status="cancelled",
+                        **identity,
+                    )
+                    raise
                 except Exception as exc:
                     last_exc = exc
                     # A failed attempt is a provider call too: it is counted

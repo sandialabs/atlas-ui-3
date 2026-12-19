@@ -19,7 +19,6 @@ from atlas.core.metrics_logger import log_metric
 from atlas.core.telemetry import set_attrs, start_span
 from atlas.domain.errors import LLMBadRequestError, LLMEmptyStreamError, LLMMalformedToolCallError
 
-from .invocation_identity import model_identity
 from .models import LLMResponse, split_provider
 from .reasoning_capture import ReasoningAccumulator
 from .retry_config import _llm_retry_settings, _retry_backoff_delay
@@ -66,10 +65,12 @@ def _stream_call_facts(
     An attempt that neither finished nor raised was closed by its consumer
     (a Stop, a disconnect): ``cancelled``, not an error.
     """
-    if exhausted:
-        status = "success"
-    elif error_type:
+    # An error wins over exhaustion: an empty stream is read to its end and
+    # only then rejected (LLMEmptyStreamError), and that attempt failed.
+    if error_type:
         status = "error"
+    elif exhausted:
+        status = "success"
     else:
         status = "cancelled"
     now = time.monotonic_ns()
@@ -124,6 +125,14 @@ class LiteLLMStreamingMixin:
       - _rag_insert_index(messages) -> int
       - _rag_service attribute
     """
+
+    def _invocation_identity(self, model_name: str, litellm_model: str) -> Dict[str, Any]:
+        """Who serves a call, for its usage record (issue #1328).
+
+        LiteLLMCaller overrides this with the gateway team; the default names
+        only the model.
+        """
+        return {"model": model_name or None, "provider_model": litellm_model or None}
 
     def _stream_usage_kwargs(self, model_name: str, model_kwargs: Dict[str, Any]) -> Dict[str, Any]:
         """Request usage only when the selected model explicitly opts in.
@@ -249,7 +258,7 @@ class LiteLLMStreamingMixin:
                 # the only safe reaction to a later failure is to surface it,
                 # not to restart the stream and duplicate what was already sent.
                 yielded_any = False
-                identity = model_identity(model_name, litellm_model)
+                identity = self._invocation_identity(model_name, litellm_model)
                 while True:
                     response = None
                     total_chunks_seen = 0
@@ -551,7 +560,7 @@ class LiteLLMStreamingMixin:
                 # alone are still retryable: they stay inside this generator
                 # until the final LLMResponse, so nothing has been delivered.
                 yielded_any = False
-                identity = model_identity(model_name, litellm_model)
+                identity = self._invocation_identity(model_name, litellm_model)
                 while True:
                     response = None
                     attempt_start_ns = time.monotonic_ns()
