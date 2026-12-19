@@ -138,6 +138,10 @@ The script only touches conversations with no record and never rewrites one.
 
 **Browser-local history** (save mode "local"). The browser records the conversation's level in its local copy, and the UI applies the same rule. Local conversations saved before this release (or while levels were disabled) have no record, so once levels are enabled they are refused like legacy server conversations. The stamp script cannot reach them because they live only in the browser; users keep them in their local history and start new conversations to continue. The server has no stored record for client-held history, so it binds a restored local conversation to the level the client reopens it at, or treats it as legacy when the client sends none. This is no stronger than the user pasting the same text into a new conversation.
 
+## Built-in Memory Is Partitioned by Level
+
+Built-in memory ([memory.md](memory.md)) keeps each user's memories in one partition per compliance level and reads them only at exactly that level. Memory is off while no level is selected ("All Levels") with levels enabled, the level comes from the validated turn (never from the model), and there is no operation that moves or copies a memory between levels.
+
 ## Migrating from `compliance_level`
 
 `compliance_level` is deprecated but still read:

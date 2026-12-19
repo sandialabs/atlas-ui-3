@@ -1,11 +1,12 @@
 # Workspaces and Roaming User Settings
 
-Last updated: 2026-12-16
+Last updated: 2026-12-17
 
 Saved workspaces and each user's current working context (active workspace,
 selected tools, prompts and data sources, the RAG toggle, the active prompt,
 the selected model, agent mode, the security-level filter, where
-conversations are saved and tool auto-approval) are stored per user in ATLAS's persistent
+conversations are saved, tool auto-approval and, where built-in memory is
+offered, the Use memory switch) are stored per user in ATLAS's persistent
 database, so they follow the user across browsers, devices, logins and server
 restarts. Browser storage is only a cache of them. Issue #1306.
 
@@ -175,6 +176,10 @@ Failures are never reported as success:
   saved "on" never switches it on by itself in a browser where it is off: the
   user is told it is on in their account and turns it on in **Settings** if
   they want it there. A saved "off" always applies.
+- The built-in memory switch (**Use memory**, `use_memory`) roams by the same
+  rule, only where `FEATURE_MEMORY_ENABLED` is on: it starts off, a saved
+  "off" always applies, and a saved "on" is held back in a browser where it
+  is off, with a notice. See [Built-in Memory](memory.md).
 - An account's first save stores only what differs from the built-in
   defaults; a default the user never changed (such as "not saved" or
   auto-approval off) is not stored as a choice.
