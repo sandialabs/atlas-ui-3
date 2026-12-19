@@ -126,9 +126,18 @@ class TestCheckpointReconstruction:
 
 class TestCheckpointAfterReload:
     def _reloaded(self, history):
-        """Round-trip through the stored shape, as restore/rehydration does."""
+        """Round-trip through the stored shape, as restore/rehydration does.
+
+        The ids are dropped: since issue #1328 a reload keeps stored ids, and
+        these tests cover the offset fallback for rows whose ids are fresh
+        (a history saved before ids were kept, or a client-held one).
+        """
         from atlas.application.chat.utilities.conversation_loader import load_messages_into_history
-        stored = [{**m.to_dict(), "message_type": m.metadata.get("message_type", "chat")} for m in history.messages]
+        stored = [
+            {**{k: v for k, v in m.to_dict().items() if k != "id"},
+             "message_type": m.metadata.get("message_type", "chat")}
+            for m in history.messages
+        ]
         fresh = ConversationHistory()
         load_messages_into_history(fresh, stored, "c")
         return fresh

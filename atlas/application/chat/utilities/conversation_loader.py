@@ -17,6 +17,7 @@ rewrite the stored record.
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from uuid import UUID
 
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.domain.messages.models import ConversationHistory, Message, MessageRole
@@ -50,6 +51,9 @@ def load_messages_into_history(
     single bad row must not cost the user the rest of the conversation.
     """
     loaded = 0
+    # Ids already in the history, or loaded twice, are never reused: a
+    # message id is a row's primary key.
+    seen_ids = {message.id for message in history.messages}
     for msg_data in messages:
         role_value = msg_data.get("role", "user") or "user"
         try:
@@ -84,6 +88,13 @@ def load_messages_into_history(
         # each load/save cycle destroyed the real message times.
         timestamp = _parse_timestamp(msg_data.get("timestamp"))
         extra = {"timestamp": timestamp} if timestamp is not None else {}
+        # Keep the stored message id (issue #1328): feedback and file
+        # associations reference it, and the next save rewrites the rows by
+        # it. Anything that is not a UUID gets a fresh id as before.
+        stored_id = _parse_message_id(msg_data.get("id"))
+        if stored_id is not None and stored_id not in seen_ids:
+            seen_ids.add(stored_id)
+            extra["id"] = stored_id
 
         history.add_message(
             Message(
@@ -96,3 +107,12 @@ def load_messages_into_history(
         loaded += 1
 
     return loaded
+
+
+def _parse_message_id(value: Any) -> Optional[UUID]:
+    if not isinstance(value, str):
+        return None
+    try:
+        return UUID(value)
+    except ValueError:
+        return None

@@ -33,7 +33,9 @@ does not apply to that text.
 
 import asyncio
 import logging
+import time
 from collections import OrderedDict
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from atlas.application.chat.runs.context import get_current_run
@@ -41,7 +43,9 @@ from atlas.application.chat.utilities.canvas_history import (
     canvas_artifact_messages,
     canvas_text,
 )
+from atlas.domain.messages.message_usage import TOOL_INVOCATION_KEY
 from atlas.domain.messages.models import ConversationHistory, Message, MessageRole
+from atlas.modules.llm.usage_tracking import current_invocation_id
 from atlas.modules.mcp_tools.atlas_server import CANVAS_TOOL_NAME, SLEEP_TOOL_NAME, normalize_tool_name
 
 logger = logging.getLogger(__name__)
@@ -69,6 +73,31 @@ _INTERRUPTED_RESULT = "Stopped before the tool result was recorded."
 # Statuses a Stop closes out. A sleeping or in-progress call never reported a
 # result either, and left open it would reload as still running.
 _OPEN_STATUSES = (None, "calling", "in_progress", "sleeping")
+
+# Execution timing persisted on each tool row (issue #1328).
+_TIMING_FIELDS = ("started_at", "completed_at", "duration_ms", TOOL_INVOCATION_KEY)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _mark_started(entry: Dict[str, Any]) -> None:
+    """Stamp the first start of a call: wall-clock time and the LLM call behind it."""
+    if "started_at" not in entry:
+        entry["started_at"] = _utc_now_iso()
+        entry["_started_ns"] = time.monotonic_ns()
+    invocation = current_invocation_id()
+    if invocation and TOOL_INVOCATION_KEY not in entry:
+        entry[TOOL_INVOCATION_KEY] = invocation
+
+
+def _mark_finished(entry: Dict[str, Any]) -> None:
+    """Stamp a call's end; the duration is measured on the monotonic clock."""
+    entry["completed_at"] = _utc_now_iso()
+    started = entry.get("_started_ns")
+    if isinstance(started, int):
+        entry["duration_ms"] = max(0, (time.monotonic_ns() - started) // 1_000_000)
 
 
 def _elide_for_storage(value: Any, depth: int = 0) -> Any:
@@ -174,6 +203,7 @@ class ToolCallRecorder:
                 entry[field] = payload[field]
 
         if event_type == "tool_start":
+            _mark_started(entry)
             entry["server_name"] = payload.get("server_name")
             entry["arguments"] = payload.get("arguments")
             if normalize_tool_name(payload.get("tool_name")) == SLEEP_TOOL_NAME:
@@ -182,9 +212,11 @@ class ToolCallRecorder:
             else:
                 entry.setdefault("status", "calling")
         elif event_type == "tool_complete":
+            _mark_finished(entry)
             entry["result"] = payload.get("result")
             entry["status"] = "completed" if payload.get("success") else "failed"
         elif event_type == "tool_error":
+            _mark_finished(entry)
             entry["result"] = payload.get("error")
             status = payload.get("status") or "failed"
             if status not in ("failed", "expired", "rejected", "interrupted"):
@@ -195,6 +227,7 @@ class ToolCallRecorder:
             # tool_complete/tool_error follows), so treat it as terminal:
             # without this the row would persist as status="calling" and
             # reload as a forever-in-progress tool.
+            _mark_finished(entry)
             entry["result"] = payload.get("message") or "Authentication required"
             entry["status"] = "failed"
 
@@ -284,7 +317,7 @@ class ToolCallRecorder:
                 "result": _elide_for_storage(entry.get("result")),
                 "status": entry.get("status") or "completed",
             }
-            for field in ("invocation_id", "run_id", "step"):
+            for field in ("invocation_id", "run_id", "step", *_TIMING_FIELDS):
                 if entry.get(field) is not None:
                     metadata[field] = entry[field]
             out.append(Message(
@@ -399,6 +432,8 @@ class ToolCallRecorder:
                     # differently.
                     entry["status"] = "interrupted"
                     entry.setdefault("result", _INTERRUPTED_RESULT)
+                    if "completed_at" not in entry:
+                        _mark_finished(entry)
             for entry in self._canvas.values():
                 # Keep the text. A Stop must not drop the document, and the
                 # canvas row is not a transcript bubble, so it is not announced.

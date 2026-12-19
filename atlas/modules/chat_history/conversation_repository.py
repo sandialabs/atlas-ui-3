@@ -42,8 +42,15 @@ from atlas.domain.conversation_prompt_pin import (
     pin_state,
 )
 
+from .conversation_metadata_store import (
+    ConversationMetadataStore,
+    conversation_state_fields,
+    conversation_usage_fields,
+    message_metadata_fields,
+)
 from .conversation_pin_store import ConversationPinStore
 from .models import (
+    ConversationFileRecord,
     ConversationPromptPinMarker,
     ConversationRecord,
     ConversationTagLink,
@@ -60,7 +67,7 @@ LAUNCH_RECORD_KEYS = ("launch_run_id", "launch_status", "launch_depth", "latest_
 _CHILD_SCAN_PAGE = 200
 
 
-class ConversationRepository(ConversationPinStore):
+class ConversationRepository(ConversationPinStore, ConversationMetadataStore):
     """Handles all conversation CRUD, search, and tag operations."""
 
     def __init__(self, session_factory: sessionmaker):
@@ -165,8 +172,17 @@ class ConversationRepository(ConversationPinStore):
         messages: List[Dict[str, Any]],
         metadata: Optional[Dict[str, Any]] = None,
         allow_shrink: bool = False,
+        files: Optional[List[Dict[str, Any]]] = None,
+        user_oid: Optional[str] = None,
     ) -> Optional[ConversationRecord]:
         """Save or update a conversation with all its messages.
+
+        ``files`` are association rows for the files the conversation used and
+        ``user_oid`` the user's directory object id (issue #1328); both are
+        optional, and a save without them leaves the stored ones as they are.
+        Each message's ``metadata.llm_usage`` is copied to its usage columns
+        and the conversation totals recomputed; feedback recorded on a message
+        is carried over by message id.
 
         Upsert: if conversation exists for this user, replaces all messages.
         Returns None if the conversation_id belongs to a different user, or if
@@ -268,6 +284,13 @@ class ConversationRepository(ConversationPinStore):
                                 metadata[key] = stored_metadata[key]
                     existing.metadata_json = json.dumps(metadata)
 
+                if user_oid and existing.user_oid != user_oid:
+                    existing.user_oid = user_oid
+
+                # Feedback is not part of the session's messages: keep it
+                # across the replace below, matched by message id.
+                feedback = self._stored_feedback(session, conversation_id)
+
                 # Delete old messages
                 session.execute(
                     delete(MessageRecord).where(
@@ -277,18 +300,8 @@ class ConversationRepository(ConversationPinStore):
                 session.flush()
 
                 # Insert new messages
-                for i, msg in enumerate(messages):
-                    record = MessageRecord(
-                        id=msg.get("id", str(uuid.uuid4())),
-                        conversation_id=conversation_id,
-                        role=msg.get("role", "user"),
-                        content=msg.get("content", ""),
-                        message_type=msg.get("message_type"),
-                        timestamp=_parse_timestamp(msg.get("timestamp")),
-                        sequence_number=i,
-                        metadata_json=json.dumps(msg.get("metadata")) if msg.get("metadata") else None,
-                    )
-                    session.add(record)
+                self._insert_messages(session, conversation_id, messages, existing, feedback)
+                self._record_files(session, conversation_id, user_email, files)
 
                 session.commit()
                 return existing
@@ -312,37 +325,69 @@ class ConversationRepository(ConversationPinStore):
                     model=model,
                     message_count=len(messages),
                     metadata_json=json.dumps(metadata) if metadata else None,
+                    user_oid=user_oid or None,
                 )
                 session.add(conv)
                 if metadata and pin_state(metadata)["pin"]:
                     self._mark_pinned(session, conversation_id, user_email)
 
-                for i, msg in enumerate(messages):
-                    record = MessageRecord(
-                        id=msg.get("id", str(uuid.uuid4())),
-                        conversation_id=conversation_id,
-                        role=msg.get("role", "user"),
-                        content=msg.get("content", ""),
-                        message_type=msg.get("message_type"),
-                        timestamp=_parse_timestamp(msg.get("timestamp")),
-                        sequence_number=i,
-                        metadata_json=json.dumps(msg.get("metadata")) if msg.get("metadata") else None,
-                    )
-                    session.add(record)
+                self._insert_messages(session, conversation_id, messages, conv, {})
+                self._record_files(session, conversation_id, user_email, files)
 
                 session.commit()
                 return conv
 
-    def _scoped_query(self, session: Session, user_email: str, tag_name: Optional[str]):
+    def _insert_messages(
+        self,
+        session: Session,
+        conversation_id: str,
+        messages: List[Dict[str, Any]],
+        conv: ConversationRecord,
+        feedback: Dict[str, Dict[str, Any]],
+    ) -> None:
+        """Insert a conversation's message rows and recompute its usage totals."""
+        column_rows = []
+        for i, msg in enumerate(messages):
+            message_id = msg.get("id", str(uuid.uuid4()))
+            columns = self._message_columns(msg)
+            column_rows.append(columns)
+            record = MessageRecord(
+                id=message_id,
+                conversation_id=conversation_id,
+                role=msg.get("role", "user"),
+                content=msg.get("content", ""),
+                message_type=msg.get("message_type"),
+                timestamp=_parse_timestamp(msg.get("timestamp")),
+                sequence_number=i,
+                metadata_json=json.dumps(msg.get("metadata")) if msg.get("metadata") else None,
+                **columns,
+                **feedback.get(message_id, {}),
+            )
+            session.add(record)
+        self._apply_totals(conv, column_rows)
+
+    def _scoped_query(
+        self,
+        session: Session,
+        user_email: str,
+        tag_name: Optional[str],
+        archived: Optional[bool] = None,
+    ):
         """The conversation query for one user, narrowed to a tag when asked.
 
         The user scope is the same on every page of a listing, so a caller
         that pages through the history never sees another account's rows
         (issue #1085). A tag that does not exist yields no rows at all.
+        ``archived`` narrows to archived (True) or unarchived (False)
+        conversations; None keeps both (issue #1328).
         """
         query = session.query(ConversationRecord).filter(
             ConversationRecord.user_email == user_email
         )
+        if archived is True:
+            query = query.filter(ConversationRecord.archived_at.isnot(None))
+        elif archived is False:
+            query = query.filter(ConversationRecord.archived_at.is_(None))
         if not tag_name:
             return query
         tag = session.query(TagRecord).filter(
@@ -363,6 +408,7 @@ class ConversationRepository(ConversationPinStore):
         self,
         user_email: str,
         tag_name: Optional[str] = None,
+        archived: Optional[bool] = None,
     ) -> int:
         """How many conversations a listing can page through (issue #1085).
 
@@ -373,7 +419,7 @@ class ConversationRepository(ConversationPinStore):
         """
         user_email = normalize_user_email(user_email)
         with self._get_session() as session:
-            query = self._scoped_query(session, user_email, tag_name)
+            query = self._scoped_query(session, user_email, tag_name, archived)
             if query is None:
                 return 0
             return query.count()
@@ -384,11 +430,12 @@ class ConversationRepository(ConversationPinStore):
         limit: int = 50,
         offset: int = 0,
         tag_name: Optional[str] = None,
+        archived: Optional[bool] = None,
     ) -> List[Dict[str, Any]]:
         """List conversations for a user, most recent first."""
         user_email = normalize_user_email(user_email)
         with self._get_session() as session:
-            query = self._scoped_query(session, user_email, tag_name)
+            query = self._scoped_query(session, user_email, tag_name, archived)
             if query is None:
                 return []
 
@@ -431,6 +478,8 @@ class ConversationRepository(ConversationPinStore):
                     "message_count": conv.message_count,
                     "preview": preview,
                     "tags": tag_names,
+                    **conversation_state_fields(conv),
+                    **conversation_usage_fields(conv),
                     **public_fields(metadata),
                     **origin_fields(metadata),
                     **lineage_by_id[conv.id],
@@ -575,6 +624,7 @@ class ConversationRepository(ConversationPinStore):
                     "message_type": msg.message_type,
                     "timestamp": msg.timestamp.isoformat() if msg.timestamp else None,
                     "sequence_number": msg.sequence_number,
+                    **message_metadata_fields(msg),
                 }
                 if msg.metadata_json:
                     try:
@@ -631,6 +681,10 @@ class ConversationRepository(ConversationPinStore):
                 **({"metadata_unreadable": True} if metadata_unreadable else {}),
                 "messages": messages,
                 "tags": self._get_tag_names(session, conv.id),
+                "user_oid": conv.user_oid,
+                **conversation_state_fields(conv),
+                **conversation_usage_fields(conv),
+                "files": self._files_for(session, conv.id),
                 # Classification reads the *raw* blob so an unreadable one
                 # still fails closed as "invalid"; ``conv_metadata`` has been
                 # normalized to a dict for the response payload.
@@ -704,10 +758,15 @@ class ConversationRepository(ConversationPinStore):
                 messages = []
                 for msg in msgs:
                     msg_data = {
+                        "id": msg.id,
                         "role": msg.role,
                         "content": msg.content or "",
                         "message_type": msg.message_type,
                         "timestamp": msg.timestamp.isoformat() if msg.timestamp else None,
+                        "sequence_number": msg.sequence_number,
+                        # Model, usage and feedback (issue #1328); None when
+                        # the message has none recorded.
+                        **message_metadata_fields(msg),
                     }
                     if msg.metadata_json:
                         try:
@@ -736,6 +795,10 @@ class ConversationRepository(ConversationPinStore):
                     "message_count": conv.message_count,
                     "metadata": conv_metadata,
                     "tags": self._get_tag_names(session, conv.id),
+                    "user_oid": conv.user_oid,
+                    **conversation_state_fields(conv),
+                    **conversation_usage_fields(conv),
+                    "files": self._files_for(session, conv.id),
                     "messages": messages,
                     **origin_fields(conv_metadata),
                     **lineage_by_id[conv.id],
@@ -818,6 +881,8 @@ class ConversationRepository(ConversationPinStore):
                     "message_count": conv.message_count,
                     "preview": preview,
                     "tags": self._get_tag_names(session, conv.id),
+                    **conversation_state_fields(conv),
+                    **conversation_usage_fields(conv),
                     **public_fields(metadata),
                     **origin_fields(metadata),
                     **lineage_by_id[conv.id],
@@ -1003,6 +1068,12 @@ class ConversationRepository(ConversationPinStore):
         session.execute(
             delete(MessageRecord).where(
                 MessageRecord.conversation_id == conversation_id
+            )
+        )
+        # Delete its file associations (issue #1328)
+        session.execute(
+            delete(ConversationFileRecord).where(
+                ConversationFileRecord.conversation_id == conversation_id
             )
         )
         # Delete its team-prompt pin marker (issue #1169)

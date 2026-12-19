@@ -392,9 +392,14 @@ class ChatOrchestrator:
         provider-reported token counts reach the ``context_usage`` frame sent
         once the turn completes (issue #877). See :meth:`_execute_turn` for the
         arguments.
+
+        ``usage_sink`` (optional) is the caller's sink for the turn: ChatService
+        passes one so it can write the turn's per-call usage onto the saved
+        assistant message after the turn ends, whichever way it ends
+        (issue #1328). Without one the turn gets a fresh sink.
         """
         turn_state: Dict[str, Any] = {}
-        with usage_scope() as sink:
+        with usage_scope(kwargs.pop("usage_sink", None)) as sink:
             result = await self._execute_turn(
                 session_id, content, model, user_email=user_email,
                 _turn_state=turn_state, **kwargs,

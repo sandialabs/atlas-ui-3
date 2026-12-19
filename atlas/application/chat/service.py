@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from atlas.application.chat import prompt_library_turn as library_turn
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.telemetry import hash_short, start_span
-from atlas.core.user_identity import normalize_user_email
+from atlas.core.user_identity import current_user_oid, normalize_user_email
 from atlas.domain import conversation_classification as conv_class
 from atlas.domain.conversation_lineage import (
     LAUNCH_RUN_METADATA_KEY,
@@ -38,6 +38,13 @@ from atlas.domain.errors import (
     SessionStoreUnavailableError,
     ValidationError,
 )
+from atlas.domain.messages.conversation_files import conversation_file_refs
+from atlas.domain.messages.message_usage import (
+    TURN_CANCELLED,
+    TURN_COMPLETED,
+    TURN_FAILED,
+    attach_turn_usage,
+)
 from atlas.domain.messages.models import MessageType, ToolResult
 from atlas.domain.sessions.models import SAVE_FLOOR_CONTEXT_KEY, Session
 from atlas.hooks import HookEvent, get_hook_manager
@@ -48,6 +55,7 @@ from atlas.interfaces.tools import ToolManagerProtocol
 from atlas.interfaces.transport import ChatConnectionProtocol
 from atlas.modules.config import ConfigManager
 from atlas.modules.config.models import lookup_model_config
+from atlas.modules.llm.usage_tracking import UsageSink
 from atlas.modules.prompts.prompt_provider import PromptProvider
 
 from .agent import AgentLoopFactory
@@ -957,6 +965,11 @@ class ChatService:
             if not active_classification and model_classifications is not None:
                 floor_token = set_model_classification_floor(model_classifications)
 
+        # The turn's LLM calls are recorded here so the per-call usage can be
+        # written onto the saved assistant message however the turn ends
+        # (issue #1328). Ids taken now tell this turn's messages apart.
+        turn_usage = UsageSink()
+        pre_turn_ids = {m.id for m in session.history.messages}
         try:
             with start_span("chat.turn", turn_attrs):
                 # Delegate to orchestrator. When capture is active, run the turn
@@ -980,6 +993,7 @@ class ChatService:
                             update_callback=update_callback,
                             steering=steering,
                             session=session,
+                            usage_sink=turn_usage,
                             **kwargs
                         )
                     try:
@@ -1001,8 +1015,10 @@ class ChatService:
                         update_callback=update_callback,
                         steering=steering,
                         session=session,
+                        usage_sink=turn_usage,
                         **kwargs
                     )
+            attach_turn_usage(session.history.messages, pre_turn_ids, turn_usage, TURN_COMPLETED)
             await self._commit_turn(
                 session, session_id, user_email, model, update_callback,
                 is_incognito=turn_is_incognito, save_floor=turn_save_floor,
@@ -1023,6 +1039,7 @@ class ChatService:
                 # this the saved history would end on the user message and the
                 # next request would be user -> user.
                 close_open_turn(session.history)
+                attach_turn_usage(session.history.messages, pre_turn_ids, turn_usage, TURN_CANCELLED)
                 await self._commit_turn(
                     session, session_id, user_email, model, update_callback,
                     is_incognito=turn_is_incognito, save_floor=turn_save_floor,
@@ -1054,6 +1071,7 @@ class ChatService:
             logger.info("Chat turn failed in the model call; committing completed work")
             try:
                 close_open_turn(session.history, failed=True)
+                attach_turn_usage(session.history.messages, pre_turn_ids, turn_usage, TURN_FAILED)
                 await self._commit_turn(
                     session, session_id, user_email, model, update_callback,
                     is_incognito=turn_is_incognito, save_floor=turn_save_floor,
@@ -2397,6 +2415,16 @@ class ChatService:
         if classification is not ...:
             metadata[conv_class.CLASSIFICATION_METADATA_KEY] = classification
 
+        # Conversation-level metadata in its own columns (issue #1328): the
+        # files the conversation used and the user's directory object id.
+        extra: Dict[str, Any] = {}
+        files = conversation_file_refs(session, savable_messages, start_index)
+        if files:
+            extra["files"] = files
+        user_oid = current_user_oid()
+        if user_oid:
+            extra["user_oid"] = user_oid
+
         # Snapshot the write arguments on the event loop. The worker
         # owns only the database operation, not the live session.
         save_task = asyncio.create_task(asyncio.to_thread(
@@ -2408,6 +2436,7 @@ class ChatService:
             messages=deepcopy(messages),
             metadata=deepcopy(metadata),
             allow_shrink=allow_shrink,
+            **extra,
         ))
         cancelled = False
         while True:

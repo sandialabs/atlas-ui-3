@@ -26,6 +26,7 @@ from atlas.domain.errors import ContextWindowExceededError, DomainError, LLMMalf
 from atlas.domain.messages.models import Message, MessageRole
 from atlas.interfaces.llm import LLMProtocol, LLMResponse
 from atlas.interfaces.tools import ToolManagerProtocol
+from atlas.modules.llm.usage_tracking import current_agent_step, set_agent_step
 from atlas.modules.mcp_tools.sleep_tool import TURN_BUDGET_KEY
 from atlas.modules.prompts.prompt_provider import PromptProvider
 
@@ -245,8 +246,14 @@ class AgenticLoop(AgentLoopProtocol):
             enabled=model_supports_vision(self.config_manager, model),
         )
 
+        # Restored when the loop returns, so a loop nested in a tool call
+        # cannot relabel its caller's remaining calls.
+        outer_step = current_agent_step()
         while steps < max_steps:
             steps += 1
+            # Attribute this step's LLM calls to it in the turn's usage
+            # record (issue #1328).
+            set_agent_step(steps)
 
             # Issue #824: inject any steering messages the user sent while the
             # loop was running. Drained here at the iteration boundary (not
@@ -407,6 +414,7 @@ class AgenticLoop(AgentLoopProtocol):
             # final assistant message the caller appends after run() returns.
             recorder.flush(context.history)
 
+        set_agent_step(outer_step)
         return steps, final_answer
 
     async def _final_answer_within_context(

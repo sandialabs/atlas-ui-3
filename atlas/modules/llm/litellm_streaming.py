@@ -6,8 +6,8 @@ These methods are mixed into LiteLLMCaller via LiteLLMStreamingMixin.
 
 import asyncio
 import logging
-from contextlib import aclosing
 import time
+from contextlib import aclosing
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, Union
 
 from litellm import acompletion
@@ -26,7 +26,7 @@ from .tool_call_guard import (
     partition_tool_calls_by_json_validity,
     tool_call_function_field,
 )
-from .usage_tracking import StreamUsageAccumulator
+from .usage_tracking import StreamUsageAccumulator, model_identity
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,38 @@ def _check_empty_stream(
         raise LLMEmptyStreamError(
             "The LLM service returned an empty response. Please try again or select a different model."
         )
+
+
+def _stream_call_facts(
+    identity: Dict[str, Any],
+    attempt_start_ns: int,
+    first_token_ns: Optional[int],
+    finish_reason: Optional[str],
+    exhausted: bool,
+    error_type: Optional[str],
+) -> Dict[str, Any]:
+    """What one streaming attempt's usage record says about the call (#1328).
+
+    An attempt that neither finished nor raised was closed by its consumer
+    (a Stop, a disconnect): ``cancelled``, not an error.
+    """
+    if exhausted:
+        status = "success"
+    elif error_type:
+        status = "error"
+    else:
+        status = "cancelled"
+    now = time.monotonic_ns()
+    return {
+        **identity,
+        "latency_ms": (now - attempt_start_ns) // 1_000_000,
+        "time_to_first_token_ms": (
+            (first_token_ns - attempt_start_ns) // 1_000_000 if first_token_ns is not None else None
+        ),
+        "finish_reason": finish_reason,
+        "status": status,
+        "error_type": error_type,
+    }
 
 
 async def _close_stream_quietly(response: Any) -> None:
@@ -216,12 +248,16 @@ class LiteLLMStreamingMixin:
                 # the only safe reaction to a later failure is to surface it,
                 # not to restart the stream and duplicate what was already sent.
                 yielded_any = False
+                identity = model_identity(model_name, litellm_model)
                 while True:
                     response = None
                     total_chunks_seen = 0
                     attempt_start_ns = time.monotonic_ns()
                     usage = StreamUsageAccumulator()
                     stream_exhausted = False
+                    first_token_ns: Optional[int] = None
+                    plain_finish_reason: Optional[str] = None
+                    attempt_error: Optional[str] = None
                     try:
                         response = await acompletion(
                             model=litellm_model,
@@ -232,7 +268,11 @@ class LiteLLMStreamingMixin:
 
                         async for chunk in response:
                             total_chunks_seen += 1
-                            usage.observe(getattr(chunk, "usage", None))
+                            usage.observe_chunk(chunk)
+                            if chunk.choices:
+                                plain_finish_reason = (
+                                    getattr(chunk.choices[0], "finish_reason", None) or plain_finish_reason
+                                )
                             delta = chunk.choices[0].delta if chunk.choices else None
                             if total_chunks_seen <= 3:
                                 logger.debug(
@@ -242,6 +282,8 @@ class LiteLLMStreamingMixin:
                                     len(delta.content) if delta and delta.content else 0,
                                 )
                             if delta and delta.content:
+                                if first_token_ns is None:
+                                    first_token_ns = time.monotonic_ns()
                                 yielded_any = True
                                 yield delta.content
                                 chunk_count += 1
@@ -268,6 +310,7 @@ class LiteLLMStreamingMixin:
                         break
 
                     except Exception as exc:
+                        attempt_error = type(exc).__name__
                         self._check_stream_usage_rejection(exc, model_name, requested_usage)
                         if response is not None:
                             await _close_stream_quietly(response)
@@ -297,7 +340,10 @@ class LiteLLMStreamingMixin:
                         # Includes empty responses, stream failures, retries,
                         # and async-generator cancellation/close.
                         self._warn_missing_stream_usage(model_name, requested_usage, stream_exhausted, usage)
-                        usage.record()
+                        usage.record(**_stream_call_facts(
+                            identity, attempt_start_ns, first_token_ns,
+                            plain_finish_reason, stream_exhausted, attempt_error,
+                        ))
 
             except Exception as exc:
                 set_attrs(span, {
@@ -504,11 +550,14 @@ class LiteLLMStreamingMixin:
                 # alone are still retryable: they stay inside this generator
                 # until the final LLMResponse, so nothing has been delivered.
                 yielded_any = False
+                identity = model_identity(model_name, litellm_model)
                 while True:
                     response = None
                     attempt_start_ns = time.monotonic_ns()
                     usage = StreamUsageAccumulator()
                     stream_exhausted = False
+                    first_token_ns: Optional[int] = None
+                    attempt_error: Optional[str] = None
                     try:
                         response = await acompletion(
                             model=litellm_model,
@@ -520,7 +569,7 @@ class LiteLLMStreamingMixin:
                         )
 
                         async for chunk in response:
-                            usage.observe(getattr(chunk, "usage", None))
+                            usage.observe_chunk(chunk)
                             choice = chunk.choices[0] if chunk.choices else None
                             if choice is not None:
                                 # Providers send the reason on the final chunk; keep the
@@ -532,6 +581,10 @@ class LiteLLMStreamingMixin:
                                 continue
 
                             reasoning.observe(delta)
+                            if first_token_ns is None and (
+                                delta.content or getattr(delta, "tool_calls", None)
+                            ):
+                                first_token_ns = time.monotonic_ns()
 
                             # Yield text content as it arrives
                             if delta.content:
@@ -570,6 +623,7 @@ class LiteLLMStreamingMixin:
                         break
 
                     except Exception as exc:
+                        attempt_error = type(exc).__name__
                         self._check_stream_usage_rejection(exc, model_name, requested_usage)
                         if response is not None:
                             await _close_stream_quietly(response)
@@ -605,7 +659,10 @@ class LiteLLMStreamingMixin:
                         await asyncio.sleep(delay)
                     finally:
                         self._warn_missing_stream_usage(model_name, requested_usage, stream_exhausted, usage)
-                        usage.record()
+                        usage.record(**_stream_call_facts(
+                            identity, attempt_start_ns, first_token_ns,
+                            finish_reason, stream_exhausted, attempt_error,
+                        ))
 
                 # Build final tool_calls list using litellm's own response type
                 # rather than SimpleNamespace. The objects are appended verbatim
