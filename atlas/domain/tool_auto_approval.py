@@ -25,6 +25,11 @@ COMMAND_TOOL_NAMES_FIELD = "tool_names"
 # exposed name is ``server_tool``. Anything past these is not a real list.
 MAX_ALWAYS_ALLOWED_TOOLS = 500
 MAX_TOOL_NAME_LENGTH = 256
+# Entries a list may carry on the wire before it is refused unread. The
+# browser publishes the cleaned list, so a real one is never longer than the
+# cap; the slack keeps clean-then-cap for a list padded with duplicates or
+# junk, while bounding the work a hostile frame can ask for.
+MAX_ALLOWLIST_ENTRIES = 4 * MAX_ALWAYS_ALLOWED_TOOLS
 
 EMPTY: FrozenSet[str] = frozenset()
 
@@ -61,15 +66,24 @@ def normalize_tool_allowlist(value: Any) -> Optional[FrozenSet[str]]:
     prefix of what the user chose. The browser applies the same rule
     (``alwaysAllowedTools`` in ``frontend/src/utils/toolApproval.js``), so
     both sides agree on what a stored list means.
+
+    The work is bounded: a list of more than ``MAX_ALLOWLIST_ENTRIES``
+    entries is refused without being read, and reading stops at the first
+    name past the cap.
     """
     # A list on the wire; a set from an internal caller that already holds a
     # normalized value.
     if not isinstance(value, (list, tuple, set, frozenset)):
         return None
-    names = frozenset(name for name in value if is_tool_name(name))
-    if len(names) > MAX_ALWAYS_ALLOWED_TOOLS:
+    if len(value) > MAX_ALLOWLIST_ENTRIES:
         return EMPTY
-    return names
+    names = set()
+    for name in value:
+        if is_tool_name(name):
+            names.add(name)
+            if len(names) > MAX_ALWAYS_ALLOWED_TOOLS:
+                return EMPTY
+    return frozenset(names)
 
 
 def allowlist_from_frame(frame: Any) -> Optional[FrozenSet[str]]:

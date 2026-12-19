@@ -35,6 +35,15 @@ input to the same decision the switch already feeds, not a new path:
   per device and leaves the field out until that device holds a choice
   (`autoApproveToolNames` is `null` by default), so a second browser or
   cleared storage cannot revoke the list another device set.
+- **Last writer wins across devices.** A publication replaces the stored list
+  whole; there is no merge. A device that holds no list publishes nothing, but
+  its first **Always allow** publishes that one tool, which replaces the list
+  another device set for the user's running conversations. This fails closed:
+  a tool missing from the newer list asks again. A conversation admitted later
+  carries the list of the device that started it. A merge would need the
+  server to hand each device the current list and an add/remove protocol;
+  whole per-device lists keep every frame a complete statement of one
+  device's choice.
 - **One validation rule, applied at every boundary.** A tool name is a
   non-empty string of at most 256 characters with no control characters (C0,
   DEL, C1). A list keeps only tool names, de-duplicated, and if more than 500

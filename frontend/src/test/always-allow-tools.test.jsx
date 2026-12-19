@@ -14,6 +14,7 @@ import ToolApprovalMessage from '../components/ToolApprovalMessage'
 import { useChat } from '../contexts/ChatContext'
 import { useToast } from '../components/ui/toastContext'
 import {
+  MAX_ALLOWLIST_ENTRIES,
   MAX_ALWAYS_ALLOWED_TOOLS,
   alwaysAllowedTools,
   approvalReason,
@@ -177,6 +178,27 @@ describe('Always allow rules', () => {
       ],
     }
     expect(alwaysAllowedTools(padded)).toHaveLength(MAX_ALWAYS_ALLOWED_TOOLS)
+  })
+
+  it('refuses a stored list longer than the entry bound, as the server does', () => {
+    const junk = { autoApproveToolNames: [...Array(MAX_ALLOWLIST_ENTRIES).fill('t0'), 't1'] }
+    expect(alwaysAllowedTools(junk)).toEqual([])
+    const padded = {
+      autoApproveToolNames: [
+        ...Array.from({ length: MAX_ALWAYS_ALLOWED_TOOLS }, (_, i) => `t${i}`),
+        ...Array(MAX_ALLOWLIST_ENTRIES - MAX_ALWAYS_ALLOWED_TOOLS).fill('t0'),
+      ],
+    }
+    expect(alwaysAllowedTools(padded)).toHaveLength(MAX_ALWAYS_ALLOWED_TOOLS)
+  })
+
+  it('starts a device without a list from its own first choice (last writer wins)', () => {
+    // A second browser holds no list, so its first Always allow publishes
+    // just that tool; the server then applies it to running conversations.
+    const fresh = { autoApproveToolNames: null }
+    expect(withToolAlwaysAllowed(fresh, 'docs_search')).toEqual(['docs_search'])
+    expect(autoApprovePublication({ ...fresh, autoApproveToolNames: ['docs_search'] }).tool_names)
+      .toEqual(['docs_search'])
   })
 
   it('explains why an always-allowed tool still asks', () => {

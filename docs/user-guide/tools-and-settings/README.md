@@ -299,6 +299,11 @@ that write, delete or send stay behind the prompt.
 - The list is saved in this browser. Opening the app in another browser, where
   you have not used **Always allow**, leaves your choices from this one in
   place; that browser asks as usual until you choose there.
+- Once you choose **Always allow** in another browser, that browser's list
+  replaces this one's for conversations that are already running: the last
+  browser to choose wins. A tool that is not on the newer list simply asks
+  again. A conversation you start later uses the list of the browser you
+  start it in.
 
 ## Model capability icons
 

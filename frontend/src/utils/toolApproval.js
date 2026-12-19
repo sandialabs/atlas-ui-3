@@ -18,6 +18,9 @@ export const resolveAutoApproved = (message, settings) => {
 // normalize_tool_allowlist (atlas/domain/tool_auto_approval.py), which
 // validates the list again, so both sides agree on what a stored list means.
 export const MAX_ALWAYS_ALLOWED_TOOLS = 500
+// Entries a stored list may hold before it is refused unread, as
+// MAX_ALLOWLIST_ENTRIES on the server.
+export const MAX_ALLOWLIST_ENTRIES = 4 * MAX_ALWAYS_ALLOWED_TOOLS
 
 // Where the switch and the Always allowed tools list live, named the same way
 // in the approval reason, the button tooltip and the list-full toast.
@@ -44,13 +47,19 @@ export const hasAlwaysAllowChoice = (settings) => Array.isArray(settings?.autoAp
 
 // The stored list, cleaned: tool names only, no duplicates, sorted, so two
 // tabs holding the same choices publish the same frame. More than the cap
-// after cleaning means nothing is allowed, as on the server: a list the
-// server would refuse whole must not still answer prompts here.
+// after cleaning, or more than MAX_ALLOWLIST_ENTRIES entries at all, means
+// nothing is allowed, as on the server: a list the server would refuse
+// whole must not still answer prompts here.
 export const alwaysAllowedTools = (settings) => {
   const raw = settings?.autoApproveToolNames
-  if (!Array.isArray(raw)) return []
-  const names = Array.from(new Set(raw.filter(isToolName))).sort()
-  return names.length > MAX_ALWAYS_ALLOWED_TOOLS ? [] : names
+  if (!Array.isArray(raw) || raw.length > MAX_ALLOWLIST_ENTRIES) return []
+  const names = new Set()
+  for (const name of raw) {
+    if (!isToolName(name)) continue
+    names.add(name)
+    if (names.size > MAX_ALWAYS_ALLOWED_TOOLS) return []
+  }
+  return Array.from(names).sort()
 }
 
 export const toolAlwaysAllowed = (settings, toolName) =>
@@ -69,7 +78,10 @@ export const alwaysAllowRefusal = (settings, toolName) => {
 }
 
 // The list with one tool added or removed, for an `autoApproveToolNames`
-// settings patch. A refused add returns the list unchanged.
+// settings patch. A refused add returns the list unchanged. The list is this
+// device's: on a device that holds none yet, the first add is that one tool,
+// and publishing it replaces the list another device set for running
+// conversations (last writer wins; see the per-tool auto-approve design note).
 export const withToolAlwaysAllowed = (settings, toolName) => {
   const current = alwaysAllowedTools(settings)
   if (alwaysAllowRefusal(settings, toolName)) return current

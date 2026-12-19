@@ -21,6 +21,7 @@ from atlas.application.chat.utilities.tool_executor import (
 from atlas.domain.tool_auto_approval import (
     AUTO_APPROVED_BY_SWITCH,
     AUTO_APPROVED_BY_TOOL,
+    MAX_ALLOWLIST_ENTRIES,
     MAX_ALWAYS_ALLOWED_TOOLS,
     MAX_TOOL_NAME_LENGTH,
     TOOL_NAMES_FIELD,
@@ -127,6 +128,35 @@ def test_list_counts_the_cap_after_cleaning():
     # then refuse the whole list only if more than the cap remain.
     at_cap = [f"tool_{i}" for i in range(MAX_ALWAYS_ALLOWED_TOOLS)]
     padded = at_cap + ["tool_0", "", None, "bad\nname"]
+    assert len(normalize_tool_allowlist(padded)) == MAX_ALWAYS_ALLOWED_TOOLS
+
+
+class _CountingNames(list):
+    """A wire list that counts how many entries were read."""
+
+    def __init__(self, items):
+        super().__init__(items)
+        self.read = 0
+
+    def __iter__(self):
+        for item in super().__iter__():
+            self.read += 1
+            yield item
+
+
+def test_reading_stops_at_the_first_name_past_the_cap():
+    names = _CountingNames(f"tool_{i}" for i in range(MAX_ALLOWLIST_ENTRIES))
+    assert normalize_tool_allowlist(names) == frozenset()
+    assert names.read == MAX_ALWAYS_ALLOWED_TOOLS + 1
+
+
+def test_a_list_longer_than_the_entry_bound_is_refused_unread():
+    junk = _CountingNames([""] * (MAX_ALLOWLIST_ENTRIES + 1))
+    assert normalize_tool_allowlist(junk) == frozenset()
+    assert junk.read == 0
+    # Up to the bound, padding still does not push a list over the cap.
+    padded = [f"tool_{i}" for i in range(MAX_ALWAYS_ALLOWED_TOOLS)]
+    padded += ["tool_0"] * (MAX_ALLOWLIST_ENTRIES - len(padded))
     assert len(normalize_tool_allowlist(padded)) == MAX_ALWAYS_ALLOWED_TOOLS
 
 
