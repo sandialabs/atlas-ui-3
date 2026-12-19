@@ -351,3 +351,47 @@ class TestCallOutcomes:
             await task
         assert [r["status"] for r in sink.invocations] == ["cancelled"]
         assert sink.invocations[0]["input_tokens"] is None and sink.invocations[0]["model"] == "m"
+
+
+@pytest.mark.asyncio
+async def test_retry_backoff_is_not_counted_as_call_latency(monkeypatch):
+    """A failed streaming attempt's latency ends when it raised, not after the backoff."""
+    from atlas.modules.config.models import LLMConfig
+    from atlas.modules.llm import litellm_streaming
+    from atlas.modules.llm.litellm_caller import LiteLLMCaller
+
+    cfg = LLMConfig.model_validate({"models": {"test": {
+        "model_name": "openai/test-model", "model_url": "http://127.0.0.1:1/v1",
+        "api_key": "synthetic-only", "max_tokens": 10,
+    }}})
+    caller = LiteLLMCaller(llm_config=cfg)
+    calls = []
+
+    async def flaky_completion(**kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("503 server error")
+
+        async def response():
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="hi", tool_calls=None),
+                                         finish_reason="stop")],
+                usage=None,
+            )
+        return response()
+
+    real_sleep = litellm_streaming.asyncio.sleep
+    clock = {"skew": 0}
+    real_ns = litellm_streaming.time.monotonic_ns
+
+    async def slow_backoff(delay):
+        clock["skew"] += 30_000 * 1_000_000  # a 30 s backoff, without waiting
+        await real_sleep(0)
+
+    monkeypatch.setattr(litellm_streaming, "acompletion", flaky_completion)
+    monkeypatch.setattr(litellm_streaming.asyncio, "sleep", slow_backoff)
+    monkeypatch.setattr(litellm_streaming.time, "monotonic_ns", lambda: real_ns() + clock["skew"])
+    with usage_scope() as sink:
+        [x async for x in caller.stream_plain("test", [{"role": "user", "content": "q"}])]
+    assert [r["status"] for r in sink.invocations] == ["error", "success"]
+    assert all(r["latency_ms"] < 30_000 for r in sink.invocations)

@@ -59,6 +59,7 @@ def _stream_call_facts(
     finish_reason: Optional[str],
     exhausted: bool,
     error_type: Optional[str],
+    attempt_end_ns: Optional[int] = None,
 ) -> Dict[str, Any]:
     """What one streaming attempt's usage record says about the call (#1328).
 
@@ -73,7 +74,9 @@ def _stream_call_facts(
         status = "success"
     else:
         status = "cancelled"
-    now = time.monotonic_ns()
+    # A failed attempt ends when it raised, not after the retry backoff the
+    # except block sleeps through before this record is written.
+    now = attempt_end_ns if attempt_end_ns is not None else time.monotonic_ns()
     return {
         **identity,
         "latency_ms": (now - attempt_start_ns) // 1_000_000,
@@ -268,6 +271,7 @@ class LiteLLMStreamingMixin:
                     first_token_ns: Optional[int] = None
                     plain_finish_reason: Optional[str] = None
                     attempt_error: Optional[str] = None
+                    attempt_end_ns: Optional[int] = None
                     try:
                         response = await acompletion(
                             model=litellm_model,
@@ -320,6 +324,7 @@ class LiteLLMStreamingMixin:
                         break
 
                     except Exception as exc:
+                        attempt_end_ns = time.monotonic_ns()
                         attempt_error = type(exc).__name__
                         self._check_stream_usage_rejection(exc, model_name, requested_usage)
                         if response is not None:
@@ -353,6 +358,7 @@ class LiteLLMStreamingMixin:
                         usage.record(**_stream_call_facts(
                             identity, attempt_start_ns, first_token_ns,
                             plain_finish_reason, stream_exhausted, attempt_error,
+                            attempt_end_ns,
                         ))
 
             except Exception as exc:
@@ -568,6 +574,7 @@ class LiteLLMStreamingMixin:
                     stream_exhausted = False
                     first_token_ns: Optional[int] = None
                     attempt_error: Optional[str] = None
+                    attempt_end_ns: Optional[int] = None
                     try:
                         response = await acompletion(
                             model=litellm_model,
@@ -633,6 +640,7 @@ class LiteLLMStreamingMixin:
                         break
 
                     except Exception as exc:
+                        attempt_end_ns = time.monotonic_ns()
                         attempt_error = type(exc).__name__
                         self._check_stream_usage_rejection(exc, model_name, requested_usage)
                         if response is not None:
@@ -672,6 +680,7 @@ class LiteLLMStreamingMixin:
                         usage.record(**_stream_call_facts(
                             identity, attempt_start_ns, first_token_ns,
                             finish_reason, stream_exhausted, attempt_error,
+                            attempt_end_ns,
                         ))
 
                 # Build final tool_calls list using litellm's own response type
