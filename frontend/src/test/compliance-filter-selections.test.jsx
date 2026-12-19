@@ -577,6 +577,21 @@ describe('security-level choices and the account working context', () => {
     h.autoApprove = false
   })
 
+  it('keeps this browser\'s Always allow list on the frame a restore sends (#1310)', () => {
+    h.autoApprove = true
+    renderChat()
+    h.updateSettings.mockImplementation((patch) => ({
+      autoApproveTools: true, autoApproveToolNames: ['docs_search'], ...patch,
+    }))
+    h.sendMessage.mockClear()
+    act(() => { h.syncArgs.apply({ auto_approve_tools: false }) })
+    expect(h.sendMessage).toHaveBeenCalledWith({
+      type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: ['docs_search'],
+    })
+    h.updateSettings.mockImplementation(() => undefined)
+    h.autoApprove = false
+  })
+
   it('never turns tool auto-approval on from a restore: a saved "on" is held back and the user is told', () => {
     h.autoApprove = false
     renderChat()

@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from atlas.domain.chat.citation_register import CITATION_REGISTER_KEY
 from atlas.domain.errors import ContextWindowExceededError, DomainError, LLMMalformedToolCallError
 from atlas.domain.messages.models import Message, MessageRole
+from atlas.domain.tool_auto_approval import TOOL_NAMES_FIELD, allowlist_to_wire
 from atlas.interfaces.llm import LLMProtocol, LLMResponse
 from atlas.interfaces.tools import ToolManagerProtocol
 from atlas.modules.mcp_tools.sleep_tool import TURN_BUDGET_KEY
@@ -347,6 +348,7 @@ class AgenticLoop(AgentLoopProtocol):
                     # sub-conversation that would persist one (#925).
                     "incognito": context.incognito,
                     "auto_approve_tools": context.auto_approve_tools is True,
+                    TOOL_NAMES_FIELD: allowlist_to_wire(context.auto_approve_tool_names),
                     # Required so MCP tool calls reuse a persistent session via
                     # MCPSessionManager. Without it, call_tool() falls back to a
                     # single-use session per call and stateful MCP servers raise

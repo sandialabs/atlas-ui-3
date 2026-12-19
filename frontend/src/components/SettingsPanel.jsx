@@ -11,7 +11,8 @@ import AdminQuickPanel from './admin/AdminQuickPanel'
 import CaptureConsentSection from './CaptureConsentSection'
 import UnsavedChangesDialog from './UnsavedChangesDialog'
 import { useFocusTrap } from '../utils/focusTrap'
-import { describeAutoApprove } from '../utils/toolApproval'
+import { alwaysAllowedTools, describeAutoApprove, withoutToolAlwaysAllowed } from '../utils/toolApproval'
+import ToolNameLabel from './ToolNameLabel'
 import { FOCUS_RING } from '../utils/focusRing'
 import ToolsSettingsIcon from './ToolsSettingsIcon'
 import ThemePicker from '../themes/ThemePicker'
@@ -102,7 +103,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
   }, [])
 
   // Also get live settings from ChatContext for always-in-sync fields
-  const { settings: ctxSettings, updateSettings: updateCtxSettings, features, agentModeAvailable, isInAdminGroup, agentMaxStepsLimit, agentCeilingConfirmed } = useChat()
+  const { settings: ctxSettings, updateSettings: updateCtxSettings, readLatestSettings, features, agentModeAvailable, isInAdminGroup, agentMaxStepsLimit, agentCeilingConfirmed } = useChat()
   // Optional explanatory copy and hover hints can be turned off by people who
   // already know the interface. Labels, state, and warnings always stay.
   const reduceHelpText = !!ctxSettings?.reduceHelpText
@@ -435,7 +436,7 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
     // The audio switches go back to "no choice made", so the administrator's
     // default visibility applies again (#1251); automatic dictation
     // sending goes back off (#1269).
-    updateCtxSettings({ ...defaults, autoApproveTools: false, compactMessages: true, showSttButton: null, showTtsButton: null, autoSubmitDictation: false, ttsPlaybackRate: 1 })
+    updateCtxSettings({ ...defaults, autoApproveTools: false, autoApproveToolNames: [], compactMessages: true, showSttButton: null, showTtsButton: null, autoSubmitDictation: false, ttsPlaybackRate: 1 })
     setSettings(defaults)
     setGeneralDirty(false)
   }
@@ -809,6 +810,47 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
                 {ctxSettings?.autoApproveTools && ' This includes tool calls in conversations you are not currently viewing, and it keeps working after you close the browser.'}
               </p>
             </div>
+            {/* Per-tool choices (#1310). Shown only once the user has made
+                one, from an approval prompt's Always allow. They stay listed
+                while the switch is on, since turning it off puts them back
+                in charge. Same exclusions as the switch: an admin-required
+                tool, a policy escalation or a launched agent still asks. */}
+            {alwaysAllowedTools(ctxSettings).length > 0 && (
+              <div className="mt-3 border-t border-gray-600 pt-3" data-testid="always-allowed-tools">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-gray-50 text-sm font-medium" id="always-allowed-tools-label">
+                    Always allowed tools
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => updateCtxSettings({ autoApproveToolNames: [] })}
+                    className={`px-2 py-0.5 text-xs text-gray-300 hover:text-gray-50 rounded ${FOCUS_RING}`}
+                  >
+                    Remove all
+                  </button>
+                </div>
+                <p className="text-xs text-gray-400 mb-2">
+                  These run without asking, even with auto-approve off. Tools an administrator marked as requiring approval still ask.
+                </p>
+                <ul className="space-y-1" aria-labelledby="always-allowed-tools-label">
+                  {alwaysAllowedTools(ctxSettings).map(name => (
+                    <li key={name} className="flex items-center justify-between gap-2 text-sm text-gray-200">
+                      <ToolNameLabel toolName={name} className="truncate font-mono text-xs" />
+                      <button
+                        type="button"
+                        // From the latest settings, not render state, so a
+                        // tool another tab just removed is not put back.
+                        onClick={() => updateCtxSettings({ autoApproveToolNames: withoutToolAlwaysAllowed(readLatestSettings?.() || ctxSettings, name) })}
+                        aria-label={`Stop always allowing ${name}`}
+                        className={`px-2 py-0.5 text-xs bg-gray-600 hover:bg-gray-500 text-gray-100 rounded shrink-0 ${FOCUS_RING}`}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
 
           {/* Compact Messages Setting (always in sync via context) */}
