@@ -284,3 +284,31 @@ class TestCallersRecordInvocations:
         assert sink.invocations[1]["response_model"] == "served-model"
         summary = summarize_invocations(sink.invocations, sink.invocation_count)
         assert summary["llm_calls"] == 2 and summary["input_tokens"] == 11
+
+
+class TestRecordCap:
+    def test_totals_and_final_call_survive_the_record_cap(self):
+        from atlas.modules.llm.usage_tracking import MAX_RECORDED_INVOCATIONS
+
+        history = ConversationHistory()
+        pre = {m.id for m in history.messages}
+        reply = Message(role=MessageRole.ASSISTANT, content="done")
+        history.add_message(reply)
+        sink = UsageSink()
+        calls = MAX_RECORDED_INVOCATIONS + 1
+        with usage_scope(sink):
+            for i in range(calls):
+                last = i == calls - 1
+                record_invocation(
+                    _usage(10, 1), model="final" if last else "m", latency_ms=1,
+                    finish_reason="stop" if last else "tool_calls",
+                )
+        attach_turn_usage(history.messages, pre, sink)
+        summary = reply.metadata[LLM_USAGE_METADATA_KEY]
+        assert len(summary["invocations"]) == MAX_RECORDED_INVOCATIONS
+        assert summary["invocations_truncated"] is True
+        assert summary["llm_calls"] == calls
+        assert summary["input_tokens"] == 10 * calls and summary["output_tokens"] == calls
+        assert summary["latency_ms"] == calls
+        assert summary["model"] == "final" and summary["finish_reason"] == "stop"
+        assert summary["models"] == ["final", "m"]

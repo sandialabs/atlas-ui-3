@@ -65,12 +65,13 @@ from atlas.modules.config.config_manager import resolve_env_var
 from atlas.modules.config.litellm_gateway_models import parse_gateway_model_key, resolve_gateway_ref
 from atlas.modules.config.models import LLMConfig, lookup_model_config
 
+from .invocation_identity import model_identity
 from .litellm_gateway_client import get_gateway_client, mint_delegated_llm_token
 from .litellm_streaming import KNOWN_FINISH_REASONS, LiteLLMStreamingMixin
 from .models import LLMResponse, PlainCompletion, split_provider
 from .reasoning_capture import extract_reasoning, reattach_reasoning, strip_reasoning
 from .retry_config import _llm_retry_settings, _retry_backoff_delay
-from .usage_tracking import model_identity, record_invocation, record_response_usage
+from .usage_tracking import record_invocation, record_response_usage
 
 logger = logging.getLogger(__name__)
 

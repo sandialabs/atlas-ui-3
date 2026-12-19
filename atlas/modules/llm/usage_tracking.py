@@ -26,6 +26,8 @@ from typing import Any, Dict, Iterator, List, Optional
 # A turn that loops far longer than any configured agent budget still keeps a
 # bounded record; the totals keep counting past the cap.
 MAX_RECORDED_INVOCATIONS = 200
+# Per-call values summed into the turn's aggregate.
+AGGREGATED_FIELDS = ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "latency_ms")
 
 
 def _count(container: Any, name: str) -> Optional[int]:
@@ -79,10 +81,13 @@ class UsageSink:
     # count of the latest request, the best check on the running estimate.
     last_prompt_tokens: Optional[int] = None
     # Per-call records (issue #1328). ``invocation_count`` keeps counting
-    # after the list reaches MAX_RECORDED_INVOCATIONS.
+    # after the list reaches MAX_RECORDED_INVOCATIONS, and so does
+    # ``_aggregate``: the turn summary is built from it, so a turn longer than
+    # the cap is still attributed to its final call and fully counted.
     invocations: List[Dict[str, Any]] = field(default_factory=list)
     invocation_count: int = 0
     last_invocation_id: Optional[str] = None
+    _aggregate: Dict[str, Any] = field(default_factory=dict)
 
     def add(self, prompt_tokens: Any, completion_tokens: Any) -> None:
         prompt = prompt_tokens if isinstance(prompt_tokens, int) and prompt_tokens >= 0 else None
@@ -104,7 +109,44 @@ class UsageSink:
         if len(self.invocations) < MAX_RECORDED_INVOCATIONS:
             self.invocations.append(record)
         self.last_invocation_id = invocation_id
+        self._fold(record)
         return invocation_id
+
+    def _fold(self, record: Dict[str, Any]) -> None:
+        agg = self._aggregate
+        for name in AGGREGATED_FIELDS:
+            value = _non_negative(record.get(name))
+            if value is not None:
+                agg[name] = (agg.get(name) or 0) + value
+        if agg.get("time_to_first_token_ms") is None:
+            agg["time_to_first_token_ms"] = _non_negative(record.get("time_to_first_token_ms"))
+        if record.get("status") == "error":
+            agg["failed_calls"] = agg.get("failed_calls", 0) + 1
+            agg["last_error_type"] = record.get("error_type")
+        model = record.get("model")
+        if isinstance(model, str) and model:
+            models = agg.setdefault("models", [])
+            if model not in models and len(models) < 50:
+                models.append(model)
+        agg["last"] = dict(record)
+        if record.get("status") == "success":
+            agg["last_success"] = dict(record)
+
+    def aggregate(self) -> Dict[str, Any]:
+        """Totals and final-call facts over *every* invocation, recorded or not.
+
+        Token and latency totals are None when no call reported them.
+        """
+        agg = self._aggregate
+        return {
+            **{name: agg.get(name) for name in AGGREGATED_FIELDS},
+            "time_to_first_token_ms": agg.get("time_to_first_token_ms"),
+            "failed_calls": agg.get("failed_calls", 0),
+            "last_error_type": agg.get("last_error_type"),
+            "models": sorted(agg.get("models", [])),
+            "last": agg.get("last") or {},
+            "last_success": agg.get("last_success"),
+        }
 
 
 _current_sink: ContextVar[Optional[UsageSink]] = ContextVar("atlas_llm_usage_sink", default=None)
@@ -297,42 +339,3 @@ def record_response_usage(response: Any, **details: Any) -> None:
     model = getattr(response, "model", None)
     details.setdefault("response_model", model if isinstance(model, str) else None)
     record_invocation(usage, streaming=False, **details)
-
-
-def model_identity(model_name: Optional[str], litellm_model: Optional[str]) -> Dict[str, Optional[str]]:
-    """Who served a call: Atlas model key, provider, LiteLLM model, gateway team.
-
-    The team id comes from a gateway model key (``<gateway>::<team>::<model>``);
-    its display name from the gateway client's team cache when one is warm --
-    never from a new request. Anything not known stays None.
-    """
-    from atlas.modules.llm.models import split_provider
-
-    provider: Optional[str] = None
-    if litellm_model:
-        provider, _ = split_provider(litellm_model)
-        if provider == "unknown":
-            provider = None
-    team_id: Optional[str] = None
-    team_name: Optional[str] = None
-    try:
-        from atlas.modules.config.litellm_gateway_models import parse_gateway_model_key
-
-        ref = parse_gateway_model_key(model_name) if model_name else None
-    except Exception:  # pragma: no cover - identity is best effort
-        ref = None
-    if ref is not None:
-        team_id = ref.team_id
-        try:
-            from atlas.modules.llm.litellm_gateway_client import cached_team_label
-
-            team_name = cached_team_label(ref.gateway, ref.team_id)
-        except Exception:  # pragma: no cover - identity is best effort
-            team_name = None
-    return {
-        "model": model_name or None,
-        "provider": provider,
-        "provider_model": litellm_model or None,
-        "team_id": team_id,
-        "team_name": team_name,
-    }

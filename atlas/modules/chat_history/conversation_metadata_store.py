@@ -41,10 +41,6 @@ logger = logging.getLogger(__name__)
 
 FEEDBACK_COMMENT_MAX_CHARS = 5000
 _FEEDBACK_COLUMNS = ("feedback_rating", "feedback_comment", "feedback_at")
-_TOTAL_COLUMNS = (
-    "total_input_tokens", "total_output_tokens", "total_cached_tokens",
-    "total_reasoning_tokens", "llm_call_count",
-)
 
 
 def _iso(value: Optional[datetime]) -> Optional[str]:
@@ -177,11 +173,27 @@ class ConversationMetadataStore:
         return [file_fields(row) for row in rows]
 
     # -- owner operations -------------------------------------------------
-    def _owned_row(self, session: Session, conversation_id: str, user_email: str) -> Optional[ConversationRecord]:
-        return session.query(ConversationRecord).filter(
+    def _owned_row(
+        self, session: Session, conversation_id: str, user_email: str, lock: bool = False
+    ) -> Optional[ConversationRecord]:
+        """The user's conversation row; ``lock`` takes the row lock saves take.
+
+        A save replaces every message row from a snapshot of their feedback,
+        holding the conversation row ``FOR UPDATE`` (PostgreSQL). A feedback
+        or state write takes the same lock, so it lands either before the
+        snapshot or after the replace -- never in between, where the save
+        would silently write the old value back. DuckDB has no row locks;
+        there a concurrent writer fails its commit instead.
+        """
+        query = session.query(ConversationRecord).filter(
             ConversationRecord.id == conversation_id,
             ConversationRecord.user_email == user_email,
-        ).first()
+        )
+        if lock:
+            bind = session.get_bind()
+            if bind is not None and bind.dialect.name == "postgresql":
+                query = query.with_for_update()
+        return query.first()
 
     def set_conversation_state(
         self,
@@ -197,7 +209,7 @@ class ConversationMetadataStore:
         """
         user_email = normalize_user_email(user_email)
         with self._session_factory() as session:
-            conv = self._owned_row(session, conversation_id, user_email)
+            conv = self._owned_row(session, conversation_id, user_email, lock=True)
             if conv is None:
                 return None
             now = datetime.now(timezone.utc)
@@ -227,7 +239,7 @@ class ConversationMetadataStore:
         """Store the owner's rating and comment on one of their messages."""
         user_email = normalize_user_email(user_email)
         with self._session_factory() as session:
-            if self._owned_row(session, conversation_id, user_email) is None:
+            if self._owned_row(session, conversation_id, user_email, lock=True) is None:
                 return False
             msg = session.query(MessageRecord).filter(
                 MessageRecord.conversation_id == conversation_id,

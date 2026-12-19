@@ -19,6 +19,7 @@ from atlas.core.metrics_logger import log_metric
 from atlas.core.telemetry import set_attrs, start_span
 from atlas.domain.errors import LLMBadRequestError, LLMEmptyStreamError, LLMMalformedToolCallError
 
+from .invocation_identity import model_identity
 from .models import LLMResponse, split_provider
 from .reasoning_capture import ReasoningAccumulator
 from .retry_config import _llm_retry_settings, _retry_backoff_delay
@@ -26,7 +27,7 @@ from .tool_call_guard import (
     partition_tool_calls_by_json_validity,
     tool_call_function_field,
 )
-from .usage_tracking import StreamUsageAccumulator, model_identity
+from .usage_tracking import StreamUsageAccumulator
 
 logger = logging.getLogger(__name__)
 

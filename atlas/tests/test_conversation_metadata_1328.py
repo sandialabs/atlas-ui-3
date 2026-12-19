@@ -390,3 +390,48 @@ def test_repository_on_a_migrated_postgres(monkeypatch):
     assert conv["messages"][1]["feedback"]["rating"] == 1 and len(conv["files"]) == 1
     assert repo.get_conversation_usage("pg1", OTHER) is None
     assert repo.delete_conversation("pg1", OWNER)
+
+
+@pytest.mark.skipif(not PG_URL, reason="ATLAS_TEST_POSTGRES_URL not set")
+def test_feedback_waits_for_an_in_progress_save_on_postgres(monkeypatch):
+    """Feedback takes the conversation row lock a save holds (review finding).
+
+    Otherwise feedback committed between a save's snapshot and its row
+    replace would be acknowledged and then written over with the old value.
+    """
+    import threading
+
+    from alembic import command
+    from atlas.modules.chat_history import ConversationRepository, get_session_factory
+    from atlas.modules.chat_history.database import get_engine
+
+    engine = create_engine(PG_URL)
+    with engine.begin() as conn:
+        conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+    engine.dispose()
+    _migrate(PG_URL, monkeypatch, command.upgrade, "head")
+    repo = ConversationRepository(get_session_factory(get_engine(PG_URL)))
+    turn = _turn()
+    _save(repo, "lock1", turn)
+
+    locker = create_engine(PG_URL)
+    conn = locker.connect()
+    tx = conn.begin()
+    conn.execute(text("SELECT id FROM conversations WHERE id = 'lock1' FOR UPDATE"))
+    done = threading.Event()
+    result = {}
+
+    def submit():
+        result["ok"] = repo.record_message_feedback("lock1", turn[1]["id"], OWNER, 1, "x")
+        done.set()
+
+    worker = threading.Thread(target=submit)
+    worker.start()
+    try:
+        assert not done.wait(1.0), "feedback must wait for the save holding the row"
+    finally:
+        tx.commit()
+        conn.close()
+        locker.dispose()
+    assert done.wait(10) and result["ok"] is True
+    worker.join(5)

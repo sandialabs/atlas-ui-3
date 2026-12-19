@@ -67,20 +67,43 @@ def _sum_known(values: Iterable[Any]) -> Optional[int]:
     return sum(known) if known else None
 
 
+def _aggregate_of(calls: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """The aggregate a usage sink keeps, computed from a list of call records."""
+    errors = [c for c in calls if c.get("status") == "error"]
+    successes = [c for c in calls if c.get("status") == "success"]
+    return {
+        **{name: _sum_known(c.get(name) for c in calls) for name in (*_TOKEN_FIELDS, "latency_ms")},
+        "time_to_first_token_ms": next(
+            (c["time_to_first_token_ms"] for c in calls
+             if _int_or_none(c.get("time_to_first_token_ms")) is not None),
+            None,
+        ),
+        "failed_calls": len(errors),
+        "last_error_type": errors[-1].get("error_type") if errors else None,
+        "models": sorted({c["model"] for c in calls if isinstance(c.get("model"), str) and c["model"]}),
+        "last": calls[-1] if calls else {},
+        "last_success": successes[-1] if successes else None,
+    }
+
+
 def summarize_invocations(
     invocations: List[Dict[str, Any]],
     invocation_count: Optional[int] = None,
     turn_status: Optional[str] = None,
+    aggregate: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """One message's usage summary from its turn's call records, or None."""
+    """One message's usage summary from its turn's call records, or None.
+
+    ``aggregate`` (``UsageSink.aggregate()``) covers every call, including
+    those past the record cap; without it the totals come from
+    ``invocations`` alone.
+    """
     if not invocations and not invocation_count:
         return None
     calls = [{k: inv.get(k) for k in _INVOCATION_FIELDS} for inv in invocations]
-    answered = [c for c in calls if c.get("status") == "success"] or calls
-    primary = answered[-1] if answered else {}
-    models = sorted({c["model"] for c in calls if isinstance(c.get("model"), str) and c["model"]})
-    last = calls[-1] if calls else {}
-    errors = [c for c in calls if c.get("status") == "error"]
+    agg = aggregate if isinstance(aggregate, dict) else _aggregate_of(calls)
+    last = agg.get("last") or {}
+    primary = agg.get("last_success") or last
     if turn_status in _TURN_STATUSES:
         status = turn_status
     elif last.get("status") == "error":
@@ -89,6 +112,7 @@ def summarize_invocations(
         status = TURN_CANCELLED
     else:
         status = TURN_COMPLETED
+    failed = _int_or_none(agg.get("failed_calls")) or 0
     summary: Dict[str, Any] = {
         "schema_version": USAGE_SCHEMA_VERSION,
         "model": primary.get("model"),
@@ -97,18 +121,15 @@ def summarize_invocations(
         "response_model": primary.get("response_model"),
         "team_id": primary.get("team_id"),
         "team_name": primary.get("team_name"),
-        "models": models,
+        "models": list(agg.get("models") or []),
         "llm_calls": max(invocation_count or 0, len(calls)),
-        "failed_calls": len(errors),
-        **{name: _sum_known(c.get(name) for c in calls) for name in _TOKEN_FIELDS},
-        "latency_ms": _sum_known(c.get("latency_ms") for c in calls),
-        "time_to_first_token_ms": next(
-            (c["time_to_first_token_ms"] for c in calls if _int_or_none(c.get("time_to_first_token_ms")) is not None),
-            None,
-        ),
+        "failed_calls": failed,
+        **{name: _int_or_none(agg.get(name)) for name in _TOKEN_FIELDS},
+        "latency_ms": _int_or_none(agg.get("latency_ms")),
+        "time_to_first_token_ms": _int_or_none(agg.get("time_to_first_token_ms")),
         "finish_reason": last.get("finish_reason"),
         "status": status,
-        "error_type": errors[-1].get("error_type") if errors and status != TURN_COMPLETED else None,
+        "error_type": agg.get("last_error_type") if failed and status != TURN_COMPLETED else None,
         "invocations": calls,
     }
     if invocation_count and invocation_count > len(calls):
@@ -147,10 +168,12 @@ def attach_turn_usage(
             break
     if closing is None:
         return None
+    aggregate = sink.aggregate() if callable(getattr(sink, "aggregate", None)) else None
     summary = summarize_invocations(
         list(getattr(sink, "invocations", []) or []),
         getattr(sink, "invocation_count", None),
         turn_status,
+        aggregate,
     )
     if summary is None:
         return closing
