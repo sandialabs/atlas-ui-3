@@ -246,7 +246,8 @@ def describe_rejected_tool_listing(refused: Dict[int, List[str]]) -> str:
     )
     return sanitize_for_logging(
         "the MCP SDK refused the server's whole tool list because of these tools, "
-        f"by position in the list counted from 0: {shown}. None of this server's "
+        f"by position in the list counted from 0: {shown}. Some SDK versions stop at "
+        "the first invalid tool, so more may follow. None of this server's "
         "tools are available until those fields are fixed on the server and it is "
         "refreshed (modelcontextprotocol/python-sdk#4149)"
     )

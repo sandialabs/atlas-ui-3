@@ -200,11 +200,27 @@ def _sdk_rejection():
     raise AssertionError("the SDK accepted a listing with an invalid inputSchema")
 
 
+# Every invalid tool in REJECTED_LISTING, with the fields at fault.
+REJECTED_TOOLS = {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
+
+
+def _sdk_refused_tools():
+    """The refused tools as the installed SDK names them.
+
+    mcp-types 2.3 names every invalid tool; 2.4 stops at the first invalid
+    list item, so it names tool 0 only. Either way tool 0 must be named.
+    """
+    named = {error["loc"][1] for error in _sdk_rejection().errors() if error["loc"][:1] == ("tools",)}
+    assert 0 in named, named
+    return {position: fields for position, fields in REJECTED_TOOLS.items() if position in named}
+
+
+def _sdk_refused_text():
+    return "; ".join(f"{position} ({', '.join(fields)})" for position, fields in _sdk_refused_tools().items())
+
+
 def test_rejected_tool_listing_names_each_refused_tool_and_field():
-    assert rejected_tool_listing(ToolListingRefused(_sdk_rejection())) == {
-        0: ["inputSchema.type"],
-        2: ["inputSchema.required"],
-    }
+    assert rejected_tool_listing(ToolListingRefused(_sdk_rejection())) == _sdk_refused_tools()
     assert rejected_tool_listing(ValueError("boom")) is None
     assert "counted from 0: 0 (inputSchema.type); 2 (inputSchema.required)." in describe_rejected_tool_listing(
         {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
@@ -233,16 +249,19 @@ def test_rejected_tool_listing_ignores_a_listing_refused_without_a_tool_at_fault
 
 def test_rejected_tool_listing_does_not_depend_on_the_sdk_model_title():
     # The pydantic title is an SDK detail; the same error locations under a
-    # renamed result model must still be explained.
+    # renamed result model must still be explained. The errors are built here,
+    # not taken from the SDK, so this also covers several refused tools on SDK
+    # versions that stop at the first one.
     renamed = ValidationError.from_exception_data(
         "RenamedToolsResult",
         [
-            {key: error[key] for key in ("type", "loc", "input", "ctx") if key in error}
-            for error in _sdk_rejection().errors()
+            {"type": "literal_error", "loc": ("tools", 0, "inputSchema", "type"), "input": "string",
+             "ctx": {"expected": "'object'"}},
+            {"type": "list_type", "loc": ("tools", 2, "inputSchema", "required"), "input": "query"},
         ],
     )
     assert renamed.title == "RenamedToolsResult"
-    assert rejected_tool_listing(ToolListingRefused(renamed)) == {0: ["inputSchema.type"], 2: ["inputSchema.required"]}
+    assert rejected_tool_listing(ToolListingRefused(renamed)) == REJECTED_TOOLS
 
 
 def test_a_validation_error_outside_tools_list_is_not_a_refused_listing():
@@ -358,8 +377,8 @@ async def test_startup_discovery_explains_a_rejected_tool_listing(caplog):
 
     assert server_data["tools"] == []
     assert "Invalid tool listing from 'docs'" in caplog.text
-    assert "0 (inputSchema.type); 2 (inputSchema.required)" in caplog.text
-    assert "0 (inputSchema.type); 2 (inputSchema.required)" in manager._failed_servers["docs"]["error"]
+    assert _sdk_refused_text() in caplog.text
+    assert _sdk_refused_text() in manager._failed_servers["docs"]["error"]
 
 
 RAW_SERVER = '''
@@ -410,7 +429,7 @@ async def test_a_server_keeps_its_valid_tools_when_one_tool_is_invalid(tmp_path)
         # failure (a fixture that does not start, a timeout, a refusal naming
         # other fields) fails this test outright instead of reading as xfail.
         error = manager._failed_servers.get("docs", {}).get("error", "")
-        assert "0 (inputSchema.type); 2 (inputSchema.required)" in error, error
+        assert _sdk_refused_text() in error, error
         raise _KnownSdkGap(error)
     assert [tool.name for tool in server_data["tools"]] == ["healthy"]
 
@@ -429,4 +448,4 @@ async def test_per_user_discovery_explains_a_rejected_tool_listing(caplog):
 
     assert tools is None
     assert "Per-user tool discovery failed for server 'docs': ToolListingRefused: the MCP SDK refused" in caplog.text
-    assert "0 (inputSchema.type); 2 (inputSchema.required)" in caplog.text
+    assert _sdk_refused_text() in caplog.text
