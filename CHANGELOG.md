@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-21
+
+### Breaking Changes
+- **#1306:** `FEATURE_WORKSPACES_ENABLED=true` now creates and uses the persistent database (`CHAT_HISTORY_DB_URL`, DuckDB by default) on its own, even with `FEATURE_CHAT_HISTORY_ENABLED=false`. The Helm chart therefore requires PostgreSQL (`postgresql.enabled=true` or `externalDatabase.*`) whenever workspaces or chat history are enabled with more than one replica or autoscaling, and refuses to render otherwise.
+- **#1331:** Removed the email domain whitelist. `FEATURE_DOMAIN_WHITELIST_ENABLED`, its legacy alias `FEATURE_DOE_LAB_CHECK_ENABLED`, and `domain-whitelist.json` are no longer read and no longer affect access, and the agent-runs API no longer returns `403 user_not_allowed`. **Before upgrading, any deployment that relied on the whitelist must enforce the same domain restriction upstream (identity provider or reverse proxy)**, or authenticated users from any domain will be admitted; see `docs/admin/authentication.md`.
+
+### Features
+- **#1306:** Workspaces are stored in the persistent database independently of chat history (`FEATURE_WORKSPACES_ENABLED` no longer requires `FEATURE_CHAT_HISTORY_ENABLED`). Opt-in `FEATURE_USER_SETTINGS_SYNC_ENABLED` (default `false`) lets each user's working context (active workspace, selected tools, prompts and data sources, RAG toggle, active prompt, model, agent mode, security-level filter, conversation save mode and tool auto-approval) follow them across browsers and devices. Workspace and settings storage failures now return an explicit error instead of an empty list or a silent success.
+- **#1308:** Settings now offers modern and accessibility themes (OLED Black, Warm Paper, Focus Minimal, Nord, Catppuccin, Tokyo Night, Gruvbox, Solarized, Rose Pine, High Contrast and Colorblind-Safe) that are always available, even with retro themes turned off, in a gallery grouped into Standard, Modern, Accessibility and Retro. Users can also choose an accent color, compact density, a narrow reading column and a body font; all are fixed, contrast-checked choices saved per browser.
+
+### Fixes
+- **#1024:** Delegated token exchanges for different users, audiences, resources or scopes now run in parallel. Before, a single lock held every exchange in the process, so one slow identity provider response delayed every delegated call that needed a new token, for any user, until it completed or timed out.
+- **#1308:** When account settings sync is enabled, your theme, accent, density, message width, and font now follow you across browsers and devices. Devices that cannot display your chosen retro theme use its light or dark fallback without changing your saved choice.
+- **#1323:** Reconnecting a failed MCP server now drops the tools it no longer has. Before, a tool the server had removed stayed in the routing index and in cached per-user tool lists after `POST /admin/mcp/reconnect` or an automatic reconnect, so it was still sent to the model and every call to it failed.
+
+### Security
+- **#1178:** Make Python and JavaScript dependency vulnerability reports reliable in Security Checks. The failing legacy Safety check is replaced with a pinned pip-audit run in strict mode against exactly the packages locked in `uv.lock`, and the npm headline total no longer double-counts. The security summary now renders every section, marks any missing or incomplete pip-audit, npm audit or Bandit report as an error, and then fails visibly while still uploading its diagnostic.
+
+### Internal
+- **#1178:** Security Checks keep the checkout token out of jobs that run dependency-controlled code, and the scan summary comment is updated only when this workflow owns it.
+
 ## [0.17.0] - 2026-12-15
 
 ### Breaking Changes
