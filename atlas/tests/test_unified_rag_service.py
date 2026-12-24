@@ -415,6 +415,31 @@ class TestQueryRAG:
 
         assert mock_rag_mcp_service.synthesize.call_args[1]["query"] == "What is the fleet info?"
 
+    @pytest.mark.asyncio
+    async def test_query_rag_batch_mcp_skips_synthesize_without_query_text(
+        self, mock_config_manager, mock_auth_check,
+    ):
+        """An attachment-only conversation has nothing to search with."""
+        mock_rag_mcp_service = MagicMock()
+        mock_rag_mcp_service.synthesize = AsyncMock()
+        service = UnifiedRAGService(
+            config_manager=mock_config_manager,
+            mcp_manager=None,
+            auth_check_func=mock_auth_check,
+            rag_mcp_service=mock_rag_mcp_service,
+        )
+
+        result = await service.query_rag_batch(
+            username=config_manager.app_settings.admin_test_user,
+            qualified_data_sources=["test_mcp:corpus1", "test_mcp:corpus2"],
+            messages=[{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+            ]}],
+        )
+
+        mock_rag_mcp_service.synthesize.assert_not_awaited()
+        assert result.content == ""
+
 
 class TestQueryRAGCompliance:
     """Tests for query-time compliance enforcement."""

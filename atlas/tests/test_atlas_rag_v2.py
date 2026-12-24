@@ -562,6 +562,96 @@ class TestUnifiedRAGServiceV2Routing:
         assert client.query_v2.call_args[1]["query"] == "what does the policy say?"
 
     @pytest.mark.asyncio
+    async def test_v2_attachment_only_turn_searches_with_last_textual_user_turn(self):
+        """An attachment-only turn has no text; the earlier question is the query."""
+        service = _service()
+        client = AsyncMock()
+        client.query_v2.return_value = RAGResponse(content="v2", metadata=None)
+        tag_only = MessageTimeAnnotator("UTC", 5).annotate(
+            "", datetime(2026, 1, 5, tzinfo=timezone.utc),
+        )
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            await service.query_rag(
+                "alice@corp.com",
+                "v2_rag:docs",
+                [
+                    {"role": "user", "content": "what does the policy say?"},
+                    {"role": "assistant", "content": "Attach it and I will look."},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": tag_only},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+                    ]},
+                ],
+            )
+
+        assert client.query_v2.call_args[1]["query"] == "what does the policy say?"
+
+    @pytest.mark.asyncio
+    async def test_v2_skips_retrieval_when_no_user_turn_has_text(self):
+        """With nothing to search with, v2 is not called with an empty query."""
+        service = _service()
+        client = AsyncMock()
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            result = await service.query_rag(
+                "alice@corp.com",
+                "v2_rag:docs",
+                [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+                ]}],
+            )
+
+        client.query_v2.assert_not_awaited()
+        assert result.content == ""
+
+    @pytest.mark.asyncio
+    async def test_v2_ignores_text_blocks_whose_text_is_not_a_string(self):
+        service = _service()
+        client = AsyncMock()
+        client.query_v2.return_value = RAGResponse(content="v2", metadata=None)
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            await service.query_rag(
+                "alice@corp.com",
+                "v2_rag:docs",
+                [{"role": "user", "content": [
+                    {"type": "text", "text": {"unexpected": "shape"}},
+                    {"type": "text", "text": 42},
+                    {"type": "text", "text": "what does the policy say?"},
+                ]}],
+            )
+
+        assert client.query_v2.call_args[1]["query"] == "what does the policy say?"
+
+    @pytest.mark.asyncio
+    async def test_v1_receives_only_the_text_of_a_multimodal_message(self):
+        """v1 gets the conversation; attached files must not ride along as data URIs."""
+        service = _service()
+        client = AsyncMock()
+        client.query_rag.return_value = RAGResponse(content="v1", metadata=None)
+        messages = [
+            {"role": "user", "content": "earlier question"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "what does the policy say?"},
+                {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0x"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+            ]},
+        ]
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            await service.query_rag("alice@corp.com", "v1_rag:docs", messages)
+
+        sent = client.query_rag.call_args[0][2]
+        assert sent == [
+            {"role": "user", "content": "earlier question"},
+            {"role": "user", "content": "what does the policy say?"},
+        ]
+        assert "base64" not in str(sent)
+        # The caller's list is not mutated.
+        assert isinstance(messages[1]["content"], list)
+
+    @pytest.mark.asyncio
     async def test_default_mode_is_configurable_per_source(self):
         service = _service(default_mode="raw")
         client = AsyncMock()

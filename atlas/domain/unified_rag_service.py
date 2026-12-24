@@ -45,25 +45,66 @@ from atlas.modules.rag.client import RAGResponse
 logger = logging.getLogger(__name__)
 
 
-def _extract_query_text(messages: List[Dict]) -> str:
-    """Return the last user message content used as the RAG query.
+def _content_text(content: Any) -> str:
+    """Return the text of a message's ``content``.
 
     A user message with an attached image or PDF carries a list of content
     blocks (``MessageBuilder`` builds it for vision/PDF models). Only its text
-    blocks are the question; the file blocks hold base64 data that must not
-    become part of the search query.
+    blocks are the user's words; the file blocks hold base64 data that must
+    not become part of a search query or reach a backend that expects text.
+    Text blocks whose ``text`` is not a string are ignored.
+    """
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    if isinstance(content, str):
+        return content
+    return "" if content is None else str(content)
+
+
+def _extract_query_text(messages: List[Dict]) -> str:
+    """Return the text of the latest user message that has any, as the RAG query.
+
+    An attachment-only turn (or one whose only text is the ``<message_time>``
+    tag) has nothing to search with, so the scan continues back to the last
+    user turn that does. Returns ``""`` when no user turn has text.
     """
     for msg in reversed(messages or []):
-        if msg.get("role") == "user":
-            content = msg.get("content", "")
-            if isinstance(content, list):
-                content = "\n".join(
-                    block.get("text") or ""
-                    for block in content
-                    if isinstance(block, dict) and block.get("type") == "text"
-                )
-            return strip_message_time(content) if isinstance(content, str) else str(content)
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        text = strip_message_time(_content_text(msg.get("content", "")))
+        if text.strip():
+            return text
     return ""
+
+
+def _text_only_messages(messages: List[Dict]) -> List[Dict]:
+    """Copy of ``messages`` with list content flattened to its text blocks.
+
+    v1 backends receive the conversation itself; image and PDF blocks would
+    otherwise send whole data URIs to them. The input is never mutated.
+    """
+    return [
+        {**msg, "content": _content_text(msg.get("content"))}
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list)
+        else msg
+        for msg in messages or []
+    ]
+
+
+def _skipped_blank_query(sources: List[str]) -> RAGResponse:
+    """Log and return the empty response used when there is no text to search with."""
+    logger.info(
+        "[RAG] No query text to search with (no user message has text); "
+        "skipping retrieval: sources=%s",
+        sanitize_for_logging(", ".join(sources)),
+    )
+    return RAGResponse(content="", metadata=None)
 
 
 def _describe_sources(
@@ -837,11 +878,13 @@ class UnifiedRAGService:
             return await client.query_rag(
                 username,
                 source_ids[0],
-                messages,
+                _text_only_messages(messages),
                 data_sources=source_ids if len(source_ids) > 1 else None,
             )
 
         query_text = self._resolve_query(messages, query)
+        if not query_text.strip():
+            return _skipped_blank_query(source_ids)
         # An explicit ``search_kwargs`` replaces the whole block in the v2
         # client, so fold the source's configured ``top_k`` in as the default
         # rather than letting a caller-supplied ``depth`` silently drop it.
@@ -1048,6 +1091,8 @@ class UnifiedRAGService:
             # ``mode`` is not plumbed here yet -- ``synthesize`` is the only
             # shape ``RAGMCPService`` returns through this path.
             mcp_query = self._resolve_query(messages, query)
+            if not mcp_query.strip():
+                return _skipped_blank_query([qualified_data_source])
 
             logger.debug(
                 "[RAG] MCP RAG query: server=%s, source=%s, query_preview=%s...",
@@ -1288,9 +1333,13 @@ class UnifiedRAGService:
             if not self.rag_mcp_service:
                 raise ValueError("RAGMCPService not configured for MCP RAG queries")
 
+            mcp_query = self._resolve_query(messages, query)
+            if not mcp_query.strip():
+                return _skipped_blank_query(qualified_data_sources)
+
             mcp_response = await self.rag_mcp_service.synthesize(
                 username=username,
-                query=self._resolve_query(messages, query),
+                query=mcp_query,
                 sources=qualified_data_sources,
             )
 
