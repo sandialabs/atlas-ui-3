@@ -937,6 +937,7 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
         successful: List[Tuple[str, Any]] = []
         denials: List[DataSourcePermissionError] = []
         failures: List[str] = []
+        skipped: List[str] = []
         for (server_name, sources), result in zip(server_groups.items(), results):
             if isinstance(result, Exception):
                 if isinstance(result, DataSourcePermissionError):
@@ -954,10 +955,21 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
                     f"The data source '{display}' could not be queried "
                     f"(the RAG service returned an error or could not be reached)."
                 )
+            elif getattr(result[1], "skipped", False) is True:
+                # No query text to search with (e.g. an attachment-only turn):
+                # nothing was retrieved, so leave it out rather than render an
+                # empty "Retrieved context from ..." block with citation rules.
+                skipped.append(server_name)
             else:
                 successful.append(result)
 
-        if denials and not successful:
+        if skipped:
+            logger.info(
+                "[RAG] Retrieval skipped for %d server group(s) (no query text)",
+                len(skipped),
+            )
+
+        if denials and not successful and not skipped:
             # Nothing survived -- surface the denial instead of degrading to a
             # silent non-RAG answer.
             raise denials[0]

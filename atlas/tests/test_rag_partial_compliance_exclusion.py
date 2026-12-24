@@ -293,3 +293,61 @@ async def test_all_sources_fail_informs_llm_instead_of_silent_fallback():
         for block in system_blocks
     )
     assert result == "I was unable to retrieve context from your data sources."
+
+
+# -- Skipped retrieval (no query text) ---------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_skipped_retrieval_is_not_rendered_as_retrieved_context():
+    """A source that searched nothing must not yield an empty context block.
+
+    With no query text (e.g. an attachment-only turn) the RAG service returns a
+    response marked ``skipped``; rendering it produced an empty "Retrieved
+    context from <source>:" message plus citation instructions.
+    """
+    caller = _make_caller()
+    service = _rag_service({
+        "skipped:corpus": RAGResponse(content="", skipped=True),
+    })
+
+    captured = {}
+
+    async def fake_call_plain(model_name, messages, **kwargs):
+        captured["messages"] = messages
+        return "answer"
+
+    caller.call_plain = AsyncMock(side_effect=fake_call_plain)
+
+    successful, exclusions, failures = await caller._query_all_rag_sources(
+        ["skipped:corpus"], service, "user@test.com", [{"role": "user", "content": "q"}],
+    )
+    assert successful == [] and exclusions == [] and failures == []
+
+    await caller.call_with_rag(
+        "test-model",
+        [{"role": "user", "content": "q"}],
+        ["skipped:corpus"],
+        "user@test.com",
+        rag_service=service,
+    )
+
+    rendered = " ".join(str(m["content"]) for m in captured["messages"])
+    assert "Retrieved context" not in rendered
+    assert "Cite sources" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_skipped_source_is_left_out_of_combined_context():
+    caller = _make_caller()
+    service = _rag_service({
+        "good:corpus": RAGResponse(content="good context"),
+        "skipped:corpus": RAGResponse(content="", skipped=True),
+    })
+
+    successful, _, _ = await caller._query_all_rag_sources(
+        ["good:corpus", "skipped:corpus"], service, "user@test.com",
+        [{"role": "user", "content": "q"}],
+    )
+
+    assert [response.content for _, response in successful] == ["good context"]

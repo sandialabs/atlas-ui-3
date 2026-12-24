@@ -37,6 +37,7 @@ from atlas.domain.rag_corpus_classifications import (
     corpus_classifications,
     corpus_declares_own,
 )
+from atlas.domain.team_prompt import is_team_prompt_message
 from atlas.hooks import HookEvent, get_hook_manager
 from atlas.modules.config.config_manager import ConfigManager, RAGSourceConfig, resolve_env_var
 from atlas.modules.rag.atlas_rag_client import AtlasRAGClient
@@ -52,7 +53,9 @@ def _content_text(content: Any) -> str:
     blocks (``MessageBuilder`` builds it for vision/PDF models). Only its text
     blocks are the user's words; the file blocks hold base64 data that must
     not become part of a search query or reach a backend that expects text.
-    Text blocks whose ``text`` is not a string are ignored.
+    Text blocks whose ``text`` is not a string are ignored, and content that
+    is neither a string nor a list of blocks yields ``""`` rather than its
+    ``str()`` form, which could carry an attachment payload into the query.
     """
     if isinstance(content, list):
         return "\n".join(
@@ -64,7 +67,22 @@ def _content_text(content: Any) -> str:
         )
     if isinstance(content, str):
         return content
-    return "" if content is None else str(content)
+    return ""
+
+
+def _is_textless_user_turn(msg: Any) -> bool:
+    """Whether ``msg`` is a user turn with nothing to search with.
+
+    That is an attachment-only turn, or one whose only text is the
+    ``<message_time>`` tag. The team-prompt block is never treated as the
+    user's turn here (see ``is_team_prompt_message``).
+    """
+    return (
+        isinstance(msg, dict)
+        and msg.get("role") == "user"
+        and not is_team_prompt_message(msg)
+        and not strip_message_time(_content_text(msg.get("content", ""))).strip()
+    )
 
 
 def _extract_query_text(messages: List[Dict]) -> str:
@@ -72,10 +90,14 @@ def _extract_query_text(messages: List[Dict]) -> str:
 
     An attachment-only turn (or one whose only text is the ``<message_time>``
     tag) has nothing to search with, so the scan continues back to the last
-    user turn that does. Returns ``""`` when no user turn has text.
+    user turn that does. The team-prompt block is a user-role message but not
+    the user's words, so it is skipped and never becomes the query. Returns
+    ``""`` when no user turn has text.
     """
     for msg in reversed(messages or []):
         if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        if is_team_prompt_message(msg):
             continue
         text = strip_message_time(_content_text(msg.get("content", "")))
         if text.strip():
@@ -83,28 +105,53 @@ def _extract_query_text(messages: List[Dict]) -> str:
     return ""
 
 
-def _text_only_messages(messages: List[Dict]) -> List[Dict]:
-    """Copy of ``messages`` with list content flattened to its text blocks.
+def _text_only_messages(messages: List[Dict]) -> Optional[List[Dict]]:
+    """The conversation as a v1 backend should receive it, or ``None`` to skip.
 
     v1 backends receive the conversation itself; image and PDF blocks would
-    otherwise send whole data URIs to them. The input is never mutated.
+    otherwise send whole data URIs to them, so list content is flattened to
+    its text blocks. A user turn left with no text (attachment-only, or only
+    the ``<message_time>`` tag) is dropped instead of being sent as
+    ``{"role": "user", "content": ""}``. When the latest user turn is such a
+    turn, the conversation ends at the last user turn that has text, so that
+    is the turn the backend answers; when no user turn has text, ``None`` is
+    returned and the caller skips the request. A conversation with no user
+    turn at all is passed through unchanged. The input is never mutated.
     """
-    return [
-        {**msg, "content": _content_text(msg.get("content"))}
-        if isinstance(msg, dict) and isinstance(msg.get("content"), list)
-        else msg
-        for msg in messages or []
+    messages = list(messages or [])
+    user_turns = [
+        i
+        for i, msg in enumerate(messages)
+        if isinstance(msg, dict) and msg.get("role") == "user" and not is_team_prompt_message(msg)
     ]
+    end = len(messages)
+    if user_turns and _is_textless_user_turn(messages[user_turns[-1]]):
+        textual = [i for i in user_turns if not _is_textless_user_turn(messages[i])]
+        if not textual:
+            return None
+        end = textual[-1] + 1
+    out: List[Dict] = []
+    for msg in messages[:end]:
+        if _is_textless_user_turn(msg):
+            continue
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            msg = {**msg, "content": _content_text(msg.get("content"))}
+        out.append(msg)
+    return out
 
 
 def _skipped_blank_query(sources: List[str]) -> RAGResponse:
-    """Log and return the empty response used when there is no text to search with."""
+    """Log and return the response used when there is no text to search with.
+
+    ``skipped`` marks it so the chat layer can leave it out instead of
+    rendering an empty "Retrieved context" block.
+    """
     logger.info(
         "[RAG] No query text to search with (no user message has text); "
         "skipping retrieval: sources=%s",
         sanitize_for_logging(", ".join(sources)),
     )
-    return RAGResponse(content="", metadata=None)
+    return RAGResponse(content="", metadata=None, skipped=True)
 
 
 def _describe_sources(
@@ -875,10 +922,13 @@ class UnifiedRAGService:
         that source's configured behaviour rather than an error.
         """
         if source_config.api_version != "v2":
+            v1_messages = _text_only_messages(messages)
+            if v1_messages is None:
+                return _skipped_blank_query(source_ids)
             return await client.query_rag(
                 username,
                 source_ids[0],
-                _text_only_messages(messages),
+                v1_messages,
                 data_sources=source_ids if len(source_ids) > 1 else None,
             )
 

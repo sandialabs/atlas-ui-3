@@ -16,6 +16,7 @@ import pytest
 from fastapi import HTTPException
 
 from atlas.domain.messages.message_time import MessageTimeAnnotator
+from atlas.domain.team_prompt import TeamPrompt
 from atlas.domain.unified_rag_service import UnifiedRAGService
 from atlas.modules.config.models import RAGSourceConfig, RAGSourcesConfig
 from atlas.modules.rag.atlas_rag_client import AtlasRAGClient
@@ -650,6 +651,112 @@ class TestUnifiedRAGServiceV2Routing:
         assert "base64" not in str(sent)
         # The caller's list is not mutated.
         assert isinstance(messages[1]["content"], list)
+
+    @pytest.mark.asyncio
+    async def test_team_prompt_block_never_becomes_the_query(self):
+        """On a first, attachment-only turn the scan must not stop at the team block.
+
+        The team prompt is a user-role message, so a plain role check would send
+        the team-authored text to the search backend as the user's query.
+        """
+        service = _service()
+        client = AsyncMock()
+        messages = [
+            {"role": "system", "content": "platform prompt"},
+            TeamPrompt(text="Answer in French.").message(),
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+            ]},
+        ]
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            result = await service.query_rag("alice@corp.com", "v2_rag:docs", messages)
+
+        client.query_v2.assert_not_awaited()
+        assert result.skipped is True
+
+    @pytest.mark.asyncio
+    async def test_non_block_content_is_not_stringified_into_the_query(self):
+        """Content that is neither a string nor a block list contributes nothing."""
+        service = _service()
+        client = AsyncMock()
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            result = await service.query_rag(
+                "alice@corp.com",
+                "v2_rag:docs",
+                [{"role": "user", "content": {
+                    "type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"},
+                }}],
+            )
+
+        client.query_v2.assert_not_awaited()
+        assert result.skipped is True
+
+    @pytest.mark.asyncio
+    async def test_v1_attachment_only_turn_ends_at_last_textual_user_turn(self):
+        """v1 never receives an empty user message for an attachment-only turn."""
+        service = _service()
+        client = AsyncMock()
+        client.query_rag.return_value = RAGResponse(content="v1", metadata=None)
+        tag_only = MessageTimeAnnotator("UTC", 5).annotate(
+            "", datetime(2026, 1, 5, tzinfo=timezone.utc),
+        )
+        messages = [
+            {"role": "user", "content": "what does the policy say?"},
+            {"role": "assistant", "content": "Attach it and I will look."},
+            {"role": "user", "content": [
+                {"type": "text", "text": tag_only},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+            ]},
+        ]
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            await service.query_rag("alice@corp.com", "v1_rag:docs", messages)
+
+        sent = client.query_rag.call_args[0][2]
+        assert sent == [{"role": "user", "content": "what does the policy say?"}]
+
+    @pytest.mark.asyncio
+    async def test_v1_drops_attachment_only_turns_earlier_in_the_conversation(self):
+        service = _service()
+        client = AsyncMock()
+        client.query_rag.return_value = RAGResponse(content="v1", metadata=None)
+        messages = [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+            ]},
+            {"role": "assistant", "content": "I see a chart."},
+            {"role": "user", "content": "what does the policy say?"},
+        ]
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            await service.query_rag("alice@corp.com", "v1_rag:docs", messages)
+
+        sent = client.query_rag.call_args[0][2]
+        assert sent == [
+            {"role": "assistant", "content": "I see a chart."},
+            {"role": "user", "content": "what does the policy say?"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_v1_skips_when_no_user_turn_has_text(self):
+        """With a team prompt and only an attachment, v1 is not called at all."""
+        service = _service()
+        client = AsyncMock()
+        messages = [
+            {"role": "system", "content": "platform prompt"},
+            TeamPrompt(text="Answer in French.").message(),
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+            ]},
+        ]
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            result = await service.query_rag("alice@corp.com", "v1_rag:docs", messages)
+
+        client.query_rag.assert_not_awaited()
+        assert result.skipped is True
 
     @pytest.mark.asyncio
     async def test_default_mode_is_configurable_per_source(self):

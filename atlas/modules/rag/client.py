@@ -166,3 +166,6 @@ class RAGResponse(BaseModel):
     metadata: Optional[RAGMetadata] = None
     is_completion: bool = False  # True if content is already LLM-interpreted (from /rag/completions)
     annotations: List[URLCitation] = Field(default_factory=list)
+    # True when retrieval was skipped (no query text to search with); the
+    # response carries no context and should not be rendered as such.
+    skipped: bool = False
