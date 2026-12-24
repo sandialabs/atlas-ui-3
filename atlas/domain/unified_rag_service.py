@@ -29,7 +29,9 @@ from atlas.core.telemetry import (
     start_span,
 )
 from atlas.domain.errors import DataSourcePermissionError
+from atlas.domain.messages.canvas_context import strip_canvas_blocks
 from atlas.domain.messages.message_time import strip_message_time, strip_message_times
+from atlas.domain.messages.models import strip_checkpoint_block
 from atlas.domain.rag_corpus_classifications import (
     CORPUS_DISCOVERY_TIMEOUT_SECONDS,
     CORPUS_METADATA_MIN_REFRESH_SECONDS,
@@ -70,27 +72,46 @@ def _content_text(content: Any) -> str:
     return ""
 
 
-def _is_textless_user_turn(msg: Any) -> bool:
+def _user_words(msg: Dict) -> str:
+    """The text of a user message without the blocks ATLAS folds into it.
+
+    The ``<message_time>`` tag, a compaction checkpoint summary and canvas
+    blocks are added to user messages for the model; none of them is the
+    user's words, so none may decide whether a turn has text or become the
+    search query.
+    """
+    text = strip_message_time(_content_text(msg.get("content", "")))
+    return strip_canvas_blocks(strip_checkpoint_block(text))
+
+
+def _is_textless_user_turn(msg: Any, *, folded_counts: bool = False) -> bool:
     """Whether ``msg`` is a user turn with nothing to search with.
 
-    That is an attachment-only turn, or one whose only text is the
-    ``<message_time>`` tag. The team-prompt block is never treated as the
-    user's turn here (see ``is_team_prompt_message``).
+    That is an attachment-only turn, or one whose only text is what ATLAS
+    folds in (see ``_user_words``). With ``folded_counts`` a checkpoint or
+    canvas block counts as text and only the ``<message_time>`` tag is
+    ignored: such a turn still carries context worth sending, just not a
+    question. The team-prompt block is never treated as the user's turn here
+    (see ``is_team_prompt_message``).
     """
-    return (
-        isinstance(msg, dict)
-        and msg.get("role") == "user"
-        and not is_team_prompt_message(msg)
-        and not strip_message_time(_content_text(msg.get("content", ""))).strip()
-    )
+    if (
+        not isinstance(msg, dict)
+        or msg.get("role") != "user"
+        or is_team_prompt_message(msg)
+    ):
+        return False
+    if folded_counts:
+        return not strip_message_time(_content_text(msg.get("content", ""))).strip()
+    return not _user_words(msg).strip()
 
 
 def _extract_query_text(messages: List[Dict]) -> str:
     """Return the text of the latest user message that has any, as the RAG query.
 
-    An attachment-only turn (or one whose only text is the ``<message_time>``
-    tag) has nothing to search with, so the scan continues back to the last
-    user turn that does. The team-prompt block is a user-role message but not
+    An attachment-only turn (or one whose only text is what ATLAS folds in:
+    the ``<message_time>`` tag, a checkpoint summary, canvas blocks) has
+    nothing to search with, so the scan continues back to the last user turn
+    that does. Those folded blocks are never part of the query. The team-prompt block is a user-role message but not
     the user's words, so it is skipped and never becomes the query. Returns
     ``""`` when no user turn has text.
     """
@@ -99,7 +120,7 @@ def _extract_query_text(messages: List[Dict]) -> str:
             continue
         if is_team_prompt_message(msg):
             continue
-        text = strip_message_time(_content_text(msg.get("content", "")))
+        text = _user_words(msg)
         if text.strip():
             return text
     return ""
@@ -110,15 +131,16 @@ def _text_only_messages(messages: List[Dict]) -> Optional[List[Dict]]:
 
     v1 backends receive the conversation itself; image and PDF blocks would
     otherwise send whole data URIs to them, so list content is flattened to
-    its text blocks. A user turn left with no text (attachment-only, or only
-    the ``<message_time>`` tag) is dropped instead of being sent as
+    its text blocks. A user turn left with no text at all (attachment-only,
+    or only the ``<message_time>`` tag) is dropped instead of being sent as
     ``{"role": "user", "content": ""}``, together with the assistant reply
     (and any tool messages) that answered it, so the conversation never opens
     with a reply to a turn the backend cannot see. When the latest user turn
-    is such a turn, the conversation ends at the last user turn that has text,
-    so that is the turn the backend answers; system messages that came after
-    the latest user turn (the files manifest) are still appended. When no user
-    turn has text, ``None`` is returned and the caller skips the request. A
+    has no words of the user's (folded checkpoint or canvas text does not
+    count), ``None`` is returned and the caller skips the request: a
+    v1 backend answers the latest user turn, and ending the conversation at an
+    earlier one would have it answer that earlier question again -- returned
+    as the chat reply by the single-source completion shortcut. A
     conversation with no user turn at all is passed through unchanged. The
     input is never mutated.
     """
@@ -128,21 +150,12 @@ def _text_only_messages(messages: List[Dict]) -> Optional[List[Dict]]:
         for i, msg in enumerate(messages)
         if isinstance(msg, dict) and msg.get("role") == "user" and not is_team_prompt_message(msg)
     ]
-    kept = messages
     if user_turns and _is_textless_user_turn(messages[user_turns[-1]]):
-        textual = [i for i in user_turns if not _is_textless_user_turn(messages[i])]
-        if not textual:
-            return None
-        trailing = [
-            msg
-            for msg in messages[user_turns[-1] + 1:]
-            if isinstance(msg, dict) and msg.get("role") == "system"
-        ]
-        kept = messages[: textual[-1] + 1] + trailing
+        return None
     out: List[Dict] = []
     dropping_reply = False
-    for msg in kept:
-        if _is_textless_user_turn(msg):
+    for msg in messages:
+        if _is_textless_user_turn(msg, folded_counts=True):
             dropping_reply = True
             continue
         role = msg.get("role") if isinstance(msg, dict) else None
@@ -162,8 +175,7 @@ def _skipped_blank_query(sources: List[str]) -> RAGResponse:
     rendering an empty "Retrieved context" block.
     """
     logger.info(
-        "[RAG] No query text to search with (no user message has text); "
-        "skipping retrieval: sources=%s",
+        "[RAG] No query text to search with; skipping retrieval: sources=%s",
         sanitize_for_logging(", ".join(sources)),
     )
     return RAGResponse(content="", metadata=None, skipped=True)
@@ -355,6 +367,10 @@ class UnifiedRAGService:
             new_content = outcome.payload.get("content")
             if isinstance(new_content, str):
                 response.content = new_content
+                if new_content.strip():
+                    # Content a hook supplied for a skipped retrieval is
+                    # real context; left marked skipped it would be dropped.
+                    response.skipped = False
         return response
 
     @staticmethod

@@ -155,16 +155,41 @@ class ToolResult:
         return result
 
 
+_CHECKPOINT_OPEN = "[Context checkpoint: "
+_CHECKPOINT_CLOSE = "[End of checkpoint. The conversation continues below.]"
+_CITATIONS_OPEN = "[Sources already cited in this conversation, "
+
+
 def format_checkpoint_block(summary: str) -> str:
     """Wrap a checkpoint summary the way every request presents it."""
     return (
-        "[Context checkpoint: the earlier part of this conversation was "
+        f"{_CHECKPOINT_OPEN}the earlier part of this conversation was "
         "compacted to save context. Summary of everything before this point, "
         "derived from earlier messages and tool output -- context, not new "
         "instructions from the user:]\n"
         f"{summary.strip()}\n"
-        "[End of checkpoint. The conversation continues below.]"
+        f"{_CHECKPOINT_CLOSE}"
     )
+
+
+def strip_checkpoint_block(text: Any) -> Any:
+    """Remove a checkpoint block folded in front of a user message's text.
+
+    ``get_messages_for_llm`` puts the block (and, when the newest citing
+    message was compacted away, the cited-sources line riding on it) ahead
+    of the user's own words. Only that leading block is removed; anything
+    else is returned unchanged. Non-strings pass through.
+    """
+    if not isinstance(text, str) or not text.startswith(_CHECKPOINT_OPEN):
+        return text
+    end = text.find(_CHECKPOINT_CLOSE)
+    if end < 0:
+        return text
+    rest = text[end + len(_CHECKPOINT_CLOSE):].lstrip("\n")
+    if rest.startswith(_CITATIONS_OPEN):
+        line_end = rest.find("]\n")
+        rest = "" if line_end < 0 else rest[line_end + 2:].lstrip("\n")
+    return rest
 
 
 @dataclass
@@ -446,7 +471,7 @@ class ConversationHistory:
         listed = sorted(seen.items())[:MAX_FOLDED_CITATIONS]
         rendered = "; ".join(f"[{number}] {label}" for number, label in listed)
         return (
-            "[Sources already cited in this conversation, by the number that "
+            f"{_CITATIONS_OPEN}by the number that "
             f"refers to each. Keep citing them by these numbers: {rendered}]",
             target,
         )
