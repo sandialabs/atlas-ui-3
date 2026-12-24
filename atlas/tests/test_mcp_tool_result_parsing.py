@@ -225,7 +225,60 @@ class TestMCPToolResultParsing:
         large_normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=large))
 
         assert small_normalized == {"results": {"answer": 42}, "meta_data": {"took_ms": 3}}
-        assert large_normalized == {"results": {"answer": 42}, "meta_data_truncated": True}
+        assert large_normalized["meta_data_truncated"] is True
+
+    def test_normalize_object_fallback_keeps_metadata_too_large_for_meta_data(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"answer": 42, "metadata": {"log": "x" * 5000}}
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized == {"results": payload, "meta_data_truncated": True}
+        assert "keeping it in the results" in caplog.text
+
+    def test_normalize_object_fallback_keeps_a_display_that_is_not_canvas_config(self):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"answer": 42, "display": "42 widgets"}
+
+        normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+        _, display_config, _ = manager._extract_v2_components(ContentOnlyResult([], structured_content=payload), "t")
+
+        assert normalized == {"results": payload}
+        assert display_config is None
+
+    def test_normalize_object_fallback_survives_a_reference_cycle(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"id": "r1"}
+        payload["self"] = payload
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert isinstance(normalized["results"], str)
+        assert "'id': 'r1'" in normalized["results"]
+        assert "results_truncated" not in normalized
+        assert "not JSON-serializable" in caplog.text
+        json.dumps(normalized)
+
+    def test_object_fallback_survives_non_string_keys(self):
+        from atlas.modules.mcp_tools.mcp_result_processor import _object_fallback_results
+
+        results, truncated = _object_fallback_results({"id": "r1", ("a", "b"): "x"})
+
+        assert truncated is False
+        assert isinstance(results, str)
+        assert "('a', 'b'): 'x'" in results
+
+    def test_object_fallback_truncates_an_unserializable_object_past_the_ceiling(self, monkeypatch):
+        from atlas.modules.mcp_tools import mcp_result_processor
+
+        monkeypatch.setattr(mcp_result_processor, "MAX_OBJECT_RESULT_CHARS", 100)
+        results, truncated = mcp_result_processor._object_fallback_results({("k",): "x" * 500})
+
+        assert truncated is True
+        assert "[truncated: result was" in results
+        assert len(results) < 200
 
     def test_normalize_object_fallback_truncates_past_the_ceiling(self, caplog, monkeypatch):
         from atlas.modules.mcp_tools import mcp_result_processor

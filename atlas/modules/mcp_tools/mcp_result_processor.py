@@ -7,7 +7,7 @@ inlined into the textual result to avoid prompt bloat.
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -68,18 +68,30 @@ MAX_OBJECT_RESULT_CHARS = 200_000
 _META_KEYS = ("meta_data", "meta-data", "metadata")
 
 
-def _object_fallback_results(structured: Dict[str, Any]) -> Any:
+def _object_fallback_results(structured: Dict[str, Any], meta_data_kept: bool = True) -> Tuple[Any, bool]:
     """The model-facing results for a structured dict without a ``results`` key.
 
-    Leaves out what reaches the user another way: ``returned_file_contents``
-    and the ``b64`` bytes of ``artifacts`` entries (canvas, via
-    _extract_v2_components), ``display`` (canvas config) and the metadata key
-    (``meta_data`` in the normalized result, or dropped by its size
-    heuristic). The rest is the tool's answer and is kept whole up to
-    MAX_OBJECT_RESULT_CHARS; past that it is cut, with a notice, to a string.
+    Returns ``(results, truncated)``. Leaves out what reaches the user another
+    way: ``returned_file_contents`` and the ``b64`` bytes of ``artifacts``
+    entries (canvas, via _extract_v2_components), a dict ``display`` (canvas
+    config) and the metadata key when ``meta_data_kept`` says its value is in
+    the normalized ``meta_data``. A metadata value that was too large to keep
+    there, or a non-dict ``display``, stays in the results. The rest is the
+    tool's answer and is kept whole up to MAX_OBJECT_RESULT_CHARS; past that
+    it is cut, with a notice, to a string.
     """
     meta_key = next((k for k in _META_KEYS if structured.get(k)), None)
-    prune_keys = {"returned_file_contents", "display", meta_key}
+    prune_keys = {"returned_file_contents"}
+    if isinstance(structured.get("display"), dict):
+        prune_keys.add("display")
+    if meta_key is not None:
+        if meta_data_kept:
+            prune_keys.add(meta_key)
+        else:
+            logger.warning(
+                "MCP tool result: %r was too large or unreadable for meta_data; keeping it in the results",
+                meta_key,
+            )
     pruned = {k: v for k, v in structured.items() if k not in prune_keys}
 
     if isinstance(pruned.get("artifacts"), list):
@@ -99,9 +111,18 @@ def _object_fallback_results(structured: Dict[str, Any]) -> Any:
         if stripped:
             logger.debug("MCP tool result: left b64 out of %d artifact entr%s", stripped, "y" if stripped == 1 else "ies")
 
-    serialized = json.dumps(pruned, ensure_ascii=False, default=str)
+    try:
+        serialized = json.dumps(pruned, ensure_ascii=False, default=str)
+        as_text = False
+    except (TypeError, ValueError, RecursionError) as err:
+        # Non-string keys or a reference cycle: the dict cannot be sent as
+        # JSON, so the model gets its text form instead.
+        logger.warning("MCP tool result object is not JSON-serializable (%s); sending its text form", err)
+        serialized = str(pruned)
+        as_text = True
+
     if len(serialized) <= MAX_OBJECT_RESULT_CHARS:
-        return pruned
+        return (serialized if as_text else pruned), False
     logger.warning(
         "MCP tool result object is %d characters, over the %d limit; truncating it for the model",
         len(serialized),
@@ -110,7 +131,7 @@ def _object_fallback_results(structured: Dict[str, Any]) -> Any:
     return (
         serialized[:MAX_OBJECT_RESULT_CHARS]
         + f"\n[truncated: result was {len(serialized)} characters, first {MAX_OBJECT_RESULT_CHARS} shown]"
-    )
+    ), True
 
 
 class ResultProcessorMixin:
@@ -212,8 +233,10 @@ class ResultProcessorMixin:
             # Phase 5 fallback: if no explicit results key, treat the structured
             # dict as the results, minus the payloads and fields handled elsewhere.
             if "results" not in normalized:
-                normalized["results"] = _object_fallback_results(structured)
-                if isinstance(normalized["results"], str):
+                normalized["results"], truncated = _object_fallback_results(
+                    structured, meta_data_kept="meta_data" in normalized
+                )
+                if truncated:
                     normalized["results_truncated"] = True
 
         if not normalized:
