@@ -896,7 +896,8 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
             can tell the user which data sources could not be queried.
 
         Raises:
-            DataSourcePermissionError: Every selected group was rejected.
+            DataSourcePermissionError: A group was rejected and no group
+                returned context (the others were skipped or failed).
         """
         # Group data sources by server
         server_groups: Dict[str, List[str]] = defaultdict(list)
@@ -969,9 +970,12 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
                 len(skipped),
             )
 
-        if denials and not successful and not skipped:
+        if denials and not successful:
             # Nothing survived -- surface the denial instead of degrading to a
-            # silent non-RAG answer.
+            # silent non-RAG answer. A skipped group (no query text) retrieved
+            # nothing, so it does not count as answered: otherwise the
+            # exclusion notice, which rides in the context block, would never
+            # reach the user.
             raise denials[0]
 
         exclusions = [str(denial) for denial in denials]

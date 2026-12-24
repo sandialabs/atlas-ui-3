@@ -719,10 +719,12 @@ class TestUnifiedRAGServiceV2Routing:
 
     @pytest.mark.asyncio
     async def test_v1_drops_attachment_only_turns_earlier_in_the_conversation(self):
+        """The reply to a dropped turn goes with it: v1 never opens on an assistant turn."""
         service = _service()
         client = AsyncMock()
         client.query_rag.return_value = RAGResponse(content="v1", metadata=None)
         messages = [
+            {"role": "system", "content": "platform prompt"},
             {"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
             ]},
@@ -735,9 +737,61 @@ class TestUnifiedRAGServiceV2Routing:
 
         sent = client.query_rag.call_args[0][2]
         assert sent == [
-            {"role": "assistant", "content": "I see a chart."},
+            {"role": "system", "content": "platform prompt"},
             {"role": "user", "content": "what does the policy say?"},
         ]
+
+    @pytest.mark.asyncio
+    async def test_v1_keeps_the_files_manifest_after_truncation(self):
+        """The files manifest appended after history survives truncation."""
+        service = _service()
+        client = AsyncMock()
+        client.query_rag.return_value = RAGResponse(content="v1", metadata=None)
+        manifest = {"role": "system", "content": "Available session files:\n- report.csv"}
+        messages = [
+            {"role": "user", "content": "what does the policy say?"},
+            {"role": "assistant", "content": "Attach it and I will look."},
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+            ]},
+            manifest,
+        ]
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            await service.query_rag("alice@corp.com", "v1_rag:docs", messages)
+
+        sent = client.query_rag.call_args[0][2]
+        assert sent == [
+            {"role": "user", "content": "what does the policy say?"},
+            manifest,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_response_hook_deny_keeps_the_skipped_flag(self):
+        """A RagResponse deny on a blank-query skip must stay marked skipped."""
+        from atlas.hooks import HookEvent
+
+        service = _service()
+        client = AsyncMock()
+        manager = MagicMock()
+        manager.has_hooks.side_effect = lambda event: event == HookEvent.RAG_RESPONSE
+        manager.run_event = AsyncMock(return_value=MagicMock(verdict="deny", modified=False))
+        messages = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+        ]}]
+
+        with patch.object(service, "_get_http_client", return_value=client), patch(
+            "atlas.domain.unified_rag_service.get_hook_manager", return_value=manager,
+        ):
+            single = await service.query_rag("alice@corp.com", "v2_rag:docs", messages)
+            batch = await service.query_rag_batch(
+                "alice@corp.com", ["v2_rag:docs", "v2_rag:policies"], messages,
+            )
+
+        manager.run_event.assert_awaited()
+        client.query_v2.assert_not_awaited()
+        assert single.skipped is True
+        assert batch.skipped is True
 
     @pytest.mark.asyncio
     async def test_v1_skips_when_no_user_turn_has_text(self):

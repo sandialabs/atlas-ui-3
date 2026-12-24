@@ -112,11 +112,15 @@ def _text_only_messages(messages: List[Dict]) -> Optional[List[Dict]]:
     otherwise send whole data URIs to them, so list content is flattened to
     its text blocks. A user turn left with no text (attachment-only, or only
     the ``<message_time>`` tag) is dropped instead of being sent as
-    ``{"role": "user", "content": ""}``. When the latest user turn is such a
-    turn, the conversation ends at the last user turn that has text, so that
-    is the turn the backend answers; when no user turn has text, ``None`` is
-    returned and the caller skips the request. A conversation with no user
-    turn at all is passed through unchanged. The input is never mutated.
+    ``{"role": "user", "content": ""}``, together with the assistant reply
+    (and any tool messages) that answered it, so the conversation never opens
+    with a reply to a turn the backend cannot see. When the latest user turn
+    is such a turn, the conversation ends at the last user turn that has text,
+    so that is the turn the backend answers; system messages that came after
+    the latest user turn (the files manifest) are still appended. When no user
+    turn has text, ``None`` is returned and the caller skips the request. A
+    conversation with no user turn at all is passed through unchanged. The
+    input is never mutated.
     """
     messages = list(messages or [])
     user_turns = [
@@ -124,16 +128,27 @@ def _text_only_messages(messages: List[Dict]) -> Optional[List[Dict]]:
         for i, msg in enumerate(messages)
         if isinstance(msg, dict) and msg.get("role") == "user" and not is_team_prompt_message(msg)
     ]
-    end = len(messages)
+    kept = messages
     if user_turns and _is_textless_user_turn(messages[user_turns[-1]]):
         textual = [i for i in user_turns if not _is_textless_user_turn(messages[i])]
         if not textual:
             return None
-        end = textual[-1] + 1
+        trailing = [
+            msg
+            for msg in messages[user_turns[-1] + 1:]
+            if isinstance(msg, dict) and msg.get("role") == "system"
+        ]
+        kept = messages[: textual[-1] + 1] + trailing
     out: List[Dict] = []
-    for msg in messages[:end]:
+    dropping_reply = False
+    for msg in kept:
         if _is_textless_user_turn(msg):
+            dropping_reply = True
             continue
+        role = msg.get("role") if isinstance(msg, dict) else None
+        if dropping_reply and role in ("assistant", "tool"):
+            continue
+        dropping_reply = False
         if isinstance(msg, dict) and isinstance(msg.get("content"), list):
             msg = {**msg, "content": _content_text(msg.get("content"))}
         out.append(msg)
@@ -333,7 +348,9 @@ class UnifiedRAGService:
             matcher_value=",".join(sources) if sources else None,
         )
         if outcome.verdict == "deny":
-            return RAGResponse(content="", metadata=None)
+            # Keep ``skipped``: a denied blank-query skip still searched
+            # nothing and must not be rendered as an empty context block.
+            return RAGResponse(content="", metadata=None, skipped=response.skipped)
         if outcome.modified:
             new_content = outcome.payload.get("content")
             if isinstance(new_content, str):

@@ -351,3 +351,75 @@ async def test_skipped_source_is_left_out_of_combined_context():
     )
 
     assert [response.content for _, response in successful] == ["good context"]
+
+
+@pytest.mark.asyncio
+async def test_denied_group_with_skipped_group_still_raises():
+    """A skipped group retrieved nothing, so it must not swallow the denial."""
+    caller = _make_caller()
+    service = _rag_service({
+        "denied:corpus": _denial("denied-corpus"),
+        "skipped:corpus": RAGResponse(content="", skipped=True),
+    })
+
+    with pytest.raises(DataSourcePermissionError, match="denied-corpus"):
+        await caller._query_all_rag_sources(
+            ["denied:corpus", "skipped:corpus"], service, "user@test.com",
+            [{"role": "user", "content": "q"}],
+        )
+
+
+async def _collect(stream):
+    return [chunk async for chunk in stream]
+
+
+@pytest.mark.asyncio
+async def test_streaming_skipped_retrieval_is_not_rendered_as_retrieved_context():
+    caller = _make_caller()
+    service = _rag_service({
+        "good:corpus": RAGResponse(content="good context"),
+        "skipped:corpus": RAGResponse(content="", skipped=True),
+    })
+    captured = []
+
+    async def fake_stream_plain(model_name, messages, **kwargs):
+        captured.append(messages)
+        yield "answer"
+
+    caller.stream_plain = fake_stream_plain
+
+    # Every source skipped: plain stream, no context block.
+    chunks = await _collect(caller.stream_with_rag(
+        "test-model", [{"role": "user", "content": "q"}], ["skipped:corpus"],
+        "user@test.com", rag_service=service,
+    ))
+    assert chunks == ["answer"]
+    rendered = " ".join(str(m["content"]) for m in captured[-1])
+    assert "Retrieved context" not in rendered
+    assert "Cite sources" not in rendered
+
+    # Mixed: only the source that searched is rendered.
+    await _collect(caller.stream_with_rag(
+        "test-model", [{"role": "user", "content": "q"}],
+        ["good:corpus", "skipped:corpus"], "user@test.com", rag_service=service,
+    ))
+    rendered = " ".join(str(m["content"]) for m in captured[-1])
+    assert "Retrieved context from 1 RAG sources" in rendered
+    assert "Context from skipped" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_streaming_denied_group_with_skipped_group_raises():
+    caller = _make_caller()
+    service = _rag_service({
+        "denied:corpus": _denial("denied-corpus"),
+        "skipped:corpus": RAGResponse(content="", skipped=True),
+    })
+    caller.stream_plain = MagicMock()
+
+    with pytest.raises(DataSourcePermissionError, match="denied-corpus"):
+        await _collect(caller.stream_with_rag(
+            "test-model", [{"role": "user", "content": "q"}],
+            ["denied:corpus", "skipped:corpus"], "user@test.com", rag_service=service,
+        ))
+    caller.stream_plain.assert_not_called()
