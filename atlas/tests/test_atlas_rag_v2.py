@@ -9,11 +9,13 @@ request body (what leaves the process), the response parsing, and the routing
 decision that sends a source to v1 or v2.
 """
 
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 
+from atlas.domain.messages.message_time import MessageTimeAnnotator
 from atlas.domain.unified_rag_service import UnifiedRAGService
 from atlas.modules.config.models import RAGSourceConfig, RAGSourcesConfig
 from atlas.modules.rag.atlas_rag_client import AtlasRAGClient
@@ -530,6 +532,34 @@ class TestUnifiedRAGServiceV2Routing:
         assert kwargs["query"] == "last question"
         # No mode given -> the source's configured default.
         assert kwargs["mode"] == "synthesized"
+
+    @pytest.mark.asyncio
+    async def test_v2_query_from_multimodal_user_message_is_its_text_only(self):
+        """A vision/PDF turn carries content blocks; only the text is the query.
+
+        ``MessageBuilder`` turns the last user message into a block list when an
+        image or PDF is attached. Stringifying that list sent the Python repr,
+        base64 file data included, to the search backend.
+        """
+        service = _service()
+        client = AsyncMock()
+        client.query_v2.return_value = RAGResponse(content="v2", metadata=None)
+        tagged = MessageTimeAnnotator("UTC", 5).annotate(
+            "what does the policy say?", datetime(2026, 1, 5, tzinfo=timezone.utc),
+        )
+
+        with patch.object(service, "_get_http_client", return_value=client):
+            await service.query_rag(
+                "alice@corp.com",
+                "v2_rag:docs",
+                [{"role": "user", "content": [
+                    {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0x"}},
+                    {"type": "text", "text": tagged},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo"}},
+                ]}],
+            )
+
+        assert client.query_v2.call_args[1]["query"] == "what does the policy say?"
 
     @pytest.mark.asyncio
     async def test_default_mode_is_configurable_per_source(self):

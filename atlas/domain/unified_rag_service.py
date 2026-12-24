@@ -46,10 +46,22 @@ logger = logging.getLogger(__name__)
 
 
 def _extract_query_text(messages: List[Dict]) -> str:
-    """Return the last user message content used as the RAG query."""
+    """Return the last user message content used as the RAG query.
+
+    A user message with an attached image or PDF carries a list of content
+    blocks (``MessageBuilder`` builds it for vision/PDF models). Only its text
+    blocks are the question; the file blocks hold base64 data that must not
+    become part of the search query.
+    """
     for msg in reversed(messages or []):
         if msg.get("role") == "user":
             content = msg.get("content", "")
+            if isinstance(content, list):
+                content = "\n".join(
+                    block.get("text") or ""
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
             return strip_message_time(content) if isinstance(content, str) else str(content)
     return ""
 
@@ -1276,15 +1288,9 @@ class UnifiedRAGService:
             if not self.rag_mcp_service:
                 raise ValueError("RAGMCPService not configured for MCP RAG queries")
 
-            query = ""
-            for msg in reversed(messages):
-                if msg.get("role") == "user":
-                    query = msg.get("content", "")
-                    break
-
             mcp_response = await self.rag_mcp_service.synthesize(
                 username=username,
-                query=query,
+                query=self._resolve_query(messages, query),
                 sources=qualified_data_sources,
             )
 
