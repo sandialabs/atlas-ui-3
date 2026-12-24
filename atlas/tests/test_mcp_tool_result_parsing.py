@@ -237,6 +237,31 @@ class TestMCPToolResultParsing:
         assert normalized == {"results": payload, "meta_data_truncated": True}
         assert "keeping it in the results" in caplog.text
 
+    def test_normalize_object_fallback_drops_oversized_metadata_when_the_answer_then_fits(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"metadata": {"log": "x" * 250_000}, "answer": 42}
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized["meta_data_truncated"] is True
+        assert "results_truncated" not in normalized
+        assert normalized["results"]["answer"] == 42
+        assert normalized["results"]["metadata"].startswith("[omitted: too large")
+        assert "leaving it out" in caplog.text
+
+    def test_object_fallback_moves_oversized_metadata_last_when_the_answer_alone_is_too_large(self, monkeypatch):
+        from atlas.modules.mcp_tools import mcp_result_processor
+
+        monkeypatch.setattr(mcp_result_processor, "MAX_OBJECT_RESULT_CHARS", 1000)
+        payload = {"metadata": {"log": "m" * 5000}, "answer": "a" * 1500}
+
+        results, truncated = mcp_result_processor._object_fallback_results(payload, meta_data_kept=False)
+
+        assert truncated is True
+        assert results.startswith('{"answer": "aaa')
+        assert "m" * 10 not in results
+
     def test_normalize_object_fallback_keeps_a_display_that_is_not_canvas_config(self):
         manager = MCPToolManager.__new__(MCPToolManager)
         payload = {"answer": 42, "display": "42 widgets"}
@@ -269,6 +294,33 @@ class TestMCPToolResultParsing:
         assert truncated is False
         assert isinstance(results, str)
         assert "('a', 'b'): 'x'" in results
+
+    def test_normalize_object_fallback_survives_deep_nesting(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        nested: dict = {}
+        payload = {"id": "r1", "tree": nested}
+        for _ in range(100_000):
+            nested["child"] = {}
+            nested = nested["child"]
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized["results"] == "<unserializable tool result: dict>"
+        assert "sending a placeholder" in caplog.text
+
+    def test_object_fallback_survives_a_value_whose_repr_raises(self, caplog):
+        from atlas.modules.mcp_tools.mcp_result_processor import _object_fallback_results
+
+        class Hostile:
+            def __repr__(self):
+                raise RuntimeError("no repr")
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            results, truncated = _object_fallback_results({"id": "r1", "handle": Hostile()})
+
+        assert (results, truncated) == ("<unserializable tool result: dict>", False)
+        assert "sending a placeholder" in caplog.text
 
     def test_object_fallback_truncates_an_unserializable_object_past_the_ceiling(self, monkeypatch):
         from atlas.modules.mcp_tools import mcp_result_processor

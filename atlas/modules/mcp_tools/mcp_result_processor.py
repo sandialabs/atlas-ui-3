@@ -1,8 +1,10 @@
 """Tool-result normalization and artifact extraction for MCPToolManager.
 
 Turns a FastMCP CallToolResult (or dict) into our result contract and pulls
-out v2 artifacts / display config / image content. No base64 payloads are
-inlined into the textual result to avoid prompt bloat.
+out v2 artifacts / display config / image content. Base64 in the known
+payload fields (``returned_file_contents``, ``artifacts[].b64``, image
+content blocks) is left out of the textual result to avoid prompt bloat;
+base64 under other keys of a tool's own object is not detected.
 """
 import json
 import logging
@@ -76,9 +78,11 @@ def _object_fallback_results(structured: Dict[str, Any], meta_data_kept: bool = 
     entries (canvas, via _extract_v2_components), a dict ``display`` (canvas
     config) and the metadata key when ``meta_data_kept`` says its value is in
     the normalized ``meta_data``. A metadata value that was too large to keep
-    there, or a non-dict ``display``, stays in the results. The rest is the
-    tool's answer and is kept whole up to MAX_OBJECT_RESULT_CHARS; past that
-    it is cut, with a notice, to a string.
+    there, or a non-dict ``display``, stays in the results; if that metadata
+    pushes the object over MAX_OBJECT_RESULT_CHARS it is replaced by a notice
+    when the rest then fits, and otherwise moved last so the answer is cut
+    after it. The rest is the tool's answer and is kept whole up to
+    MAX_OBJECT_RESULT_CHARS; past that it is cut, with a notice, to a string.
     """
     meta_key = next((k for k in _META_KEYS if structured.get(k)), None)
     prune_keys = {"returned_file_contents"}
@@ -111,15 +115,19 @@ def _object_fallback_results(structured: Dict[str, Any], meta_data_kept: bool = 
         if stripped:
             logger.debug("MCP tool result: left b64 out of %d artifact entr%s", stripped, "y" if stripped == 1 else "ies")
 
-    try:
-        serialized = json.dumps(pruned, ensure_ascii=False, default=str)
-        as_text = False
-    except (TypeError, ValueError, RecursionError) as err:
-        # Non-string keys or a reference cycle: the dict cannot be sent as
-        # JSON, so the model gets its text form instead.
-        logger.warning("MCP tool result object is not JSON-serializable (%s); sending its text form", err)
-        serialized = str(pruned)
-        as_text = True
+    serialized, as_text = _serialize_for_model(pruned)
+    if len(serialized) > MAX_OBJECT_RESULT_CHARS and meta_key is not None and meta_key in pruned:
+        # The metadata kept above would eat the truncation budget ahead of
+        # the tool's answer. Drop it with a notice when the rest then fits;
+        # otherwise move it last so the answer is cut after it, not before.
+        rest = {k: v for k, v in pruned.items() if k != meta_key}
+        rest[meta_key] = f"[omitted: too large to include within the {MAX_OBJECT_RESULT_CHARS}-character result limit]"
+        if len(_serialize_for_model(rest)[0]) <= MAX_OBJECT_RESULT_CHARS:
+            logger.warning("MCP tool result: %r would push the object over the limit; leaving it out", meta_key)
+        else:
+            rest[meta_key] = pruned[meta_key]
+        pruned = rest
+        serialized, as_text = _serialize_for_model(pruned)
 
     if len(serialized) <= MAX_OBJECT_RESULT_CHARS:
         return (serialized if as_text else pruned), False
@@ -132,6 +140,25 @@ def _object_fallback_results(structured: Dict[str, Any], meta_data_kept: bool = 
         serialized[:MAX_OBJECT_RESULT_CHARS]
         + f"\n[truncated: result was {len(serialized)} characters, first {MAX_OBJECT_RESULT_CHARS} shown]"
     ), True
+
+
+def _serialize_for_model(obj: Any) -> Tuple[str, bool]:
+    """``(text, as_text)`` for the size check; never raises.
+
+    ``as_text`` is True when ``obj`` could not be sent as JSON (non-string
+    keys, a reference cycle, deep nesting, a value whose ``__str__`` raises)
+    and the model gets its ``str()`` form, or a fixed placeholder if that
+    fails too.
+    """
+    try:
+        return json.dumps(obj, ensure_ascii=False, default=str), False
+    except Exception as err:
+        logger.warning("MCP tool result object is not JSON-serializable (%s); sending its text form", type(err).__name__)
+    try:
+        return str(obj), True
+    except Exception as err:
+        logger.warning("MCP tool result object has no usable text form (%s); sending a placeholder", type(err).__name__)
+        return f"<unserializable tool result: {type(obj).__name__}>", True
 
 
 class ResultProcessorMixin:
@@ -149,7 +176,10 @@ class ResultProcessorMixin:
         }
 
         Notes:
-        - We never inline base64 file contents here to avoid prompt bloat.
+        - Base64 in ``returned_file_contents`` and ``artifacts[].b64`` is
+          left out of the results to avoid prompt bloat. Base64 under other
+          keys of a tool's own object is passed through (up to
+          MAX_OBJECT_RESULT_CHARS) and is not detected.
         - Handles legacy key forms (result, meta-data, metadata).
         - Falls back to the text blocks, with other blocks named but not
           included, if structured extraction fails.
