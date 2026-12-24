@@ -158,21 +158,20 @@ class ResultProcessorMixin:
 
             # Phase 5 fallback: if no explicit results key, treat *entire* structured dict (minus large/base64 fields) as results
             if "results" not in normalized:
-                # Prune potentially huge / sensitive keys before fallback
+                # Leave out the base64 payloads (file contents, artifact
+                # bytes): they reach the canvas through _extract_v2_components
+                # and would only bloat the prompt. Everything else is the
+                # tool's answer and is kept whole, however large -- a plain
+                # text result is not capped either, and replacing a big
+                # object with its key names left the model with no data.
                 prune_keys = {"returned_file_contents"}
                 pruned = {k: v for k, v in structured.items() if k not in prune_keys}
-                try:
-                    serialized = json.dumps(pruned)
-                    if len(serialized) <= 8000:  # size guard
-                        normalized["results"] = pruned
-                    else:
-                        normalized["results_summary"] = {
-                            "keys": list(pruned.keys()),
-                            "omitted_due_to_size": len(serialized)
-                        }
-                except Exception:  # pragma: no cover
-                    # Fallback to string repr if serialization fails
-                    normalized.setdefault("results", str(pruned))
+                if isinstance(pruned.get("artifacts"), list):
+                    pruned["artifacts"] = [
+                        {k: v for k, v in art.items() if k != "b64"} if isinstance(art, dict) else art
+                        for art in pruned["artifacts"]
+                    ]
+                normalized["results"] = pruned
 
         if not normalized:
             normalized = {"results": _describe_without_payloads(raw_result)}

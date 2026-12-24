@@ -172,6 +172,40 @@ class TestMCPToolResultParsing:
 
         assert normalized == {"results": expected}
 
+    @pytest.mark.parametrize("via", ["data", "structured_content", "content_text"])
+    def test_normalize_keeps_a_large_object_result_without_a_results_key(self, via):
+        """A tool returning a big dict (the default for a FastMCP ``-> dict``
+        tool, and for any server that does not use the ``results`` key) must
+        reach the model whole, not as a list of its key names."""
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"id": "r1", "title": "Quarterly report", "body": "x" * 9000}
+        if via == "data":
+            raw_result = ContentOnlyResult([TextBlock(json.dumps(payload))], data=payload)
+        elif via == "structured_content":
+            raw_result = ContentOnlyResult([TextBlock(json.dumps(payload))], structured_content=payload)
+        else:
+            raw_result = ContentOnlyResult([TextBlock(json.dumps(payload))])
+
+        normalized = manager._normalize_mcp_tool_result(raw_result)
+
+        assert normalized == {"results": payload}
+
+    def test_normalize_object_fallback_leaves_out_artifact_bytes(self):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {
+            "summary": "rendered",
+            "artifacts": [{"name": "plot.png", "b64": IMAGE_DATA, "mime": "image/png"}],
+        }
+
+        normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+        artifacts, _, _ = manager._extract_v2_components(ContentOnlyResult([], structured_content=payload), "plots")
+
+        assert IMAGE_DATA not in json.dumps(normalized)
+        assert normalized == {
+            "results": {"summary": "rendered", "artifacts": [{"name": "plot.png", "mime": "image/png"}]}
+        }
+        assert [artifact["b64"] for artifact in artifacts] == [IMAGE_DATA]
+
     def test_normalize_describes_an_unextractable_result_without_its_image_data(self):
         manager = MCPToolManager.__new__(MCPToolManager)
         raw_result = ContentOnlyResult([TextBlock("see the plot"), ImageBlock()], structured_content=[1])
