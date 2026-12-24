@@ -60,6 +60,59 @@ def _describe_without_payloads(raw_result: Any) -> str:
     return "\n".join(parts) or f"<{type(raw_result).__name__} result with no readable content>"
 
 
+# Ceiling for a structured result that has no ``results`` key and is sent
+# to the model whole. Generous on purpose: it only stops a pathological
+# object from swamping the model request.
+MAX_OBJECT_RESULT_CHARS = 200_000
+
+_META_KEYS = ("meta_data", "meta-data", "metadata")
+
+
+def _object_fallback_results(structured: Dict[str, Any]) -> Any:
+    """The model-facing results for a structured dict without a ``results`` key.
+
+    Leaves out what reaches the user another way: ``returned_file_contents``
+    and the ``b64`` bytes of ``artifacts`` entries (canvas, via
+    _extract_v2_components), ``display`` (canvas config) and the metadata key
+    (``meta_data`` in the normalized result, or dropped by its size
+    heuristic). The rest is the tool's answer and is kept whole up to
+    MAX_OBJECT_RESULT_CHARS; past that it is cut, with a notice, to a string.
+    """
+    meta_key = next((k for k in _META_KEYS if structured.get(k)), None)
+    prune_keys = {"returned_file_contents", "display", meta_key}
+    pruned = {k: v for k, v in structured.items() if k not in prune_keys}
+
+    if isinstance(pruned.get("artifacts"), list):
+        stripped = 0
+        kept_artifacts = []
+        for art in pruned["artifacts"]:
+            if isinstance(art, dict) and "b64" in art:
+                stripped += 1
+                if not (art.get("name") and art.get("b64")):
+                    logger.warning(
+                        "MCP tool result: artifact entry without a name or data; its b64 is left out of the "
+                        "model input and it is not shown on the canvas"
+                    )
+                art = {k: v for k, v in art.items() if k != "b64"}
+            kept_artifacts.append(art)
+        pruned["artifacts"] = kept_artifacts
+        if stripped:
+            logger.debug("MCP tool result: left b64 out of %d artifact entr%s", stripped, "y" if stripped == 1 else "ies")
+
+    serialized = json.dumps(pruned, ensure_ascii=False, default=str)
+    if len(serialized) <= MAX_OBJECT_RESULT_CHARS:
+        return pruned
+    logger.warning(
+        "MCP tool result object is %d characters, over the %d limit; truncating it for the model",
+        len(serialized),
+        MAX_OBJECT_RESULT_CHARS,
+    )
+    return (
+        serialized[:MAX_OBJECT_RESULT_CHARS]
+        + f"\n[truncated: result was {len(serialized)} characters, first {MAX_OBJECT_RESULT_CHARS} shown]"
+    )
+
+
 class ResultProcessorMixin:
     """Normalize MCP tool results and extract v2 artifact components."""
 
@@ -156,22 +209,12 @@ class ResultProcessorMixin:
                     len(returned_file_contents) if isinstance(returned_file_contents, (list, tuple)) else 1
                 )
 
-            # Phase 5 fallback: if no explicit results key, treat *entire* structured dict (minus large/base64 fields) as results
+            # Phase 5 fallback: if no explicit results key, treat the structured
+            # dict as the results, minus the payloads and fields handled elsewhere.
             if "results" not in normalized:
-                # Leave out the base64 payloads (file contents, artifact
-                # bytes): they reach the canvas through _extract_v2_components
-                # and would only bloat the prompt. Everything else is the
-                # tool's answer and is kept whole, however large -- a plain
-                # text result is not capped either, and replacing a big
-                # object with its key names left the model with no data.
-                prune_keys = {"returned_file_contents"}
-                pruned = {k: v for k, v in structured.items() if k not in prune_keys}
-                if isinstance(pruned.get("artifacts"), list):
-                    pruned["artifacts"] = [
-                        {k: v for k, v in art.items() if k != "b64"} if isinstance(art, dict) else art
-                        for art in pruned["artifacts"]
-                    ]
-                normalized["results"] = pruned
+                normalized["results"] = _object_fallback_results(structured)
+                if isinstance(normalized["results"], str):
+                    normalized["results_truncated"] = True
 
         if not normalized:
             normalized = {"results": _describe_without_payloads(raw_result)}

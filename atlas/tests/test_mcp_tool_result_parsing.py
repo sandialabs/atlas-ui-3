@@ -206,6 +206,57 @@ class TestMCPToolResultParsing:
         }
         assert [artifact["b64"] for artifact in artifacts] == [IMAGE_DATA]
 
+    def test_normalize_object_fallback_leaves_out_bytes_of_an_unnamed_artifact(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"summary": "rendered", "artifacts": [{"b64": IMAGE_DATA, "mime": "image/png"}]}
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized == {"results": {"summary": "rendered", "artifacts": [{"mime": "image/png"}]}}
+        assert "without a name" in caplog.text
+
+    def test_normalize_object_fallback_does_not_copy_metadata_or_display_into_results(self):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        small = {"answer": 42, "meta_data": {"took_ms": 3}, "display": {"open_canvas": False}}
+        large = {"answer": 42, "meta_data": {"log": "x" * 5000}}
+
+        small_normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=small))
+        large_normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=large))
+
+        assert small_normalized == {"results": {"answer": 42}, "meta_data": {"took_ms": 3}}
+        assert large_normalized == {"results": {"answer": 42}, "meta_data_truncated": True}
+
+    def test_normalize_object_fallback_truncates_past_the_ceiling(self, caplog, monkeypatch):
+        from atlas.modules.mcp_tools import mcp_result_processor
+
+        monkeypatch.setattr(mcp_result_processor, "MAX_OBJECT_RESULT_CHARS", 1000)
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"id": "r1", "body": "x" * 5000}
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized["results_truncated"] is True
+        assert normalized["results"].startswith(json.dumps(payload)[:1000])
+        assert "[truncated: result was" in normalized["results"]
+        assert len(normalized["results"]) < 1200
+        assert "over the 1000 limit" in caplog.text
+
+    def test_normalize_object_fallback_handles_a_value_that_is_not_json_serializable(self):
+        class Opaque:
+            def __str__(self):
+                return "opaque-value"
+
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"id": "r1", "handle": Opaque()}
+
+        normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized["results"]["id"] == "r1"
+        # The tool message is built with default=str, as in mcp_execution.
+        assert '"handle": "opaque-value"' in json.dumps(normalized, ensure_ascii=False, default=str)
+
     def test_normalize_describes_an_unextractable_result_without_its_image_data(self):
         manager = MCPToolManager.__new__(MCPToolManager)
         raw_result = ContentOnlyResult([TextBlock("see the plot"), ImageBlock()], structured_content=[1])
