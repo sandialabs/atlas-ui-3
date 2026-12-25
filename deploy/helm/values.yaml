@@ -669,6 +669,11 @@ env:
   # PROMPT_LIBRARY_MEMBERSHIP_CACHE_SECONDS: "30"
   # PROMPT_LIBRARY_MAX_PROMPTS_PER_OWNER: "1000"
   # PROMPT_LIBRARY_MAX_VERSIONS_PER_PROMPT: "1000"
+  # Built-in memory, per user and compliance level (stored in the chat-history
+  # database; users opt in with the "Use memory" switch). See docs/admin/memory.md.
+  FEATURE_MEMORY_ENABLED: "false"
+  # MEMORY_READ_ONLY: "false"
+  # MEMORY_MAX_PER_PARTITION: "5000"
   FEATURE_SPLASH_SCREEN_ENABLED: "false"
   # SPLASH_CONFIG_FILE: "splash-config.json"
   # SPLASH_SCREEN_FILE: "splash-screen.md"

@@ -92,6 +92,16 @@ export function useSelections(user) {
   // RAG toggle: persistent boolean for enabling/disabling RAG
   const [ragEnabled, setRagEnabled] = usePersistentState('chatui-rag-enabled', false)
 
+  // Built-in memory switch: off until the user turns it on in this browser.
+  // Anything other than an explicit true counts as off. Remembered per user,
+  // like the compliance filter, so on a shared browser one user's opt-in never
+  // carries into the next user's session; in memory only until the user is known.
+  const [useMemoryRaw, setUseMemory] = usePersistentState(
+    isKnownUser(user) ? userStorageKey('chatui-use-memory', user) : null,
+    false
+  )
+  const useMemory = useMemoryRaw === true
+
   // New state: activePromptKey stores which prompt is currently active (null = use default)
   const [activePromptKey, setActivePromptKey] = usePersistentState('chatui-active-prompt', null)
 
@@ -300,6 +310,8 @@ export function useSelections(user) {
     clearToolsAndPrompts,
     complianceLevelFilter,
     setComplianceLevelFilter,
+    useMemory,
+    setUseMemory,
     ragEnabled,
     setRagEnabled,
     toggleRagEnabled

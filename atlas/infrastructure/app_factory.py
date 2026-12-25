@@ -157,6 +157,7 @@ class AppFactory:
         self.workspace_repository = None
         self.user_settings_repository = None
         self.prompt_library_service = None
+        self.memory_service = None
         self._init_persistent_storage()
 
         logger.info("AppFactory initialized")
@@ -209,6 +210,15 @@ class AppFactory:
                 self.conversation_repository = ConversationRepository(session_factory)
                 self.user_prompt_repository = UserPromptRepository(session_factory)
                 self._init_prompt_library(PromptLibraryRepository(session_factory))
+                # Built-in memory shares the chat-history database; the service
+                # confines every operation to one (user, classification) partition.
+                if app_settings.memory_effective:
+                    from atlas.modules.memory.memory_service import MemoryService
+
+                    self.memory_service = MemoryService(
+                        session_factory,
+                        max_per_partition=app_settings.memory_max_per_partition,
+                    )
             self.startup_outcomes["chat_history"] = "ok" if history_on else "disabled"
             self.startup_outcomes["user_data"] = "ok" if user_data_on else "disabled"
             logger.info(
@@ -222,6 +232,7 @@ class AppFactory:
             self.workspace_repository = None
             self.user_settings_repository = None
             self.prompt_library_service = None
+            self.memory_service = None
             self.startup_outcomes["chat_history"] = "failed" if history_on else "disabled"
             self.startup_outcomes["user_data"] = "failed" if user_data_on else "disabled"
             for key, on in (("chat_history", history_on), ("user_data", user_data_on)):

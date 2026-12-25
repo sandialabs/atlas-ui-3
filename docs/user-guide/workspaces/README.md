@@ -33,7 +33,8 @@ Separately from named workspaces, ATLAS remembers your **current** working
 context on your account: the active workspace, the selected tools, prompts
 and data sources, the RAG toggle, the active prompt, the model, agent
 mode, (where security levels are offered) the security-level filter,
-where your conversations are saved, and whether tools are auto-approved.
+where your conversations are saved, whether tools are auto-approved, and
+(where offered) whether memory is on.
 Choose a workspace and tools on one computer, sign in on another, and
 the same context is there (as long as the same tools and sources are
 available to you there). Change it on the second computer, reload the first,
