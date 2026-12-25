@@ -1826,8 +1826,11 @@ describe('ToolsPanel - catalogue refresh after an in-page auth change', () => {
     authHookState.removeToken = null
   })
 
-  const setup = ({ authenticated = false } = {}) => {
+  const setup = ({ authenticated = false, selectedTools = new Set(), removeTools = vi.fn(), oauthResult = null } = {}) => {
     sessionStorage.clear()
+    if (oauthResult) {
+      sessionStorage.setItem('mcpOAuthResult', JSON.stringify(oauthResult))
+    }
     refreshConfig = vi.fn(() => Promise.resolve({}))
     authHookState.getServerAuth = vi.fn(() => ({
       auth_type: 'bearer',
@@ -1835,13 +1838,13 @@ describe('ToolsPanel - catalogue refresh after an in-page auth change', () => {
       is_expired: false
     }))
     useChat.mockReturnValue({
-      selectedTools: new Set(),
+      selectedTools,
       selectedPrompts: new Set(),
       toggleTool: vi.fn(),
       togglePrompt: vi.fn(),
       addTools: vi.fn(),
       addPrompts: vi.fn(),
-      removeTools: vi.fn(),
+      removeTools,
       removePrompts: vi.fn(),
       clearToolsAndPrompts: vi.fn(),
       complianceLevelFilter: 'all',
@@ -1896,6 +1899,31 @@ describe('ToolsPanel - catalogue refresh after an in-page auth change', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /click to disconnect/i }))
     fireEvent.click(screen.getByRole('button', { name: /^disconnect$/i }))
+
+    await waitFor(() => expect(refreshConfig).toHaveBeenCalled())
+  })
+
+  it('clears saved selections for the disconnected server on explicit disconnect', async () => {
+    authHookState.removeToken = vi.fn(() => Promise.resolve(true))
+    const removeTools = vi.fn()
+    setup({
+      authenticated: true,
+      selectedTools: new Set(['token-mcp_search', 'other_ping']),
+      removeTools,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: /click to disconnect/i }))
+    fireEvent.click(screen.getByRole('button', { name: /^disconnect$/i }))
+
+    await waitFor(() => expect(refreshConfig).toHaveBeenCalled())
+    expect(removeTools).toHaveBeenCalledWith(['token-mcp_search'])
+  })
+
+  it('refreshes the catalogue when returning from a successful OAuth callback', async () => {
+    setup({
+      authenticated: true,
+      oauthResult: { server: 'token-mcp', connected: true },
+    })
 
     await waitFor(() => expect(refreshConfig).toHaveBeenCalled())
   })

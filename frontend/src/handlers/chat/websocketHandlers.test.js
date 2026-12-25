@@ -517,3 +517,23 @@ describe('createWebSocketHandler – a stopped tool call', () => {
     expect(mapped(deps).status).toBe('failed')
   })
 })
+
+describe('createWebSocketHandler – warning frame', () => {
+  it('adds a system warning message when a warning frame arrives', () => {
+    const deps = makeDeps()
+    const handler = createWebSocketHandler(deps)
+
+    handler({
+      type: 'warning',
+      message: 'Some selected tools were unavailable for this turn: oauth_svc_search.',
+    })
+
+    expect(deps.addMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        role: 'system',
+        type: 'warning',
+        content: 'Warning: Some selected tools were unavailable for this turn: oauth_svc_search.',
+      })
+    )
+  })
+})

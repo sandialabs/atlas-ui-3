@@ -636,7 +636,9 @@ class TestPartialDropIsAnnounced:
 
         publisher = AsyncMock()
         tool_manager = MagicMock()
-        tool_manager.get_tools_schema = MagicMock(return_value=[{"type": "function"}])
+        tool_manager.get_tools_schema = MagicMock(return_value=[
+            {"type": "function", "function": {"name": "search"}}
+        ])
         runner = ToolsModeRunner(
             llm=PartialDropLLM(), tool_manager=tool_manager,
             event_publisher=publisher, config_manager=None,

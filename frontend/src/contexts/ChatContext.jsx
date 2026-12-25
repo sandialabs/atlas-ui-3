@@ -35,6 +35,7 @@ import { canvasDocumentEntries } from '../utils/canvasHistory'
 import { isTerminalRun, liveInvocationCount, reconcileExecution } from '../utils/executionState'
 import { buildPromptInfoByKey, resolvePromptInfo, buildExportConversation, buildPersistedMessage, isReplayPlaceholder, formatToolCallForText, openBlobInNewTab } from '../utils/chatExport'
 import { findServerConfigForMcpKey } from '../utils/mcpKeys'
+import { findStaleSelectedTools } from '../utils/toolSelectionValidation'
 import { userMessageSliceIndex } from '../utils/userMessageOrdinal'
 import { classificationOf, classificationRefusal } from '../utils/conversationClassification'
 import { resolveTurnDataSources } from '../utils/ragSources'
@@ -1431,6 +1432,7 @@ export const ChatProvider = ({ children }) => {
 
 	// Validate persisted data sources against current config and remove stale ones
 	useEffect(() => {
+		if (config.appliedInBackground) return
 		if (!config.ragServers || config.ragServers.length === 0) return
 
 		// Build set of valid data source IDs from current config
@@ -1456,22 +1458,16 @@ export const ChatProvider = ({ children }) => {
 	// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [config.ragServers])
 
-	// Validate persisted tool selections against current config and remove stale ones
+	// Validate persisted tool selections against current config and remove stale
+	// ones. Skipped for background polls (here and for sources and prompts): the
+	// user did nothing, and an outage must not clear what they picked.
 	useEffect(() => {
+		if (config.appliedInBackground) return
 		if (!config.tools || config.tools.length === 0) return
 
-		// Build set of valid tool keys from current config
-		const validToolKeys = new Set(
-			config.tools.flatMap(server =>
-				server.tools.map(tool => `${server.server}_${tool}`)
-			)
-		)
-
-		// Find any selected tools that no longer exist in config
-		const staleToolKeys = [...selectedTools].filter(key => !validToolKeys.has(key))
+		const staleToolKeys = findStaleSelectedTools(config.tools, selectedTools)
 
 		if (staleToolKeys.length > 0) {
-			// Remove stale tools that no longer exist in config
 			selections.removeTools(staleToolKeys)
 		}
 	// Only run when tools config changes, not on every selectedTools change
@@ -1480,6 +1476,7 @@ export const ChatProvider = ({ children }) => {
 
 	// Validate persisted prompt selections against current config and remove stale ones
 	useEffect(() => {
+		if (config.appliedInBackground) return
 		if (!config.prompts || config.prompts.length === 0) return
 
 		// Build set of valid prompt keys from current config
@@ -3769,6 +3766,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		pendingElicitation,
 		settleElicitation,
 		refreshConfig: config.refreshConfig,
+		refreshFullConfig: config.refreshFullConfig,
 		configReady: config.configReady,
 		saveMode,
 		setSaveMode: userSetSaveMode,

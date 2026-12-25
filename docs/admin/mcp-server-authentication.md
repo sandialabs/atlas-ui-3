@@ -1,7 +1,7 @@
 # MCP API Key Authentication
 
 **Created:** 2025-01-21
-**Updated:** 2026-10-02
+**Updated:** 2026-12-25
 **PR:** #253
 
 ## Overview
@@ -184,6 +184,14 @@ loopback address is accepted for local development).
      retry is refused too, the model receives a clear "re-authorize the
      server" message (and, for OAuth servers, the UI gets the reconnect
      prompt) instead of a raw upstream transport error.
+   - Tool list refresh: a server that requires per-user sign-in has its tool
+     list cached per user for 300 seconds, then withdrawn, so a revoked
+     credential cannot keep serving it. When a chat turn or sub-agent launch
+     selects tools whose list is missing or expired, Atlas fetches it again
+     first and waits up to 5 seconds. After a failed attempt it does not retry
+     for 60 seconds. Selected tools that are still unavailable are left out of
+     the turn; the user sees a warning, and the server logs a `WARNING` that
+     names the servers and tools.
 7. Disconnecting removes the stored tokens, invalidates cached clients, and
    revokes at the provider's `revocation_endpoint` when one is advertised.
 
