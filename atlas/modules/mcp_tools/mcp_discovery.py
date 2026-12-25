@@ -10,8 +10,10 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from fastmcp import Client
+from pydantic import ValidationError
 
 from atlas.core.log_sanitizer import sanitize_for_logging
+from atlas.core.metrics_logger import log_metric
 from atlas.core.oidc.mcp_delegation import is_delegated_server
 
 from .atlas_server import (
@@ -183,6 +185,103 @@ def _input_schema_problem(schema: Any) -> Optional[str]:
     return None
 
 
+class ToolListingRefused(Exception):
+    """The MCP SDK refused a server's tools/list result.
+
+    Raised only by list_server_tools, so a validation error from the handshake
+    (a schema-invalid initialize result, for example) is never read as a
+    refused tool listing.
+    """
+
+    def __init__(self, validation_error: ValidationError):
+        super().__init__(str(validation_error))
+        self.validation_error = validation_error
+
+
+async def list_server_tools(client: Any) -> List[Any]:
+    """client.list_tools(), raising ToolListingRefused when the SDK refuses the list.
+
+    MCP Python SDK 2.x checks every inbound result against the protocol
+    schema. Only a validation error raised by this call means the tool list
+    itself was refused; the handshake runs before it and keeps its own errors.
+    """
+    try:
+        return await client.list_tools()
+    except ValidationError as exc:
+        raise ToolListingRefused(exc) from exc
+
+
+def rejected_tool_listing(exc: BaseException) -> Optional[Dict[int, List[str]]]:
+    """The tools that made the MCP SDK refuse a tools/list result, by position.
+
+    MCP Python SDK 2.x checks every inbound result against the protocol schema
+    and raises for the whole listing when one tool is invalid, for example an
+    inputSchema whose type is not "object". The server's valid tools are lost
+    with it (modelcontextprotocol/python-sdk#4149), so usable_tools never sees
+    the listing. Maps each refused tool's position (counted from 0) to the
+    fields the SDK named, such as "inputSchema.type". Returns None for any
+    other error, including a listing refused for a reason no tool is named in.
+
+    Only a ToolListingRefused from list_server_tools is read. The match is on
+    the shape of each error location, ("tools", <position>, <field>...), not
+    on the pydantic model title, which is not a stable SDK contract.
+    """
+    if not isinstance(exc, ToolListingRefused):
+        return None
+    refused: Dict[int, List[str]] = {}
+    for error in exc.validation_error.errors():
+        loc = error.get("loc") or ()
+        if len(loc) >= 2 and loc[0] == "tools" and isinstance(loc[1], int):
+            field = ".".join(str(part) for part in loc[2:]) or "the tool itself"
+            fields = refused.setdefault(loc[1], [])
+            if field not in fields:
+                fields.append(field)
+    return dict(sorted(refused.items())) or None
+
+
+def describe_rejected_tool_listing(refused: Dict[int, List[str]]) -> str:
+    """One line for logs and server status: why the server has no tools."""
+    shown = "; ".join(
+        f"{position} ({', '.join(fields)})" for position, fields in refused.items()
+    )
+    return sanitize_for_logging(
+        "the MCP SDK refused the server's whole tool list because of these tools, "
+        f"by position in the list counted from 0: {shown}. Some SDK versions stop at "
+        "the first invalid tool, so more may follow. None of this server's "
+        "tools are available until those fields are fixed on the server and it is "
+        "refreshed (modelcontextprotocol/python-sdk#4149)"
+    )
+
+
+def tool_listing_rejection_reason(server_name: str, exc: BaseException) -> Optional[str]:
+    """Why list_server_tools raised, when the MCP SDK refused the listing itself.
+
+    Returns None for any other error, so the caller keeps its own diagnosis.
+    For a refused listing it returns one line for the caller to log: the
+    refused tools from describe_rejected_tool_listing, or, when the error names
+    no tool position (a listing shape this code does not map, for example
+    after an SDK change), a line saying so. An unmapped refusal also writes the
+    mcp_tool_listing_unmapped_validation_error metric. Callers run once per
+    discovery attempt, so the metric counts refused attempts (per user, on the
+    per-user path), not servers.
+    """
+    if not isinstance(exc, ToolListingRefused):
+        return None
+    refused = rejected_tool_listing(exc)
+    if refused is not None:
+        return describe_rejected_tool_listing(refused)
+    error_count = exc.validation_error.error_count()
+    log_metric(
+        "mcp_tool_listing_unmapped_validation_error",
+        server=server_name,
+        error_count=error_count,
+    )
+    return sanitize_for_logging(
+        "the MCP SDK refused the server's tool list with a validation error that "
+        f"names no tool position ({error_count} error(s)): {exc.validation_error}"
+    )
+
+
 def usable_tools(server_name: str, tools) -> List[Any]:
     """The tools of a server whose inputSchema can be sent as function parameters.
 
@@ -193,7 +292,10 @@ def usable_tools(server_name: str, tools) -> List[Any]:
     """
     usable = []
     for tool in tools or []:
-        problem = _input_schema_problem(getattr(tool, "inputSchema", None))
+        # MCP SDK v2 names the field input_schema. The camelCase spelling only
+        # resolves through FastMCP's deprecated bridge, and with the bridge off
+        # (or removed) a getattr default would pass every tool unchecked.
+        problem = _input_schema_problem(getattr(tool, "input_schema", None))
         if problem is None:
             usable.append(tool)
             continue
@@ -239,7 +341,7 @@ class DiscoveryMixin:
             logger.debug("Opening client connection for %s", safe_server_name)
             async with connected_client(client, discovery_timeout):
                 logger.debug("Client connected for %s; listing tools", safe_server_name)
-                tools = await asyncio.wait_for(client.list_tools(), timeout=discovery_timeout)
+                tools = await asyncio.wait_for(list_server_tools(client), timeout=discovery_timeout)
                 tools = usable_tools(server_name, tools)
                 logger.debug("Got %d tools from %s: %s", len(tools), safe_server_name, [tool.name for tool in tools])
 
@@ -268,6 +370,12 @@ class DiscoveryMixin:
 
             # Targeted debugging for tool discovery errors
             error_lower = str(e).lower()
+            reason = tool_listing_rejection_reason(server_name, e)
+            if reason is not None:
+                logger.error(f"DEBUG: Invalid tool listing from '{safe_server_name}': {reason}")
+                self._record_server_failure(server_name, f"{error_type}: {reason}")
+                logger.debug(f"Full tool discovery traceback for {safe_server_name}:", exc_info=True)
+                return {'tools': [], 'config': server_config}
             if "connection" in error_lower or "refused" in error_lower:
                 logger.error(f"DEBUG: Connection lost during tool discovery for '{safe_server_name}'")
                 logger.error("    → Server may have crashed or disconnected")
