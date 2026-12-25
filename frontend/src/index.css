@@ -888,6 +888,12 @@
   overflow-y: hidden;
 }
 
+/* Canvas markdown renders display math too (#1300); give it the same scroller. */
+.canvas-markdown .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
 /* Markdown tables stay inside the message column. */
 .chat-messages .selectable-markdown table {
   max-width: 100%;
