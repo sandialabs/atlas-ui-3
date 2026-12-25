@@ -1,0 +1,123 @@
+"""Turn the image blocks of an MCP tool result into canvas artifacts.
+
+A tool that returns FastMCP's ``Image`` (alone, in a list, or inside a
+``ToolResult``) arrives here as one MCP ``ImageContent`` block per image. The
+block carries only base64 data and the MIME type the server declared, so the
+file name and the real type have to be worked out on this side.
+"""
+import base64
+import hashlib
+import logging
+import re
+from typing import Any, Dict, List, NamedTuple, Optional
+
+logger = logging.getLogger(__name__)
+
+# Types the canvas can display, with the extension its viewer lookup expects.
+IMAGE_EXTENSIONS = {
+    "image/png": "png",
+    "image/jpeg": "jpeg",
+    "image/gif": "gif",
+    "image/svg+xml": "svg",
+    "image/webp": "webp",
+    "image/bmp": "bmp",
+}
+
+_SUPPORTED_LABEL = "PNG, JPEG, GIF, WebP, BMP or SVG"
+
+
+class ImageBlocks(NamedTuple):
+    """Image artifacts of a tool result, and why any other image was left out."""
+
+    artifacts: List[Dict[str, Any]]
+    skipped: List[str]
+
+
+def short_label(value: Any) -> Optional[str]:
+    """A server sets these labels, so only a short plain one reaches the model."""
+    return value if isinstance(value, str) and re.fullmatch(r"[\w.+/-]{1,64}", value) else None
+
+
+def _sniff_image_mime(raw: bytes) -> Optional[str]:
+    """Return the raster type the bytes themselves declare, if recognized."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    # "BM" alone is too short to trust; the four reserved bytes are zero.
+    if raw.startswith(b"BM") and raw[6:10] == b"\x00\x00\x00\x00":
+        return "image/bmp"
+    return None
+
+
+def _resolve_mime(declared: str, raw: bytes) -> Optional[str]:
+    """Return the displayable type of an image block, or None.
+
+    The bytes win over the declared type. FastMCP labels ``Image(data=...)``
+    as PNG when no ``format`` is given and ``Image(path=...)`` as
+    ``application/octet-stream`` when the extension is unknown, and model
+    providers reject an image whose label does not match its bytes.
+    """
+    declared = declared.split(";", 1)[0].strip().lower()
+    if not declared.startswith("image/") and declared != "application/octet-stream":
+        return None
+    sniffed = _sniff_image_mime(raw)
+    if sniffed:
+        return sniffed
+    if declared == "image/jpg":
+        declared = "image/jpeg"
+    return declared if declared in IMAGE_EXTENSIONS else None
+
+
+def extract_image_blocks(raw_result: Any, tool_name: str = "") -> ImageBlocks:
+    """Convert the image blocks of ``raw_result.content`` into artifacts.
+
+    A block that cannot be displayed is skipped with a reason that is safe to
+    show the model; it never fails the tool call.
+    """
+    artifacts: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+    contents = getattr(raw_result, "content", None)
+    for item in contents if isinstance(contents, (list, tuple)) else ():
+        if getattr(item, "type", None) != "image":
+            continue
+        data = getattr(item, "data", None)
+        declared = getattr(item, "mime_type", None)
+        if not data or not isinstance(declared, str) or not declared:
+            skipped.append("image block without data or MIME type")
+            continue
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except Exception:
+            skipped.append("image block with invalid base64 data")
+            continue
+        mime = _resolve_mime(declared, raw)
+        if mime is None:
+            skipped.append(
+                f"unsupported image type {short_label(declared) or 'unknown'}; "
+                f"return {_SUPPORTED_LABEL}"
+            )
+            continue
+
+        # The digest keeps names distinct across calls: session files are keyed
+        # by name, so a fixed name would let each call replace the last image.
+        digest = hashlib.sha256(raw).hexdigest()[:8]
+        artifacts.append({
+            "name": f"mcp_image_{len(artifacts)}_{digest}.{IMAGE_EXTENSIONS[mime]}",
+            "b64": data,
+            "mime": mime,
+            "viewer": "image",
+            "description": f"Image returned by {tool_name}",
+        })
+    return ImageBlocks(artifacts, skipped)
+
+
+def describe_images(artifacts: List[Dict[str, Any]]) -> str:
+    """Describe extracted images in one line, for a result with no other text."""
+    count = len(artifacts)
+    names = ", ".join(artifact["name"] for artifact in artifacts)
+    return f"Returned {count} image{'' if count == 1 else 's'}: {names}"

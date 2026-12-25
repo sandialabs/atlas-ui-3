@@ -6,8 +6,9 @@ inlined into the textual result to avoid prompt bloat.
 """
 import json
 import logging
-import re
 from typing import Any, Dict, List, Optional
+
+from atlas.modules.mcp_tools.mcp_image_content import describe_images, extract_image_blocks, short_label
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +37,6 @@ def _to_jsonable(value: Any) -> Any:
         return value
 
 
-def _short_label(value: Any) -> Optional[str]:
-    """A server sets these labels, so only a short plain one reaches the model."""
-    return value if isinstance(value, str) and re.fullmatch(r"[\w.+/-]{1,64}", value) else None
-
-
 def _describe_without_payloads(raw_result: Any) -> str:
     """Describe a result nothing could be extracted from, without its data.
 
@@ -55,8 +51,8 @@ def _describe_without_payloads(raw_result: Any) -> str:
         if kind == "text" and isinstance(text, str):
             parts.append(text)
             continue
-        mime_type = _short_label(getattr(item, "mimeType", None)) or _short_label(getattr(item, "mime_type", None))
-        parts.append(f"[{_short_label(kind) or 'unknown'} content omitted{f': {mime_type}' if mime_type else ''}]")
+        mime_type = short_label(getattr(item, "mimeType", None)) or short_label(getattr(item, "mime_type", None))
+        parts.append(f"[{short_label(kind) or 'unknown'} content omitted{f': {mime_type}' if mime_type else ''}]")
     return "\n".join(parts) or f"<{type(raw_result).__name__} result with no readable content>"
 
 
@@ -71,7 +67,8 @@ class ResultProcessorMixin:
           "results": <payload or string>,
           "meta_data": {...optional...},
           "returned_file_names": [...optional...],
-          "returned_file_count": N (if file contents present)
+          "returned_file_count": N (if file contents present),
+          "skipped_images": [...reasons, if an image could not be used...]
         }
 
         Notes:
@@ -176,6 +173,13 @@ class ResultProcessorMixin:
 
         if not normalized:
             normalized = {"results": _describe_without_payloads(raw_result)}
+
+        images, skipped = extract_image_blocks(raw_result)
+        if images and normalized.get("results") == {}:
+            # The image is the whole result; {} would read as "nothing came back".
+            normalized["results"] = describe_images(images)
+        if skipped:
+            normalized["skipped_images"] = skipped
         return normalized
 
     def _extract_v2_components(self, raw_result: Any, tool_name: str):
@@ -238,66 +242,13 @@ class ResultProcessorMixin:
                 if isinstance(md, dict):
                     meta_data = md
 
-            # Extract ImageContent from the content array
-            # Allowlist of safe image MIME types
-            ALLOWED_IMAGE_MIMES = {
-                "image/png", "image/jpeg", "image/gif",
-                "image/svg+xml", "image/webp", "image/bmp"
-            }
-
-            if hasattr(raw_result, "content"):
-                contents = getattr(raw_result, "content")
-                if isinstance(contents, list):
-                    image_counter = 0
-                    for item in contents:
-                        # Check if this is an ImageContent object
-                        if hasattr(item, "type") and getattr(item, "type") == "image":
-                            data = getattr(item, "data", None)
-                            mime_type = getattr(item, "mime_type", None)
-
-                            # Validate mime type against allowlist
-                            if mime_type and mime_type not in ALLOWED_IMAGE_MIMES:
-                                logger.warning(
-                                    f"Skipping ImageContent with unsupported mime type: {mime_type}"
-                                )
-                                continue
-
-                            # Validate base64 data
-                            if data:
-                                try:
-                                    import base64
-                                    base64.b64decode(data, validate=True)
-                                except Exception:
-                                    logger.warning(
-                                        "Skipping ImageContent with invalid base64 data"
-                                    )
-                                    continue
-
-                            if data and mime_type:
-                                # Generate a filename based on image counter and mime type
-                                # Use mcp_image_ prefix to avoid collisions with structured artifacts
-                                ext = mime_type.split("/")[-1] if "/" in mime_type else "bin"
-                                filename = f"mcp_image_{image_counter}.{ext}"
-
-                                # Create artifact in the expected format
-                                artifact = {
-                                    "name": filename,
-                                    "b64": data,
-                                    "mime": mime_type,
-                                    "viewer": "image",
-                                    "description": f"Image returned by {tool_name}"
-                                }
-                                artifacts.append(artifact)
-                                logger.debug(f"Extracted ImageContent as artifact: {filename} ({mime_type})")
-
-                                # If no display config exists and this is the first image, auto-open canvas
-                                if not display_config and image_counter == 0:
-                                    display_config = {
-                                        "primary_file": filename,
-                                        "open_canvas": True
-                                    }
-
-                                image_counter += 1
+            images, skipped = extract_image_blocks(raw_result, tool_name)
+            for reason in skipped:
+                logger.warning("Skipping image returned by a tool: %s", reason)
+            artifacts.extend(images)
+            if images and not display_config:
+                # Returning an image is enough to show it; no display hint needed.
+                display_config = {"primary_file": images[0]["name"], "open_canvas": True}
         except Exception:
             logger.warning("Error extracting v2 MCP components from tool result", exc_info=True)
 

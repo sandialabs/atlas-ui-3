@@ -1,6 +1,6 @@
 # MCP Tool Outputs
 
-Last updated: 2026-12-09
+Last updated: 2026-12-24
 
 This guide covers the different ways MCP tools can return data to Atlas, including text results, artifacts, images, and iframes. MCP servers are independent processes that expose functions (tools) that the LLM can call.
 
@@ -79,81 +79,78 @@ When a tool returns an object (a `dict`), FastMCP (3.x and later) advertises an 
 
 `atlas/modules/mcp_tools/mcp_result_processor.py` coerces `data` (and `structured_content`) to plain JSON-able Python via `pydantic_core.to_jsonable_python` before the dict-shaped result contract is built, and the final `json.dumps` in `execute_tool` carries a `default=str` backstop. Tools that return `str` are unaffected (their scalar result is wrapped with `x-fastmcp-wrap-result` and unwrapped back to a string on the client). The practical takeaway for server authors: returning a `dict` is supported and will not break the agent loop.
 
-A tool that returns its data only as text is read the same way. Text holding a JSON object is parsed into the contract, and text holding a JSON array is passed to the model as `results` (issue #1290). Content blocks that are not text are never written into the tool result text: an image reaches the canvas and the model through the path described under "Returning Images with ImageContent" below. If nothing can be extracted from a result, the text is its text blocks, with each other block replaced by a one-line note of its type.
+A tool that returns its data only as text is read the same way. Text holding a JSON object is parsed into the contract, and text holding a JSON array is passed to the model as `results` (issue #1290). Content blocks that are not text are never written into the tool result text: an image reaches the canvas and the model through the path described under "Returning Images" below. If nothing can be extracted from a result, the text is its text blocks, with each other block replaced by a one-line note of its type.
 
-## Returning Images with ImageContent
+## Returning Images
 
-MCP tools can return images directly using the `ImageContent` type from the MCP protocol. This is simpler than manually creating artifacts and is the recommended approach for returning images.
-
-### Using ImageContent
-
-When you return an `ImageContent` object, Atlas automatically extracts it and displays the image in the canvas panel:
+Return FastMCP's `Image` type. Atlas shows the picture in the canvas, saves it with the session files, and passes it to the model if the model supports vision. You do not need to encode base64, build an `artifacts` list or set `display`.
 
 ```python
-from mcp.types import ImageContent
-import base64
 from io import BytesIO
 
+from fastmcp import FastMCP
+from fastmcp.utilities.types import Image
+
+mcp = FastMCP(name="Charts")
+
 @mcp.tool
-def generate_chart() -> ImageContent:
-    """Generate a chart and return it as an image."""
-    # Generate your image (example using PIL)
-    from PIL import Image, ImageDraw
-    
-    img = Image.new('RGB', (400, 300), color='white')
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([50, 50, 350, 250], fill='blue', outline='black', width=2)
-    
-    # Convert to base64
+def draw_square() -> Image:
+    """Draw a blue square."""
+    from PIL import Image as PILImage  # Pillow has its own Image; keep the names apart
+
     buffer = BytesIO()
-    img.save(buffer, format='PNG')
-    img_base64 = base64.b64encode(buffer.getvalue()).decode('utf-8')
-    
-    return ImageContent(
-        type="image",
-        data=img_base64,
-        mimeType="image/png"
+    PILImage.new("RGB", (400, 300), "blue").save(buffer, format="PNG")
+    return Image(data=buffer.getvalue(), format="png")
+```
+
+A matplotlib figure works the same way: `fig.savefig(buffer, format="png")`, then `Image(data=buffer.getvalue(), format="png")`.
+
+### Common variations
+
+| You want to return | Write |
+|---|---|
+| Image bytes | `-> Image` and `return Image(data=png_bytes, format="png")` |
+| An image file | `-> Image` and `return Image(path="/data/plot.png")` |
+| Several images | `-> list[Image]` and `return [Image(...), Image(...)]` |
+| A caption and an image | `-> list[str \| Image]` and `return ["Sales by month", Image(...)]` |
+| Structured data and an image | a `ToolResult`, as shown below |
+
+The first image is the one selected when the canvas opens. A caption becomes the tool's text result, so it is a good place to tell the model what the picture shows. Without any text, the result the model reads is a line such as `Returned 1 image: mcp_image_0_1a2b3c4d.png`.
+
+To return data for the model along with the image, use `ToolResult`. The `structured_content` follows the v2 contract described above:
+
+```python
+from fastmcp.tools import ToolResult
+
+@mcp.tool
+def plot_values(values: list[float]) -> ToolResult:
+    """Plot values and return their maximum."""
+    return ToolResult(
+        content=[Image(data=render_png(values), format="png")],
+        structured_content={"results": {"max": max(values)}},
     )
 ```
 
-### Returning Multiple Images
+Add a `display` object to `structured_content` only to change the default behavior, for example `"display": {"open_canvas": False}` to save the image without opening the canvas.
 
-You can return multiple images from a single tool call:
+`atlas/mcp/image_demo/main.py` is a working server with one tool for each of these cases. To try it, copy the entry in `atlas/config/mcp-example-configs/mcp-image_demo.json` into your `mcp.json`.
 
-```python
-from typing import List
+### Things to know
 
-@mcp.tool
-def generate_multiple_charts() -> List[ImageContent]:
-    """Generate multiple charts and return them as images."""
-    images = []
-    
-    for i in range(3):
-        # Generate image...
-        img_base64 = create_chart(i)
-        
-        images.append(ImageContent(
-            type="image",
-            data=img_base64,
-            mimeType="image/png"
-        ))
-    
-    return images
-```
+* **Supported types** are PNG, JPEG, GIF, WebP, BMP and SVG. Any other image, such as TIFF, is left out, and the tool result says so under `skipped_images`. SVG is shown in the canvas but is not sent to the model.
+* **Set `format` for SVG bytes** (`format="svg"`). For the other types Atlas reads the type from the image data, so a missing `format` or an unusual file extension still works.
+* **A file must still exist after the tool returns.** FastMCP reads `Image(path=...)` when it converts the result, so a file inside a `with TemporaryDirectory()` block is already gone. Read the bytes and use `Image(data=...)` instead.
+* **Do not put an `Image` inside a `dict`.** FastMCP does not convert it there: the call fails, or the model receives the text `<... Image object at 0x...>`. Use a list or a `ToolResult`.
+* **Names are generated**, because MCP image blocks carry no file name. Names contain a short hash of the image, so images from later calls do not replace earlier ones. To choose the file name, return the image under `artifacts`.
+* **At most 10 files per tool call** are saved and shown in the canvas.
 
-### ImageContent vs Artifacts
+### Returning `ImageContent` directly
 
-**Use ImageContent when:**
-- You're generating images programmatically
-- You want the simplest code possible
-- You're returning images as the primary output
+`Image` is a convenience wrapper: FastMCP converts it to an MCP `ImageContent` block. Servers that build `ImageContent` themselves, including servers not written with FastMCP, are handled in the same way.
 
-**Use Artifacts when:**
-- You need fine-grained control over display options
-- You're returning mixed content types (images, PDFs, HTML, etc.)
-- You want to specify viewer hints or custom display configuration
+### Image or artifacts?
 
-Both approaches work and will display images in the canvas panel. ImageContent is automatically converted to artifacts internally.
+Use `Image` when the output is a picture. Use `artifacts` when you need to choose file names, or when you return other file types such as PDF or HTML.
 
 ### How the model sees tool-returned images (issue #909)
 
@@ -186,7 +183,9 @@ Details and limits of that pipeline:
   the session files list, but not the pixels.
 * **Validation.** MIME types are checked against a raster allowlist
   (PNG/JPEG/GIF/WebP/BMP -- SVG is excluded) and base64 payloads are
-  re-validated and size-capped at injection time.
+  re-validated and size-capped at injection time. The MIME type sent to the
+  model is the one found in the image data, because providers reject an
+  image whose declared type does not match its bytes.
 
 All of this is best-effort: an injection failure degrades to the old
 text-only behavior rather than breaking the tool-calling turn.

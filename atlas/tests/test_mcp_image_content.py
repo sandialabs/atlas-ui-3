@@ -4,6 +4,7 @@ These tests verify that Atlas can extract and process ImageContent items
 from MCP tool responses and convert them to artifacts for display.
 """
 
+import re
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -101,7 +102,7 @@ class TestImageContentHandling:
             assert len(result.artifacts) == 1
 
             artifact = result.artifacts[0]
-            assert artifact["name"] == "mcp_image_0.png"
+            assert re.fullmatch(r"mcp_image_0_[0-9a-f]{8}\.png", artifact["name"])
             assert artifact["b64"] == image_b64
             assert artifact["mime"] == "image/png"
             assert artifact["viewer"] == "image"
@@ -109,7 +110,7 @@ class TestImageContentHandling:
 
             # Verify display config was auto-created
             assert result.display_config is not None
-            assert result.display_config["primary_file"] == "mcp_image_0.png"
+            assert result.display_config["primary_file"] == artifact["name"]
             assert result.display_config["open_canvas"] is True
 
     @pytest.mark.asyncio
@@ -155,7 +156,7 @@ class TestImageContentHandling:
             # Check each artifact
             for i, (artifact, img) in enumerate(zip(result.artifacts, images)):
                 expected_ext = img["mime"].split("/")[-1]
-                assert artifact["name"] == f"mcp_image_{i}.{expected_ext}"
+                assert re.fullmatch(rf"mcp_image_{i}_[0-9a-f]{{8}}\.{expected_ext}", artifact["name"])
                 assert artifact["b64"] == img["data"]
                 assert artifact["mime"] == img["mime"]
                 assert artifact["viewer"] == "image"
@@ -197,7 +198,7 @@ class TestImageContentHandling:
             # Verify image was extracted (uses image counter, so first image is image_0)
             assert len(result.artifacts) == 1
             artifact = result.artifacts[0]
-            assert artifact["name"] == "mcp_image_0.png"
+            assert re.fullmatch(r"mcp_image_0_[0-9a-f]{8}\.png", artifact["name"])
             assert artifact["b64"] == image_b64
 
             # Verify the text content was extracted and included in result.content
@@ -222,7 +223,7 @@ class TestImageContentHandling:
         assert len(artifacts) == 1
         assert artifacts[0]["b64"] == image_data
         assert artifacts[0]["mime"] == "image/png"
-        assert display_config["primary_file"] == "mcp_image_0.png"
+        assert display_config["primary_file"] == artifacts[0]["name"]
 
     @pytest.mark.asyncio
     async def test_no_image_content(self):
