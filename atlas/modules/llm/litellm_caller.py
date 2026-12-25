@@ -1333,6 +1333,11 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
         if extra_headers_resolved:
             kwargs["extra_headers"] = extra_headers_resolved
 
+        # Operator-owned provider policy is applied to every inference path.
+        policy = getattr(model_config, "openrouter_provider_policy", None)
+        if policy is not None:
+            kwargs["extra_body"] = {"provider": policy.model_dump(mode="json")}
+
         return kwargs
 
     @staticmethod
