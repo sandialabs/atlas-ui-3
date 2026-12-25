@@ -34,11 +34,12 @@ def _draw_bar_chart(values: list[float]) -> PILImage.Image:
     picture = PILImage.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(picture)
     slot = (width - 2 * margin) / len(values)
+    gap = min(4, slot / 4)
     tallest = max(values) or 1
     for index, value in enumerate(values):
         left = margin + index * slot
         top = height - margin - (height - 2 * margin) * value / tallest
-        draw.rectangle([left + 4, top, left + slot - 4, height - margin], fill=(40, 100, 200))
+        draw.rectangle([left + gap, top, left + slot - gap, height - margin], fill=(40, 100, 200))
     draw.line([margin, height - margin, width - margin, height - margin], fill="black", width=2)
     return picture
 

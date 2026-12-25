@@ -260,6 +260,17 @@ async def test_later_call_does_not_replace_an_earlier_image(run_tool):
     assert len(session.context["files"]) == 2
 
 
+@pytest.mark.parametrize("values", [[0], [0, 0], [1.5] * 52, list(range(1000))], ids=len)
+async def test_image_demo_plots_any_number_of_values(values):
+    from atlas.mcp.image_demo.main import mcp
+
+    async with Client(mcp) as client:
+        result = await client.call_tool("plot_values", {"values": values})
+
+    assert result.structured_content["results"]["count"] == len(values)
+    assert [block.type for block in result.content] == ["image"]
+
+
 async def test_image_demo_server_over_stdio(tmp_path):
     """The bundled example works through discovery and execution as configured."""
     example = ATLAS_ROOT / "config" / "mcp-example-configs" / "mcp-image_demo.json"

@@ -84,6 +84,7 @@ print_result $? "image unit and integration tests"
 
 ./test/run_tests.sh backend > "$WORK/suite.log" 2>&1
 SUITE_RC=$?
+grep -E "^(FAILED|ERROR) " "$WORK/suite.log"
 tail -3 "$WORK/suite.log"
 print_result $SUITE_RC "backend test suite"
 
