@@ -17,6 +17,7 @@ from sqlalchemy.pool import NullPool
 from atlas.core.duckdb_indexes import drop_duckdb_secondary_indexes
 from atlas.modules.config.settings import normalize_postgres_driver_url, pop_prepare_threshold_query
 
+from .duckdb_columns import add_missing_duckdb_columns
 from .models import Base
 
 logger = logging.getLogger(__name__)
@@ -203,6 +204,8 @@ def init_database(db_url: Optional[str] = None, pool: Optional[PoolSettings] = N
     engine = get_engine(db_url, pool)
     Base.metadata.create_all(engine)
     drop_duckdb_secondary_indexes(engine, Base.metadata)
+    # After the index drop: DuckDB refuses ALTER TABLE on an indexed table.
+    add_missing_duckdb_columns(engine, Base.metadata)
     logger.info("Chat history database tables created/verified")
     return engine
 

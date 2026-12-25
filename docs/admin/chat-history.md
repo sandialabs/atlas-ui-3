@@ -1,6 +1,6 @@
 # Chat History Persistence
 
-Last updated: 2026-11-09
+Last updated: 2026-12-19
 
 ## Overview
 
@@ -320,7 +320,7 @@ All endpoints are at `/api/conversations` and scoped to the authenticated user.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/conversations` | List conversations (supports `limit`, `offset`, `tag` params) |
+| GET | `/api/conversations` | List conversations (supports `limit`, `offset`, `tag`, `archived` params) |
 | GET | `/api/conversations/search?q=...` | Search by title or message content |
 | GET | `/api/conversations/{id}` | Get full conversation with messages |
 | DELETE | `/api/conversations/{id}` | Delete a single conversation |
@@ -329,6 +329,8 @@ All endpoints are at `/api/conversations` and scoped to the authenticated user.
 | POST | `/api/conversations/{id}/tags` | Add a tag (body: `{"name": "..."}`) |
 | DELETE | `/api/conversations/{id}/tags/{tag_id}` | Remove a tag |
 | PATCH | `/api/conversations/{id}/title` | Update title (body: `{"title": "..."}`) |
+| PATCH | `/api/conversations/{id}/state` | Pin/unpin or archive/unarchive (body: `{"pinned": bool, "archived": bool}`, either optional) |
+| GET | `/api/conversations/{id}/usage` | Historical model and token usage: per message, per call, and totals |
 | GET | `/api/conversations/tags/list` | List all tags with counts |
 
 When the feature is disabled, all endpoints return empty results gracefully.
@@ -499,6 +501,82 @@ file library and on their tool-call rows.
 A browser-local save does not write the conversation on the server. The live
 canvas frames also append a hidden `canvas_artifact` message, and that
 message is what IndexedDB reloads into the panel.
+
+## Persistent Conversation and Message Metadata
+
+Saved conversations keep model, usage, timing and association metadata
+(issue #1328). Everything below is stored with the conversation, returned by
+`GET /api/conversations/{id}` and included in exports
+(`GET /api/conversations/export`, Download All).
+
+**Conversation columns** (`conversations`): `user_oid` (directory object id of
+the owner), `pinned_at`, `archived_at`, and the totals `total_input_tokens`,
+`total_output_tokens`, `total_cached_tokens`, `total_reasoning_tokens` and
+`llm_call_count`. Totals are recomputed from the messages on every save.
+Pin and archive state is set only by the owner and is never changed by a chat
+save; changing it does not move `updated_at`.
+
+**Message columns** (`conversation_messages`), filled on the assistant message
+that closes a turn: `llm_provider`, `llm_model`, `input_tokens`,
+`output_tokens`, `cached_tokens`, `reasoning_tokens`, `llm_call_count`,
+`latency_ms`, `time_to_first_token_ms`, `finish_reason`, `response_status`
+(`completed`, `cancelled` or `failed`), plus `feedback_rating`,
+`feedback_comment` and `feedback_at`. The values are summed over every LLM call
+of the turn, so an agent turn with several steps, retries or a compaction
+summary reports its full consumption.
+
+**`conversation_files` table**: one row per (conversation, storage key) with
+`message_id` (the user prompt of the turn that first saved the file),
+`filename`, `file_key`, `content_type`, `size_bytes` and `source` (`user` or
+`tool`). Rows are added by saves and removed with the conversation. The file
+itself stays in the owner's storage with its own access checks.
+
+**`metadata.llm_usage`** on the same assistant message holds the full summary:
+the columns above plus `models`, `provider_model`, `response_model`,
+`team_id`, `team_name`, `failed_calls`, `error_type` and `invocations`, one
+entry per LLM call with `invocation_id`, `agent_step`, model and provider,
+`streaming`, the four token counts, `latency_ms`, `time_to_first_token_ms`,
+`finish_reason`, `status` and `error_type`. At most 200 invocations are
+listed; `invocations_truncated` is set when more were made, while the totals
+keep counting.
+
+**Tool rows** (`message_type: tool_call`) carry `started_at`, `completed_at`,
+`duration_ms` (measured on a monotonic clock), `llm_invocation_id` (the LLM
+call that issued the tool call) and `response_message_id` (the assistant
+message that closed the turn), linking call, result and response.
+
+**Unknown is null, never zero.** A value the provider did not report, and
+every value on a conversation saved before this metadata existed, is `null`.
+A total is `null` when no message reported the value. Old conversations are not
+backfilled.
+
+**File associations and incognito.** When a session has an incognito prefix,
+no file associations are saved, because the session's file map does not say
+which files were attached while incognito.
+
+**`user_oid`** comes from the `oid` claim of the OIDC ID token of the login
+session. It is `null` for other authentication methods or when the claim is
+missing or malformed; an existing value is kept when a later save has none.
+
+**Feedback linkage.** `POST /api/feedback` accepts optional `conversation_id`
+and `message_id`. When the caller owns the saved conversation, the rating and
+comment are also stored on that message (response field
+`message_feedback_recorded`) and survive later saves of the conversation.
+Without them, or for an unsaved or foreign conversation, feedback behaves as
+before.
+
+**Endpoints.** `GET /api/conversations/{id}/usage` returns the per-message
+usage, per-call breakdown, totals, state and files without message content.
+`PATCH /api/conversations/{id}/state` sets `pinned` and/or `archived`.
+`GET /api/conversations` accepts `archived=true|false` to list only, or hide,
+archived conversations.
+
+**Migration 007** (`alembic/versions/007_conversation_message_metadata.py`) is
+additive: new nullable columns without defaults, the `conversation_files`
+table, no backfill. PostgreSQL is upgraded by Alembic (`schema_migration`);
+downgrade to `006` removes them. DuckDB development files are not migrated by
+Alembic: at startup `duckdb_columns.py` adds any declared nullable column an
+existing table lacks.
 
 ## User Isolation
 

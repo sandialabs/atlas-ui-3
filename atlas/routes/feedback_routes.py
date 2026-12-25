@@ -35,6 +35,11 @@ class FeedbackData(BaseModel):
     comment: str = ""
     session: Dict[str, Any] = Field(default_factory=dict)
     conversation_history: Optional[str] = Field(default=None, max_length=500_000)
+    # Message-level feedback (issue #1328): when both are given and the
+    # caller owns the saved conversation, the rating and comment are also
+    # stored on that message and returned with it (history, usage, export).
+    conversation_id: Optional[str] = Field(default=None, max_length=36)
+    message_id: Optional[str] = Field(default=None, max_length=36)
 
 
 class FeedbackResponse(BaseModel):
@@ -70,6 +75,25 @@ async def require_admin_for_feedback(current_user: str = Depends(get_current_use
             detail=f"Admin access required to view feedback. User must be in '{admin_group}' group."
         )
     return current_user
+
+
+def _record_message_feedback(feedback: "FeedbackData", current_user: str) -> bool:
+    """Store the rating on the caller's saved message; False when it cannot be.
+
+    Never raises: the feedback file above is the record of submission, and an
+    unsaved (incognito) or foreign conversation simply gets no message link.
+    """
+    repo = getattr(app_factory, "conversation_repository", None)
+    if repo is None:
+        return False
+    try:
+        return bool(repo.record_message_feedback(
+            feedback.conversation_id, feedback.message_id, current_user,
+            feedback.rating, feedback.comment,
+        ))
+    except Exception:  # noqa: BLE001 - never fail the submission
+        logger.warning("Could not record feedback on a conversation message", exc_info=True)
+        return False
 
 
 @feedback_router.post("/feedback")
@@ -129,11 +153,14 @@ async def submit_feedback(
             }
         )
 
-        return {
+        response = {
             "message": "Feedback submitted successfully",
             "feedback_id": feedback_id,
             "timestamp": feedback_data["timestamp"]
         }
+        if feedback.conversation_id and feedback.message_id:
+            response["message_feedback_recorded"] = _record_message_feedback(feedback, current_user)
+        return response
 
     except HTTPException:
         raise

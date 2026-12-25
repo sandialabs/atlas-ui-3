@@ -28,6 +28,13 @@ class UpdateTitleRequest(BaseModel):
     title: str
 
 
+class UpdateStateRequest(BaseModel):
+    """Owner-set conversation state (issue #1328); omitted fields are unchanged."""
+
+    pinned: Optional[bool] = None
+    archived: Optional[bool] = None
+
+
 def _get_repo():
     """Get the conversation repository from the app factory."""
     from atlas.infrastructure.app_factory import app_factory
@@ -52,9 +59,13 @@ async def list_conversations(
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     tag: Optional[str] = Query(default=None),
+    archived: Optional[bool] = Query(default=None),
     current_user: str = Depends(get_current_user),
 ):
     """List conversations for the authenticated user, newest first.
+
+    ``archived=false`` leaves archived conversations out, ``archived=true``
+    lists only them; omitted, both are listed as before (issue #1328).
 
     The listing is a page of the user's history, not the whole history:
     ``offset``/``limit`` select the window and the response says how much
@@ -79,8 +90,9 @@ async def list_conversations(
         limit=limit,
         offset=offset,
         tag_name=tag,
+        archived=archived,
     )
-    total = repo.count_conversations(user_email=current_user, tag_name=tag)
+    total = repo.count_conversations(user_email=current_user, tag_name=tag, archived=archived)
     return {
         "conversations": conversations,
         "has_more": offset + len(conversations) < total,
@@ -194,6 +206,66 @@ async def get_conversation(
 
     attached = await attach_execution(conversation, current_user)
     return attached if attached is not None else conversation
+
+
+@router.get("/{conversation_id}/usage")
+async def get_conversation_usage(
+    conversation_id: str,
+    compliance_level: Optional[str] = Query(default=None),
+    current_user: str = Depends(get_current_user),
+):
+    """Historical model and usage of one conversation (issue #1328).
+
+    Per message: provider, model, input/output/cached/reasoning tokens, LLM
+    call count, latency, time to first token, finish reason, status and the
+    per-call breakdown; per conversation: totals, state and files. A value
+    that was never recorded is ``null`` -- unknown, not zero. The stored
+    record only (a turn still running is not in it yet). Refused like the
+    conversation itself when ``compliance_level`` does not permit it.
+    """
+    repo = _get_repo()
+    if repo is None:
+        return {"error": _chat_history_error()}
+    if compliance_level is not None:
+        conversation = repo.get_conversation(conversation_id, current_user)
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        refusal = _classification_refusal(conversation, compliance_level, current_user)
+        if refusal:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "detail": refusal,
+                    "error_type": conv_class.ERROR_CODE,
+                    "id": conversation.get("id"),
+                    "data_classification": conversation.get("data_classification"),
+                    "data_classification_state": conv_class.binding_from_record(conversation)["state"],
+                },
+            )
+    usage = repo.get_conversation_usage(conversation_id, current_user)
+    if usage is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return usage
+
+
+@router.patch("/{conversation_id}/state")
+async def update_state(
+    conversation_id: str,
+    body: UpdateStateRequest,
+    current_user: str = Depends(get_current_user),
+):
+    """Pin/unpin or archive/unarchive one of the user's conversations (issue #1328)."""
+    repo = _get_repo()
+    if repo is None:
+        return {"error": _chat_history_error()}
+    if body.pinned is None and body.archived is None:
+        raise HTTPException(status_code=400, detail="Nothing to update: give pinned and/or archived")
+    state = repo.set_conversation_state(
+        conversation_id, current_user, pinned=body.pinned, archived=body.archived
+    )
+    if state is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return state
 
 
 def _classification_refusal(conversation, compliance_level: str, user_email: str):

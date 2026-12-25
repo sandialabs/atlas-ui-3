@@ -2027,6 +2027,12 @@ async def _resolve_oidc_websocket_user(websocket, app_settings) -> Optional[str]
     except (AssertionError, KeyError):
         return None
     oidc_session = await get_refreshed_session(session_id, app_settings)
+    if oidc_session is not None:
+        # The directory object id rides along with the socket's turns so a
+        # saved conversation records it (issue #1328).
+        from atlas.core.user_identity import set_current_user_oid, user_oid_from_claims
+
+        set_current_user_oid(user_oid_from_claims(oidc_session.id_token_claims))
     return oidc_session.user_id if oidc_session else None
 
 

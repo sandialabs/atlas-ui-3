@@ -65,12 +65,12 @@ from atlas.modules.config.config_manager import resolve_env_var
 from atlas.modules.config.litellm_gateway_models import parse_gateway_model_key, resolve_gateway_ref
 from atlas.modules.config.models import LLMConfig, lookup_model_config
 
-from .litellm_gateway_client import get_gateway_client, mint_delegated_llm_token
+from .litellm_gateway_client import cached_team_label, get_gateway_client, mint_delegated_llm_token
 from .litellm_streaming import KNOWN_FINISH_REASONS, LiteLLMStreamingMixin
 from .models import LLMResponse, PlainCompletion, split_provider
 from .reasoning_capture import extract_reasoning, reattach_reasoning, strip_reasoning
 from .retry_config import _llm_retry_settings, _retry_backoff_delay
-from .usage_tracking import record_response_usage
+from .usage_tracking import record_invocation, record_response_usage
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +144,33 @@ BUDGET_ALLOWANCE_QUALIFIERS = re.compile(
 # The only HTTP codes LiteLLM uses for a budget refusal. A fallback match under
 # any other code is treated as unrelated text.
 BUDGET_EXCEEDED_STATUS_CODES = frozenset({400, 422, 429})
+
+
+def model_identity(model_name: Optional[str], litellm_model: Optional[str]) -> Dict[str, Optional[str]]:
+    """Atlas model key, provider, LiteLLM model and gateway team of a call (#1328).
+
+    The team id comes from a gateway model key (``<gateway>::<team>::<model>``);
+    its display name from the gateway client's team cache when one is warm --
+    never from a new request. Anything not known stays None.
+    """
+    provider: Optional[str] = None
+    if litellm_model:
+        provider, _ = split_provider(litellm_model)
+        if provider == "unknown":
+            provider = None
+    team_id: Optional[str] = None
+    team_name: Optional[str] = None
+    ref = parse_gateway_model_key(model_name) if model_name else None
+    if ref is not None:
+        team_id = ref.team_id
+        team_name = cached_team_label(ref.gateway, ref.team_id)
+    return {
+        "model": model_name or None,
+        "provider": provider,
+        "provider_model": litellm_model or None,
+        "team_id": team_id,
+        "team_name": team_name,
+    }
 
 
 def _llm_response_attrs(response: Any, attempt: int) -> Dict[str, Any]:
@@ -729,7 +756,10 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
 
         return False
 
-    async def _acompletion_with_retry(self, **kwargs):
+    def _invocation_identity(self, model_name: Optional[str], litellm_model: Optional[str]) -> Dict[str, Any]:
+        return model_identity(model_name, litellm_model)
+
+    async def _acompletion_with_retry(self, atlas_model: Optional[str] = None, **kwargs):
         """Call litellm.acompletion with automatic retry for transient errors.
 
         Retries transient failures up to LLM_MAX_RETRIES times (env
@@ -737,8 +767,12 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
         cumulative backoff is capped at LLM_RETRY_MAX_WAIT_SECONDS (default
         300s = 5 minutes, issue #919). Auth errors are raised immediately
         without retry.
+
+        ``atlas_model`` is the Atlas model key the call was made for; every
+        attempt is recorded under it in the turn's usage sink (issue #1328).
         """
         litellm_model = kwargs.get("model", "")
+        identity = self._invocation_identity(atlas_model, litellm_model)
         provider, model_suffix = split_provider(litellm_model)
         initial_attrs = {
             "model": litellm_model,
@@ -759,16 +793,44 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
             attempt = 0
             waited = 0.0
             while attempt <= max_retries:
+                attempt_start_ns = time.monotonic_ns()
                 try:
                     response = await acompletion(**kwargs)
-                    record_response_usage(response)
+                    record_response_usage(
+                        response,
+                        latency_ms=(time.monotonic_ns() - attempt_start_ns) // 1_000_000,
+                        **identity,
+                    )
                     set_attrs(span, _llm_response_attrs(response, attempt))
                     set_attrs(span, {
                         "latency_ms": (time.monotonic_ns() - start_ns) // 1_000_000,
                     })
                     return response
+                except asyncio.CancelledError:
+                    # A Stop during the call: the attempt was made, its usage
+                    # is unknown, and the cancelled turn's summary must still
+                    # count it.
+                    record_invocation(
+                        None,
+                        streaming=False,
+                        latency_ms=(time.monotonic_ns() - attempt_start_ns) // 1_000_000,
+                        status="cancelled",
+                        **identity,
+                    )
+                    raise
                 except Exception as exc:
                     last_exc = exc
+                    # A failed attempt is a provider call too: it is counted
+                    # (with unknown tokens) so an agent turn's invocation
+                    # count includes the calls that did not succeed.
+                    record_invocation(
+                        None,
+                        streaming=False,
+                        latency_ms=(time.monotonic_ns() - attempt_start_ns) // 1_000_000,
+                        status="error",
+                        error_type=type(exc).__name__,
+                        **identity,
+                    )
                     if attempt < max_retries and self._is_retryable_error(exc):
                         delay = _retry_backoff_delay(attempt, max_wait, waited)
                         if delay is None:
@@ -1496,6 +1558,7 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
                     model_kwargs["max_tokens"] = max_tokens
 
             response = await self._acompletion_with_retry(
+                atlas_model=model_name,
                 model=litellm_model,
                 messages=self._prepare_messages(model_name, messages),
                 **model_kwargs
@@ -1739,6 +1802,7 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
                 litellm_model, model_kwargs = await self._resolve_call_target(model_name, temperature, user_email)
 
             response = await self._acompletion_with_retry(
+                atlas_model=model_name,
                 model=litellm_model,
                 messages=self._prepare_messages(model_name, messages),
                 tools=tools_schema,

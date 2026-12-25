@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
+    BigInteger,
     Column,
     DateTime,
     Index,
@@ -47,6 +48,20 @@ class ConversationRecord(Base):
     updated_at = Column(DateTime(timezone=True), default=_now_utc, onupdate=_now_utc, nullable=False)
     message_count = Column(Integer, default=0, nullable=False)
     metadata_json = Column(Text, nullable=True)
+    # Issue #1328 (migration 007). Every column is nullable and has no
+    # default: a conversation saved before it existed reads as "unknown".
+    # The user's stable directory object id (Entra ``oid``), when known.
+    user_oid = Column(String(64), nullable=True)
+    # Set by the owner; never touched by a chat save.
+    pinned_at = Column(DateTime(timezone=True), nullable=True)
+    archived_at = Column(DateTime(timezone=True), nullable=True)
+    # Totals over the messages' usage columns, rewritten on every save. None
+    # means no message of the conversation reported the value.
+    total_input_tokens = Column(Integer, nullable=True)
+    total_output_tokens = Column(Integer, nullable=True)
+    total_cached_tokens = Column(Integer, nullable=True)
+    total_reasoning_tokens = Column(Integer, nullable=True)
+    llm_call_count = Column(Integer, nullable=True)
 
     __table_args__ = (
         Index("ix_conversations_user_updated", "user_email", "updated_at"),
@@ -66,6 +81,52 @@ class MessageRecord(Base):
     timestamp = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
     sequence_number = Column(Integer, nullable=False, default=0)
     metadata_json = Column(Text, nullable=True)
+    # Issue #1328 (migration 007): the frequently queried part of the
+    # message's ``metadata.llm_usage`` (see domain/messages/message_usage.py),
+    # summed over every LLM call of the turn. None = not reported / unknown.
+    llm_provider = Column(String(100), nullable=True)
+    llm_model = Column(String(255), nullable=True)
+    input_tokens = Column(Integer, nullable=True)
+    output_tokens = Column(Integer, nullable=True)
+    cached_tokens = Column(Integer, nullable=True)
+    reasoning_tokens = Column(Integer, nullable=True)
+    llm_call_count = Column(Integer, nullable=True)
+    latency_ms = Column(Integer, nullable=True)
+    time_to_first_token_ms = Column(Integer, nullable=True)
+    finish_reason = Column(String(50), nullable=True)
+    response_status = Column(String(20), nullable=True)
+    # The owner's rating (-1, 0, 1) and comment, from POST /api/feedback with
+    # a message reference. Carried across saves by message id.
+    feedback_rating = Column(Integer, nullable=True)
+    feedback_comment = Column(Text, nullable=True)
+    feedback_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class ConversationFileRecord(Base):
+    """A file a conversation used: uploaded by the user or made by a tool (#1328).
+
+    One row per (conversation, storage key). ``message_id`` is the user prompt
+    of the turn that first saved the file. ``user_email`` is the owner -- the
+    conversation's owner, whose storage holds the file. Rows are added by
+    saves and removed only with the conversation.
+    """
+
+    __tablename__ = "conversation_files"
+
+    id = Column(String(36), primary_key=True, default=_uuid_default)
+    conversation_id = Column(String(36), nullable=False, index=True)
+    message_id = Column(String(36), nullable=True)
+    user_email = Column(String(255), nullable=False)
+    filename = Column(String(500), nullable=False)
+    file_key = Column(String(1024), nullable=False)
+    content_type = Column(String(255), nullable=True)
+    size_bytes = Column(BigInteger, nullable=True)
+    source = Column(String(10), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "file_key", name="uq_conversation_file_key"),
+    )
 
 
 class ConversationTagLink(Base):

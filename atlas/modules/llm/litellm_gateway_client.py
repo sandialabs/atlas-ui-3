@@ -420,3 +420,20 @@ def get_gateway_client(name: str, config: LiteLLMGatewayConfig) -> LiteLLMGatewa
 def reset_gateway_clients() -> None:
     """Forget every gateway client and its caches (tests, config reload)."""
     _clients.clear()
+
+
+def cached_team_label(gateway_name: str, team_id: str) -> Optional[str]:
+    """A team's display label from a gateway client's warm team cache, else None.
+
+    Never makes a request: usage records (issue #1328) name the team only when
+    a recent team listing already did. Labels are the same for every user, so
+    any user's cached listing answers.
+    """
+    cached = _clients.get(gateway_name)
+    if cached is None:
+        return None
+    for _, teams in list(cached[1]._team_cache.values()):
+        for team in teams:
+            if team.team_id == team_id:
+                return team.label
+    return None

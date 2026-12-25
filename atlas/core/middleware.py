@@ -196,6 +196,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
             # The shared store answered: the session ended (logout, expiry,
             # refused refresh) on whichever replica handled it.
             request.session.pop(SESSION_COOKIE_KEY, None)
+        else:
+            # Recorded on conversations this request saves (issue #1328).
+            from atlas.core.user_identity import set_current_user_oid, user_oid_from_claims
+
+            set_current_user_oid(user_oid_from_claims(oidc_session.id_token_claims))
         return oidc_session.user_id if oidc_session else None
 
     async def _resolve_user(self, header_value: Optional[str]) -> Optional[str]:
