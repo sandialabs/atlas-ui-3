@@ -23,8 +23,8 @@ vi.mock('../contexts/ChatContext')
 vi.mock('../contexts/MarketplaceContext', () => ({
   useOptionalMarketplace: () => null,
   useMarketplace: () => ({
-    getComplianceFilteredTools: () => marketplaceState.tools,
-    getComplianceFilteredPrompts: () => [],
+    getToolsForSecurityLevel: () => marketplaceState.tools,
+    getPromptsForSecurityLevel: () => [],
     getFilteredTools: () => marketplaceState.tools,
     getFilteredPrompts: () => [],
     isComplianceAccessible: () => true

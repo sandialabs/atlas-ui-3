@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
-import { Users, Loader2, RefreshCw } from 'lucide-react'
+import { Users, Loader2, RefreshCw, ShieldOff } from 'lucide-react'
 import CapabilityIcons from './CapabilityIcons'
 import ClassificationBadge from './ClassificationBadge'
+import { SECURITY_LEVEL_UNAVAILABLE } from '../utils/complianceAccess'
 import {
   parseGatewayModelKey,
   rememberTeamLabel,
@@ -69,8 +70,9 @@ const LoadError = ({ prefix, error }) => (
  * The user's LiteLLM teams load when the section is shown; choosing a team
  * loads the models that team may call. Choosing a model selects its gateway
  * model key, which carries the team to the backend with every chat turn.
- * `isModelVisible` (optional) hides models outside the active compliance
- * filter; each model carries its own level when the admin set one.
+ * `isModelRestricted` (optional) says which models the selected security
+ * level disables; they stay listed, greyed out and unselectable (issue
+ * #1333). Each model carries its own level when the admin set one.
  *
  * The team shown first is, in order: the team of the selected model, the
  * user's last pick on this gateway, then llmconfig.yml's `default_team`
@@ -79,7 +81,7 @@ const LoadError = ({ prefix, error }) => (
  * `placement` is 'before_models' when llmconfig.yml puts gateways first.
  */
 const GatewayModelPicker = ({
-  gateway, currentModel, onSelect, user, isModelVisible, showCompliance, complianceLevels,
+  gateway, currentModel, onSelect, user, isModelRestricted, showCompliance, complianceLevels,
   placement = 'after_models',
 }) => {
   const current = parseGatewayModelKey(currentModel, [gateway])
@@ -145,7 +147,6 @@ const GatewayModelPicker = ({
   const currentTeamGone = !!(current && teams && !teams.some(t => t.team_id === current.teamId))
   const currentModelGone = !!(current && models && teamId === current.teamId &&
     !models.some(m => m.name === currentModel))
-  const shownModels = models && isModelVisible ? models.filter(isModelVisible) : models
 
   return (
     <div
@@ -211,11 +212,9 @@ const GatewayModelPicker = ({
             </p>
           ) : models.length === 0 ? (
             <p className="text-xs text-gray-400">This team has no models available.</p>
-          ) : shownModels.length === 0 ? (
-            <p className="text-xs text-gray-400">None of this team&apos;s models match the compliance filter.</p>
           ) : (
             <div className="rounded border border-gray-700">
-              {shownModels.map(model => {
+              {models.map(model => {
                 const selected = model.name === currentModel
                 const isDefault = !!gateway.default_model_id &&
                   teamId === gateway.default_team_id && model.model_id === gateway.default_model_id
@@ -223,16 +222,20 @@ const GatewayModelPicker = ({
                 // the gateway's defaults cover an older backend that doesn't.
                 const vision = model.supports_vision ?? gateway.supports_vision
                 const tools = model.supports_tools ?? gateway.supports_tools
+                const restricted = !!isModelRestricted && isModelRestricted(model)
                 return (
                   <button
                     key={model.name}
                     type="button"
-                    onClick={() => handleModelSelect(model)}
-                    className={`group w-full text-left px-2 py-1.5 text-sm block border-b border-gray-700 last:border-b-0 hover:bg-gray-700 ${
-                      selected ? 'atlas-fg-info' : 'text-gray-200'
+                    onClick={() => { if (!restricted) handleModelSelect(model) }}
+                    className={`group w-full text-left px-2 py-1.5 text-sm block border-b border-gray-700 last:border-b-0 ${
+                      restricted
+                        ? 'text-gray-400 opacity-60 cursor-not-allowed'
+                        : `hover:bg-gray-700 ${selected ? 'atlas-fg-info' : 'text-gray-200'}`
                     }`}
                     aria-pressed={selected}
-                    title={model.model_id}
+                    aria-disabled={restricted || undefined}
+                    title={restricted ? SECURITY_LEVEL_UNAVAILABLE : model.model_id}
                   >
                     {/* Same layout as the flat model list: the name wraps at
                         full width, classifications go below (issue #1055). */}
@@ -250,6 +253,12 @@ const GatewayModelPicker = ({
                       </span>
                     </span>
                     {showCompliance && <ClassificationBadge resource={model} levels={complianceLevels} />}
+                    {restricted && (
+                      <span className="mt-0.5 flex items-center gap-1 text-[11px] text-gray-400" data-testid="security-level-unavailable">
+                        <ShieldOff className="w-3 h-3 flex-shrink-0" aria-hidden="true" />
+                        {SECURITY_LEVEL_UNAVAILABLE}
+                      </span>
+                    )}
                   </button>
                 )
               })}

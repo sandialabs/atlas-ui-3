@@ -154,8 +154,8 @@ describe('ToolsPanel - Subagents group', () => {
       features: {},
     })
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => []),
-      getComplianceFilteredPrompts: vi.fn(() => []),
+      getToolsForSecurityLevel: vi.fn(() => []),
+      getPromptsForSecurityLevel: vi.fn(() => []),
       getFilteredTools: vi.fn(() => [atlasServer]),
       getFilteredPrompts: vi.fn(() => []),
       isComplianceAccessible: vi.fn(() => true),

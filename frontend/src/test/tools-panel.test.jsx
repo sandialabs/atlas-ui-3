@@ -61,8 +61,8 @@ describe('ToolsPanel - Tool Selection', () => {
   }
 
   const defaultMarketplaceContext = {
-    getComplianceFilteredTools: vi.fn(() => []),
-    getComplianceFilteredPrompts: vi.fn(() => []),
+    getToolsForSecurityLevel: vi.fn(() => []),
+    getPromptsForSecurityLevel: vi.fn(() => []),
     getFilteredTools: vi.fn(() => []),
     getFilteredPrompts: vi.fn(() => []),
     isComplianceAccessible: vi.fn(() => true)
@@ -545,8 +545,8 @@ describe('ToolsPanel - Custom Information Display', () => {
   }
 
   const defaultMarketplaceContext = {
-    getComplianceFilteredTools: vi.fn(() => []),
-    getComplianceFilteredPrompts: vi.fn(() => []),
+    getToolsForSecurityLevel: vi.fn(() => []),
+    getPromptsForSecurityLevel: vi.fn(() => []),
     getFilteredTools: vi.fn(() => []),
     getFilteredPrompts: vi.fn(() => [])
   }
@@ -1114,8 +1114,8 @@ describe('ToolsPanel - embedded in the combined panel', () => {
     }
     useChat.mockReturnValue(context)
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => testTools),
-      getComplianceFilteredPrompts: vi.fn(() => []),
+      getToolsForSecurityLevel: vi.fn(() => testTools),
+      getPromptsForSecurityLevel: vi.fn(() => []),
       getFilteredTools: vi.fn(() => testTools),
       getFilteredPrompts: vi.fn(() => []),
     })
@@ -1320,8 +1320,8 @@ describe('ToolsPanel - MCP OAuth outcome banner', () => {
     sessionStorage.clear()
     useChat.mockReturnValue(defaultChatContextForOAuth)
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => []),
-      getComplianceFilteredPrompts: vi.fn(() => []),
+      getToolsForSecurityLevel: vi.fn(() => []),
+      getPromptsForSecurityLevel: vi.fn(() => []),
       getFilteredTools: vi.fn(() => []),
       getFilteredPrompts: vi.fn(() => [])
     })
@@ -1462,8 +1462,8 @@ describe('ToolsPanel - MCP OAuth connect indicator', () => {
       features: {}
     })
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => [oauthServer]),
-      getComplianceFilteredPrompts: vi.fn(() => []),
+      getToolsForSecurityLevel: vi.fn(() => [oauthServer]),
+      getPromptsForSecurityLevel: vi.fn(() => []),
       getFilteredTools: vi.fn(() => [oauthServer]),
       getFilteredPrompts: vi.fn(() => [])
     })
@@ -1578,8 +1578,8 @@ describe('ToolsPanel - OAuth error retry affordance', () => {
       features: {}
     })
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => []),
-      getComplianceFilteredPrompts: vi.fn(() => []),
+      getToolsForSecurityLevel: vi.fn(() => []),
+      getPromptsForSecurityLevel: vi.fn(() => []),
       getFilteredTools: vi.fn(() => []),
       getFilteredPrompts: vi.fn(() => [])
     })
@@ -1663,12 +1663,16 @@ describe('ToolsPanel - servers that require authorization but have no tools', ()
       ...chatOverrides
     })
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => tools),
-      getComplianceFilteredPrompts: vi.fn(() => []),
+      getToolsForSecurityLevel: vi.fn(() => tools),
+      getPromptsForSecurityLevel: vi.fn(() => []),
       getFilteredTools: vi.fn(() => tools),
       getFilteredPrompts: vi.fn(() => []),
       // The real rule: strict, and a resource with no classifications never
       // matches. `secret` lists Public in allowed_with, which no longer widens.
+      complianceLevels: [
+        { name: 'Public', aliases: [], allowed_with: ['Public'] },
+        { name: 'secret', aliases: [], allowed_with: ['secret', 'Public'] },
+      ],
       isComplianceAccessible: vi.fn(
         (userLevel, classifications) => isComplianceAccessibleFor(
           [
@@ -1725,14 +1729,17 @@ describe('ToolsPanel - servers that require authorization but have no tools', ()
     expect(screen.getByText(/tools appear after you connect/i)).toBeTruthy()
   })
 
-  it('does not synthesize a row the compliance filter excludes', () => {
-    // Strict: a server with no compliance_level never matches an active filter.
+  it('synthesizes a row the compliance filter excludes as disabled, not hidden', () => {
+    // Strict: a server with no compliance_level never matches an active
+    // filter. It stays listed with the reason (issue #1333).
     renderWith({ 'remote-mcp': pendingStatus }, [], {
       complianceLevelFilter: 'secret',
       features: { compliance_levels: true }
     })
 
-    expect(screen.queryByText('remote-mcp')).toBeNull()
+    expect(screen.getByText('remote-mcp')).toBeTruthy()
+    expect(screen.getByTestId('security-level-unavailable').textContent)
+      .toBe('Unavailable at the selected security level.')
   })
 
   it('still synthesizes a row the compliance filter admits', () => {
@@ -1746,6 +1753,7 @@ describe('ToolsPanel - servers that require authorization but have no tools', ()
 
     expect(screen.getByText('remote-mcp')).toBeTruthy()
     expect(screen.getByRole('button', { name: /connect with oauth/i })).toBeTruthy()
+    expect(screen.queryByTestId('security-level-unavailable')).toBeNull()
   })
 
   it('synthesizes a row from allowed_data_classifications that include the level', () => {
@@ -1758,15 +1766,16 @@ describe('ToolsPanel - servers that require authorization but have no tools', ()
     expect(screen.getByText('remote-mcp')).toBeTruthy()
   })
 
-  it('does not synthesize a row only allowed_with would have admitted', () => {
-    // `secret` lists Public in allowed_with; a Public-only server stays hidden.
+  it('disables a synthesized row only allowed_with would have admitted', () => {
+    // `secret` lists Public in allowed_with; a Public-only server is disabled.
     renderWith(
       { 'remote-mcp': { ...pendingStatus, compliance_level: 'Public' } },
       [],
       { complianceLevelFilter: 'secret', features: { compliance_levels: true } }
     )
 
-    expect(screen.queryByText('remote-mcp')).toBeNull()
+    expect(screen.getByText('remote-mcp')).toBeTruthy()
+    expect(screen.getByTestId('security-level-unavailable')).toBeTruthy()
   })
 
   it('offers a token control and the same hint for a non-oauth server', () => {
@@ -1851,8 +1860,8 @@ describe('ToolsPanel - catalogue refresh after an in-page auth change', () => {
       refreshConfig
     })
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => [bearerServer]),
-      getComplianceFilteredPrompts: vi.fn(() => []),
+      getToolsForSecurityLevel: vi.fn(() => [bearerServer]),
+      getPromptsForSecurityLevel: vi.fn(() => []),
       getFilteredTools: vi.fn(() => [bearerServer]),
       getFilteredPrompts: vi.fn(() => [])
     })
@@ -1949,8 +1958,8 @@ describe('ToolsPanel - control semantics', () => {
       features: {},
     })
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => servers),
-      getComplianceFilteredPrompts: vi.fn(() => servers),
+      getToolsForSecurityLevel: vi.fn(() => servers),
+      getPromptsForSecurityLevel: vi.fn(() => servers),
       getFilteredTools: vi.fn(() => servers),
       getFilteredPrompts: vi.fn(() => servers),
       isComplianceAccessible: vi.fn(() => true),
@@ -2035,8 +2044,8 @@ describe('ToolsPanel - built-in atlas server classification badge (#1261)', () =
       features: { compliance_levels: true }
     })
     useMarketplace.mockReturnValue({
-      getComplianceFilteredTools: vi.fn(() => tools),
-      getComplianceFilteredPrompts: vi.fn(() => []),
+      getToolsForSecurityLevel: vi.fn(() => tools),
+      getPromptsForSecurityLevel: vi.fn(() => []),
       getFilteredTools: vi.fn(() => tools),
       getFilteredPrompts: vi.fn(() => []),
       isComplianceAccessible: vi.fn(() => true),

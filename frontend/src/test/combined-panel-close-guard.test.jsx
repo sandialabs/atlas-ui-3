@@ -79,8 +79,8 @@ const renderPanel = (props = {}, chatOverrides = {}) => {
     ...chatOverrides,
   })
   useMarketplace.mockReturnValue({
-    getComplianceFilteredTools: vi.fn(() => testTools),
-    getComplianceFilteredPrompts: vi.fn(() => []),
+    getToolsForSecurityLevel: vi.fn(() => testTools),
+    getPromptsForSecurityLevel: vi.fn(() => []),
     getFilteredTools: vi.fn(() => testTools),
     getFilteredPrompts: vi.fn(() => []),
   })
