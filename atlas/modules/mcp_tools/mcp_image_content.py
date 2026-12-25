@@ -23,6 +23,9 @@ IMAGE_EXTENSIONS = {
     "image/bmp": "bmp",
 }
 
+# Non-standard names that FastMCP 3 servers send for format="jpg" and "svg".
+_MIME_ALIASES = {"image/jpg": "image/jpeg", "image/svg": "image/svg+xml"}
+
 _SUPPORTED_LABEL = "PNG, JPEG, GIF, WebP, BMP or SVG"
 
 
@@ -68,8 +71,7 @@ def _resolve_mime(declared: str, raw: bytes) -> Optional[str]:
     sniffed = _sniff_image_mime(raw)
     if sniffed:
         return sniffed
-    if declared == "image/jpg":
-        declared = "image/jpeg"
+    declared = _MIME_ALIASES.get(declared, declared)
     return declared if declared in IMAGE_EXTENSIONS else None
 
 

@@ -14,6 +14,7 @@ import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.tools import ToolResult
 from fastmcp.utilities.types import Image
+from mcp.types import ImageContent
 from PIL import Image as PILImage
 
 from atlas.application.chat.utilities.file_processor import process_tool_artifacts
@@ -65,7 +66,11 @@ def server(tmp_path):
 
     @mcp.tool
     def svg_bytes() -> Image:
-        return Image(data=SVG, format="svg+xml")
+        return Image(data=SVG, format="svg")
+
+    @mcp.tool
+    def svg_from_fastmcp_3() -> ImageContent:
+        return ImageContent(type="image", data=base64.b64encode(SVG).decode(), mime_type="image/svg")
 
     @mcp.tool
     def from_path(name: str) -> Image:
@@ -133,13 +138,14 @@ def _assert_opens_canvas(result):
     ("from_bytes", {}, "image/png", "png", PNG),
     ("unannotated", {}, "image/png", "png", PNG),
     ("svg_bytes", {}, "image/svg+xml", "svg", SVG),
+    ("svg_from_fastmcp_3", {}, "image/svg+xml", "svg", SVG),
     ("from_path", {"name": "chart.png"}, "image/png", "png", PNG),
     ("from_path", {"name": "photo.jpg"}, "image/jpeg", "jpeg", JPEG),
     ("from_path", {"name": "drawing.svg"}, "image/svg+xml", "svg", SVG),
     # FastMCP labels these application/octet-stream and image/png.
     ("from_path", {"name": "render.tmp"}, "image/png", "png", PNG),
     ("jpeg_without_format", {}, "image/jpeg", "jpeg", JPEG),
-], ids=["bytes", "unannotated", "svg-bytes", "png-path", "jpg-path", "svg-path", "unknown-extension", "jpeg-unlabelled"])
+], ids=["bytes", "unannotated", "svg-bytes", "svg-fastmcp-3", "png-path", "jpg-path", "svg-path", "unknown-extension", "jpeg-unlabelled"])
 async def test_single_image_opens_in_canvas(run_tool, tool, arguments, mime, extension, data):
     result = await run_tool(tool, **arguments)
 
