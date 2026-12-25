@@ -29,7 +29,9 @@ from atlas.core.telemetry import (
     start_span,
 )
 from atlas.domain.errors import DataSourcePermissionError
+from atlas.domain.messages.canvas_context import strip_canvas_blocks
 from atlas.domain.messages.message_time import strip_message_time, strip_message_times
+from atlas.domain.messages.models import strip_checkpoint_block
 from atlas.domain.rag_corpus_classifications import (
     CORPUS_DISCOVERY_TIMEOUT_SECONDS,
     CORPUS_METADATA_MIN_REFRESH_SECONDS,
@@ -37,6 +39,7 @@ from atlas.domain.rag_corpus_classifications import (
     corpus_classifications,
     corpus_declares_own,
 )
+from atlas.domain.team_prompt import is_team_prompt_message
 from atlas.hooks import HookEvent, get_hook_manager
 from atlas.modules.config.config_manager import ConfigManager, RAGSourceConfig, resolve_env_var
 from atlas.modules.rag.atlas_rag_client import AtlasRAGClient
@@ -45,13 +48,137 @@ from atlas.modules.rag.client import RAGResponse
 logger = logging.getLogger(__name__)
 
 
-def _extract_query_text(messages: List[Dict]) -> str:
-    """Return the last user message content used as the RAG query."""
-    for msg in reversed(messages or []):
-        if msg.get("role") == "user":
-            content = msg.get("content", "")
-            return strip_message_time(content) if isinstance(content, str) else str(content)
+def _content_text(content: Any) -> str:
+    """Return the text of a message's ``content``.
+
+    A user message with an attached image or PDF carries a list of content
+    blocks (``MessageBuilder`` builds it for vision/PDF models). Only its text
+    blocks are the user's words; the file blocks hold base64 data that must
+    not become part of a search query or reach a backend that expects text.
+    Text blocks whose ``text`` is not a string are ignored, and content that
+    is neither a string nor a list of blocks yields ``""`` rather than its
+    ``str()`` form, which could carry an attachment payload into the query.
+    """
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    if isinstance(content, str):
+        return content
     return ""
+
+
+def _user_words(msg: Dict) -> str:
+    """The text of a user message without the blocks ATLAS folds into it.
+
+    The ``<message_time>`` tag, a compaction checkpoint summary and canvas
+    blocks are added to user messages for the model; none of them is the
+    user's words, so none may decide whether a turn has text or become the
+    search query.
+    """
+    text = strip_message_time(_content_text(msg.get("content", "")))
+    return strip_canvas_blocks(strip_checkpoint_block(text))
+
+
+def _is_textless_user_turn(msg: Any, *, folded_counts: bool = False) -> bool:
+    """Whether ``msg`` is a user turn with nothing to search with.
+
+    That is an attachment-only turn, or one whose only text is what ATLAS
+    folds in (see ``_user_words``). With ``folded_counts`` a checkpoint or
+    canvas block counts as text and only the ``<message_time>`` tag is
+    ignored: such a turn still carries context worth sending, just not a
+    question. The team-prompt block is never treated as the user's turn here
+    (see ``is_team_prompt_message``).
+    """
+    if (
+        not isinstance(msg, dict)
+        or msg.get("role") != "user"
+        or is_team_prompt_message(msg)
+    ):
+        return False
+    if folded_counts:
+        return not strip_message_time(_content_text(msg.get("content", ""))).strip()
+    return not _user_words(msg).strip()
+
+
+def _extract_query_text(messages: List[Dict]) -> str:
+    """Return the text of the latest user message that has any, as the RAG query.
+
+    An attachment-only turn (or one whose only text is what ATLAS folds in:
+    the ``<message_time>`` tag, a checkpoint summary, canvas blocks) has
+    nothing to search with, so the scan continues back to the last user turn
+    that does. Those folded blocks are never part of the query. The team-prompt block is a user-role message but not
+    the user's words, so it is skipped and never becomes the query. Returns
+    ``""`` when no user turn has text.
+    """
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            continue
+        if is_team_prompt_message(msg):
+            continue
+        text = _user_words(msg)
+        if text.strip():
+            return text
+    return ""
+
+
+def _text_only_messages(messages: List[Dict]) -> Optional[List[Dict]]:
+    """The conversation as a v1 backend should receive it, or ``None`` to skip.
+
+    v1 backends receive the conversation itself; image and PDF blocks would
+    otherwise send whole data URIs to them, so list content is flattened to
+    its text blocks. A user turn left with no text at all (attachment-only,
+    or only the ``<message_time>`` tag) is dropped instead of being sent as
+    ``{"role": "user", "content": ""}``, together with the assistant reply
+    (and any tool messages) that answered it, so the conversation never opens
+    with a reply to a turn the backend cannot see. When the latest user turn
+    has no words of the user's (folded checkpoint or canvas text does not
+    count), ``None`` is returned and the caller skips the request: a
+    v1 backend answers the latest user turn, and ending the conversation at an
+    earlier one would have it answer that earlier question again -- returned
+    as the chat reply by the single-source completion shortcut. A
+    conversation with no user turn at all is passed through unchanged. The
+    input is never mutated.
+    """
+    messages = list(messages or [])
+    user_turns = [
+        i
+        for i, msg in enumerate(messages)
+        if isinstance(msg, dict) and msg.get("role") == "user" and not is_team_prompt_message(msg)
+    ]
+    if user_turns and _is_textless_user_turn(messages[user_turns[-1]]):
+        return None
+    out: List[Dict] = []
+    dropping_reply = False
+    for msg in messages:
+        if _is_textless_user_turn(msg, folded_counts=True):
+            dropping_reply = True
+            continue
+        role = msg.get("role") if isinstance(msg, dict) else None
+        if dropping_reply and role in ("assistant", "tool"):
+            continue
+        dropping_reply = False
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            msg = {**msg, "content": _content_text(msg.get("content"))}
+        out.append(msg)
+    return out
+
+
+def _skipped_blank_query(sources: List[str]) -> RAGResponse:
+    """Log and return the response used when there is no text to search with.
+
+    ``skipped`` marks it so the chat layer can leave it out instead of
+    rendering an empty "Retrieved context" block.
+    """
+    logger.info(
+        "[RAG] No query text to search with; skipping retrieval: sources=%s",
+        sanitize_for_logging(", ".join(sources)),
+    )
+    return RAGResponse(content="", metadata=None, skipped=True)
 
 
 def _describe_sources(
@@ -233,11 +360,17 @@ class UnifiedRAGService:
             matcher_value=",".join(sources) if sources else None,
         )
         if outcome.verdict == "deny":
-            return RAGResponse(content="", metadata=None)
+            # Keep ``skipped``: a denied blank-query skip still searched
+            # nothing and must not be rendered as an empty context block.
+            return RAGResponse(content="", metadata=None, skipped=response.skipped)
         if outcome.modified:
             new_content = outcome.payload.get("content")
             if isinstance(new_content, str):
                 response.content = new_content
+                if new_content.strip():
+                    # Content a hook supplied for a skipped retrieval is
+                    # real context; left marked skipped it would be dropped.
+                    response.skipped = False
         return response
 
     @staticmethod
@@ -822,14 +955,19 @@ class UnifiedRAGService:
         that source's configured behaviour rather than an error.
         """
         if source_config.api_version != "v2":
+            v1_messages = _text_only_messages(messages)
+            if v1_messages is None:
+                return _skipped_blank_query(source_ids)
             return await client.query_rag(
                 username,
                 source_ids[0],
-                messages,
+                v1_messages,
                 data_sources=source_ids if len(source_ids) > 1 else None,
             )
 
         query_text = self._resolve_query(messages, query)
+        if not query_text.strip():
+            return _skipped_blank_query(source_ids)
         # An explicit ``search_kwargs`` replaces the whole block in the v2
         # client, so fold the source's configured ``top_k`` in as the default
         # rather than letting a caller-supplied ``depth`` silently drop it.
@@ -1036,6 +1174,8 @@ class UnifiedRAGService:
             # ``mode`` is not plumbed here yet -- ``synthesize`` is the only
             # shape ``RAGMCPService`` returns through this path.
             mcp_query = self._resolve_query(messages, query)
+            if not mcp_query.strip():
+                return _skipped_blank_query([qualified_data_source])
 
             logger.debug(
                 "[RAG] MCP RAG query: server=%s, source=%s, query_preview=%s...",
@@ -1276,15 +1416,13 @@ class UnifiedRAGService:
             if not self.rag_mcp_service:
                 raise ValueError("RAGMCPService not configured for MCP RAG queries")
 
-            query = ""
-            for msg in reversed(messages):
-                if msg.get("role") == "user":
-                    query = msg.get("content", "")
-                    break
+            mcp_query = self._resolve_query(messages, query)
+            if not mcp_query.strip():
+                return _skipped_blank_query(qualified_data_sources)
 
             mcp_response = await self.rag_mcp_service.synthesize(
                 username=username,
-                query=query,
+                query=mcp_query,
                 sources=qualified_data_sources,
             )
 

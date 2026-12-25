@@ -896,7 +896,8 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
             can tell the user which data sources could not be queried.
 
         Raises:
-            DataSourcePermissionError: Every selected group was rejected.
+            DataSourcePermissionError: A group was rejected and no group
+                returned context (the others were skipped or failed).
         """
         # Group data sources by server
         server_groups: Dict[str, List[str]] = defaultdict(list)
@@ -937,6 +938,7 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
         successful: List[Tuple[str, Any]] = []
         denials: List[DataSourcePermissionError] = []
         failures: List[str] = []
+        skipped: List[str] = []
         for (server_name, sources), result in zip(server_groups.items(), results):
             if isinstance(result, Exception):
                 if isinstance(result, DataSourcePermissionError):
@@ -954,12 +956,26 @@ class LiteLLMCaller(LiteLLMStreamingMixin):
                     f"The data source '{display}' could not be queried "
                     f"(the RAG service returned an error or could not be reached)."
                 )
+            elif getattr(result[1], "skipped", False) is True:
+                # No query text to search with (e.g. an attachment-only turn):
+                # nothing was retrieved, so leave it out rather than render an
+                # empty "Retrieved context from ..." block with citation rules.
+                skipped.append(server_name)
             else:
                 successful.append(result)
 
+        if skipped:
+            logger.info(
+                "[RAG] Retrieval skipped for %d server group(s) (no query text)",
+                len(skipped),
+            )
+
         if denials and not successful:
             # Nothing survived -- surface the denial instead of degrading to a
-            # silent non-RAG answer.
+            # silent non-RAG answer. A skipped group (no query text) retrieved
+            # nothing, so it does not count as answered: otherwise the
+            # exclusion notice, which rides in the context block, would never
+            # reach the user.
             raise denials[0]
 
         exclusions = [str(denial) for denial in denials]

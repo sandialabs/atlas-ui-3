@@ -179,3 +179,18 @@ def append_canvas_block(content: str, block: Optional[str]) -> str:
     if not content:
         return block
     return f"{content}\n\n{block}"
+
+
+def strip_canvas_blocks(text: Any) -> Any:
+    """Remove the canvas blocks folded onto the end of a message's text.
+
+    ``append_canvas_block`` only ever adds blocks after the content, so
+    everything from the first block header on is folded canvas text, not
+    the author's words. Non-strings and text without a block pass through.
+    """
+    if not isinstance(text, str):
+        return text
+    if text.startswith(_BLOCK_HEADER):
+        return ""
+    cut = text.find(f"\n\n{_BLOCK_HEADER}")
+    return text if cut < 0 else text[:cut]
