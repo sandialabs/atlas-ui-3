@@ -172,6 +172,196 @@ class TestMCPToolResultParsing:
 
         assert normalized == {"results": expected}
 
+    @pytest.mark.parametrize("via", ["data", "structured_content", "content_text"])
+    def test_normalize_keeps_a_large_object_result_without_a_results_key(self, via):
+        """A tool returning a big dict (the default for a FastMCP ``-> dict``
+        tool, and for any server that does not use the ``results`` key) must
+        reach the model whole, not as a list of its key names."""
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"id": "r1", "title": "Quarterly report", "body": "x" * 9000}
+        if via == "data":
+            raw_result = ContentOnlyResult([TextBlock(json.dumps(payload))], data=payload)
+        elif via == "structured_content":
+            raw_result = ContentOnlyResult([TextBlock(json.dumps(payload))], structured_content=payload)
+        else:
+            raw_result = ContentOnlyResult([TextBlock(json.dumps(payload))])
+
+        normalized = manager._normalize_mcp_tool_result(raw_result)
+
+        assert normalized == {"results": payload}
+
+    def test_normalize_object_fallback_leaves_out_artifact_bytes(self):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {
+            "summary": "rendered",
+            "artifacts": [{"name": "plot.png", "b64": IMAGE_DATA, "mime": "image/png"}],
+        }
+
+        normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+        artifacts, _, _ = manager._extract_v2_components(ContentOnlyResult([], structured_content=payload), "plots")
+
+        assert IMAGE_DATA not in json.dumps(normalized)
+        assert normalized == {
+            "results": {"summary": "rendered", "artifacts": [{"name": "plot.png", "mime": "image/png"}]}
+        }
+        assert [artifact["b64"] for artifact in artifacts] == [IMAGE_DATA]
+
+    def test_normalize_object_fallback_leaves_out_bytes_of_an_unnamed_artifact(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"summary": "rendered", "artifacts": [{"b64": IMAGE_DATA, "mime": "image/png"}]}
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized == {"results": {"summary": "rendered", "artifacts": [{"mime": "image/png"}]}}
+        assert "without a name" in caplog.text
+
+    def test_normalize_object_fallback_does_not_copy_metadata_or_display_into_results(self):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        small = {"answer": 42, "meta_data": {"took_ms": 3}, "display": {"open_canvas": False}}
+        large = {"answer": 42, "meta_data": {"log": "x" * 5000}}
+
+        small_normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=small))
+        large_normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=large))
+
+        assert small_normalized == {"results": {"answer": 42}, "meta_data": {"took_ms": 3}}
+        assert large_normalized["meta_data_truncated"] is True
+
+    def test_normalize_object_fallback_keeps_metadata_too_large_for_meta_data(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"answer": 42, "metadata": {"log": "x" * 5000}}
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized == {"results": payload, "meta_data_truncated": True}
+        assert "keeping it in the results" in caplog.text
+
+    def test_normalize_object_fallback_drops_oversized_metadata_when_the_answer_then_fits(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"metadata": {"log": "x" * 250_000}, "answer": 42}
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized["meta_data_truncated"] is True
+        assert "results_truncated" not in normalized
+        assert normalized["results"]["answer"] == 42
+        assert normalized["results"]["metadata"].startswith("[omitted: too large")
+        assert "leaving it out" in caplog.text
+
+    def test_object_fallback_moves_oversized_metadata_last_when_the_answer_alone_is_too_large(self, monkeypatch):
+        from atlas.modules.mcp_tools import mcp_result_processor
+
+        monkeypatch.setattr(mcp_result_processor, "MAX_OBJECT_RESULT_CHARS", 1000)
+        payload = {"metadata": {"log": "m" * 5000}, "answer": "a" * 1500}
+
+        results, truncated = mcp_result_processor._object_fallback_results(payload, meta_data_kept=False)
+
+        assert truncated is True
+        assert results.startswith('{"answer": "aaa')
+        assert "m" * 10 not in results
+
+    def test_normalize_object_fallback_keeps_a_display_that_is_not_canvas_config(self):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"answer": 42, "display": "42 widgets"}
+
+        normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+        _, display_config, _ = manager._extract_v2_components(ContentOnlyResult([], structured_content=payload), "t")
+
+        assert normalized == {"results": payload}
+        assert display_config is None
+
+    def test_normalize_object_fallback_survives_a_reference_cycle(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"id": "r1"}
+        payload["self"] = payload
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert isinstance(normalized["results"], str)
+        assert "'id': 'r1'" in normalized["results"]
+        assert "results_truncated" not in normalized
+        assert "not JSON-serializable" in caplog.text
+        json.dumps(normalized)
+
+    def test_object_fallback_survives_non_string_keys(self):
+        from atlas.modules.mcp_tools.mcp_result_processor import _object_fallback_results
+
+        results, truncated = _object_fallback_results({"id": "r1", ("a", "b"): "x"})
+
+        assert truncated is False
+        assert isinstance(results, str)
+        assert "('a', 'b'): 'x'" in results
+
+    def test_normalize_object_fallback_survives_deep_nesting(self, caplog):
+        manager = MCPToolManager.__new__(MCPToolManager)
+        nested: dict = {}
+        payload = {"id": "r1", "tree": nested}
+        for _ in range(100_000):
+            nested["child"] = {}
+            nested = nested["child"]
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized["results"] == "<unserializable tool result: dict>"
+        assert "sending a placeholder" in caplog.text
+
+    def test_object_fallback_survives_a_value_whose_repr_raises(self, caplog):
+        from atlas.modules.mcp_tools.mcp_result_processor import _object_fallback_results
+
+        class Hostile:
+            def __repr__(self):
+                raise RuntimeError("no repr")
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            results, truncated = _object_fallback_results({"id": "r1", "handle": Hostile()})
+
+        assert (results, truncated) == ("<unserializable tool result: dict>", False)
+        assert "sending a placeholder" in caplog.text
+
+    def test_object_fallback_truncates_an_unserializable_object_past_the_ceiling(self, monkeypatch):
+        from atlas.modules.mcp_tools import mcp_result_processor
+
+        monkeypatch.setattr(mcp_result_processor, "MAX_OBJECT_RESULT_CHARS", 100)
+        results, truncated = mcp_result_processor._object_fallback_results({("k",): "x" * 500})
+
+        assert truncated is True
+        assert "[truncated: result was" in results
+        assert len(results) < 200
+
+    def test_normalize_object_fallback_truncates_past_the_ceiling(self, caplog, monkeypatch):
+        from atlas.modules.mcp_tools import mcp_result_processor
+
+        monkeypatch.setattr(mcp_result_processor, "MAX_OBJECT_RESULT_CHARS", 1000)
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"id": "r1", "body": "x" * 5000}
+
+        with caplog.at_level("WARNING", logger="atlas.modules.mcp_tools.mcp_result_processor"):
+            normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized["results_truncated"] is True
+        assert normalized["results"].startswith(json.dumps(payload)[:1000])
+        assert "[truncated: result was" in normalized["results"]
+        assert len(normalized["results"]) < 1200
+        assert "over the 1000 limit" in caplog.text
+
+    def test_normalize_object_fallback_handles_a_value_that_is_not_json_serializable(self):
+        class Opaque:
+            def __str__(self):
+                return "opaque-value"
+
+        manager = MCPToolManager.__new__(MCPToolManager)
+        payload = {"id": "r1", "handle": Opaque()}
+
+        normalized = manager._normalize_mcp_tool_result(ContentOnlyResult([], structured_content=payload))
+
+        assert normalized["results"]["id"] == "r1"
+        # The tool message is built with default=str, as in mcp_execution.
+        assert '"handle": "opaque-value"' in json.dumps(normalized, ensure_ascii=False, default=str)
+
     def test_normalize_describes_an_unextractable_result_without_its_image_data(self):
         manager = MCPToolManager.__new__(MCPToolManager)
         raw_result = ContentOnlyResult([TextBlock("see the plot"), ImageBlock()], structured_content=[1])
