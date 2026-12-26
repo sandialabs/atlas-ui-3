@@ -13,6 +13,9 @@
 #   the routed list again.
 # - A server auto-approval logs and meters which choice answered it
 #   (source=switch or source=always_allow).
+# - A tool's fingerprint changes when its definition or server changes, is read
+#   live from the server rather than from the startup copy, and is withheld
+#   whenever the definition cannot be established.
 # - Existing server-side auto-approve tests still pass.
 # - Frontend: the Always allow button, its exclusions, cross-tab revoke, and
 #   publication of the list with the switch; the Always allowed tools list
@@ -81,6 +84,7 @@ code = pytest.main([
     "-p",
     "no:cacheprovider",
     "atlas/tests/test_tool_auto_approval_allowlist.py",
+    "atlas/tests/test_tool_definition_fingerprint.py",
     "atlas/tests/test_auto_approve_background.py",
     "atlas/tests/test_run_control_service.py",
 ])
