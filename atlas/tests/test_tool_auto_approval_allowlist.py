@@ -131,29 +131,29 @@ def test_list_counts_the_cap_after_cleaning():
     assert len(normalize_tool_allowlist(padded)) == MAX_ALWAYS_ALLOWED_TOOLS
 
 
-class _CountingNames(list):
-    """A wire list that counts how many entries were read."""
+def _counted(items):
+    """A wire list, and a record that gains each entry as it is read."""
+    read = []
 
-    def __init__(self, items):
-        super().__init__(items)
-        self.read = 0
+    class CountedList(list):
+        def __iter__(self):
+            for item in super().__iter__():
+                read.append(item)
+                yield item
 
-    def __iter__(self):
-        for item in super().__iter__():
-            self.read += 1
-            yield item
+    return CountedList(items), read
 
 
 def test_reading_stops_at_the_first_name_past_the_cap():
-    names = _CountingNames(f"tool_{i}" for i in range(MAX_ALLOWLIST_ENTRIES))
+    names, read = _counted(f"tool_{i}" for i in range(MAX_ALLOWLIST_ENTRIES))
     assert normalize_tool_allowlist(names) == frozenset()
-    assert names.read == MAX_ALWAYS_ALLOWED_TOOLS + 1
+    assert len(read) == MAX_ALWAYS_ALLOWED_TOOLS + 1
 
 
 def test_a_list_longer_than_the_entry_bound_is_refused_unread():
-    junk = _CountingNames([""] * (MAX_ALLOWLIST_ENTRIES + 1))
+    junk, read = _counted([""] * (MAX_ALLOWLIST_ENTRIES + 1))
     assert normalize_tool_allowlist(junk) == frozenset()
-    assert junk.read == 0
+    assert read == []
     # Up to the bound, padding still does not push a list over the cap.
     padded = [f"tool_{i}" for i in range(MAX_ALWAYS_ALLOWED_TOOLS)]
     padded += ["tool_0"] * (MAX_ALLOWLIST_ENTRIES - len(padded))
