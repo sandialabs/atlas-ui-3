@@ -335,6 +335,7 @@ export function createWebSocketHandler(deps) {
     onPromptPinState,
     onContextUsage,
     onContextCompaction,
+    onAlwaysAllowResult,
   } = deps
 
   // A run the server ended without the user stopping it (issue #1218).
@@ -1277,11 +1278,18 @@ export function createWebSocketHandler(deps) {
               // auto-approve switch must not answer it. Absent from older
               // servers, which means the old behaviour.
               auto_approvable: data.auto_approvable !== false,
+              // Always allow (#1310): whether the server can keep the choice,
+              // and why a tool the user had allowed is asking again.
+              can_always_allow: data.can_always_allow,
+              asking_again: data.asking_again,
               status: 'pending',
               timestamp: new Date().toISOString()
             }, data),
             msg => samePendingApproval(msg, data),
           )
+          break
+        case 'tool_always_allow_result':
+          if (typeof onAlwaysAllowResult === 'function') onAlwaysAllowResult(data)
           break
         case 'tool_approval_settled':
           // The request was already answered, on this tab or another. Mark the

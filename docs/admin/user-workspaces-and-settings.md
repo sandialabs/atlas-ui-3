@@ -1,6 +1,6 @@
 # Workspaces and Roaming User Settings
 
-Last updated: 2026-12-16
+Last updated: 2026-12-26
 
 Saved workspaces and each user's current working context (active workspace,
 selected tools, prompts and data sources, the RAG toggle, the active prompt,
@@ -40,9 +40,33 @@ Custom prompts and the team prompt library still require chat history.
   existing rows are untouched by the upgrade.
 - Roaming settings use one row per user in `user_settings` (migration 006),
   holding a closed JSON shape and a `version` counter.
+- Tools a user set to **Always allow** use one row per user and tool in
+  `tool_approvals` (migration 007). See
+  [Always allowed tools](#always-allowed-tools).
 - Run migrations as before: the Helm chart's `migrate` init container now runs
   whenever chat history **or** workspaces is enabled on PostgreSQL, and
   `python -m atlas.modules.chat_history.schema_migration` is unchanged.
+
+## Always allowed tools
+
+A user can set a single tool to **Always allow** on its approval card
+(issue #1310). `/api/tool-approvals` lists and removes these; nothing adds one
+except answering the card. Where they are kept depends on the deployment, not
+on a flag of their own:
+
+| Deployment | Where approvals are kept |
+| --- | --- |
+| Persistent database running | `tool_approvals`, shared by every replica |
+| No database, no Redis | Server memory, until it restarts |
+| Redis but no database | Nowhere. **Always allow** is not offered, and startup logs a warning |
+| Database configured but failed to start | Nowhere until it is back; every tool asks |
+
+Each covered call asks the tool's MCP server for its current definition and
+asks the user again if it changed since they allowed it. To remove every user's
+approval of one tool, delete its rows:
+`DELETE FROM tool_approvals WHERE tool_name = '<server_tool>'`. To make a tool
+ask everyone every time, list it under `require_approval` for its server in
+`mcp.json`, which **Always allow** never answers.
 
 ## Multiple replicas
 
@@ -200,7 +224,9 @@ Failures are never reported as success:
   an identity can never share one row. Another
   user's workspace id answers 404, so ids cannot be probed.
 - Workspaces and settings store references (tool, source, prompt and model
-  keys), never credentials or permission grants. When a context is restored,
+  keys), never credentials or permission grants. The one stored permission is
+  `tool_approvals`, which is separate: it is never part of a saved context, and
+  the server checks it against the tool's live definition on every call. When a context is restored,
   the browser keeps only what the current config offers this user (already
   filtered by group and compliance level) and tells the user what it could
   not restore; the server re-checks authorization on every chat turn anyway.
@@ -242,4 +268,5 @@ next time it loads ATLAS.
 
 - [Workspaces (user guide)](../user-guide/workspaces/README.md)
 - [Chat History Persistence](chat-history.md)
+- [Per-tool Always Allow (design note)](../developer/design-notes/per-tool-auto-approve-2026-12-14.md)
 - [Deploying with Helm](helm-chart.md)

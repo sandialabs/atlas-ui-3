@@ -26,7 +26,6 @@ const h = vi.hoisted(() => ({
   connected: true,
   settingsLoaded: false,
   autoApprove: false,
-  toolNames: [],
   updateSettings: vi.fn((patch) => patch),
 }))
 
@@ -104,10 +103,10 @@ vi.mock('../hooks/chat/useFiles', () => ({
 
 vi.mock('../hooks/useSettings', () => ({
   useSettings: () => ({
-    settings: { autoApproveTools: h.autoApprove, autoApproveToolNames: h.toolNames },
+    settings: { autoApproveTools: h.autoApprove },
     updateSettings: h.updateSettings,
     isLoaded: h.settingsLoaded,
-    readLatestSettings: () => h.latest || { autoApproveTools: h.autoApprove, autoApproveToolNames: h.toolNames },
+    readLatestSettings: () => h.latest || { autoApproveTools: h.autoApprove },
   }),
 }))
 
@@ -128,7 +127,6 @@ beforeEach(() => {
   h.connected = true
   h.settingsLoaded = false
   h.autoApprove = false
-  h.toolNames = []
   h.latest = null
 })
 
@@ -197,7 +195,7 @@ describe('auto-approve is announced when the socket connects', () => {
         (call) => call[0]?.type === 'auto_approve_tools',
       )
       expect(announces.length).toBeGreaterThan(1)
-      expect(announces[0][0]).toEqual({ type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: [] })
+      expect(announces[0][0]).toEqual({ type: 'auto_approve_tools', enabled: false })
     })
     expect(attempts).toBeGreaterThan(1)
   })
@@ -206,29 +204,29 @@ describe('auto-approve is announced when the socket connects', () => {
     h.connected = true
     h.settingsLoaded = true
     h.autoApprove = true
-    h.latest = { autoApproveTools: false, autoApproveToolNames: [] }
+    h.latest = { autoApproveTools: false }
     renderChat()
     await waitFor(() => {
       const announces = h.sendMessage.mock.calls.filter(
         (call) => call[0]?.type === 'auto_approve_tools',
       )
-      expect(announces[0][0]).toEqual({ type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: [] })
+      expect(announces[0][0]).toEqual({ type: 'auto_approve_tools', enabled: false })
     })
   })
 
-  it('leaves the Always allow list out when this device never chose (#1310)', async () => {
-    // A second browser or cleared storage: no list stored here. Sending []
-    // would revoke the list another device set on every live run.
+  it('never sends a tool list a browser still has stored (#1310)', async () => {
+    // Always allow lives on the server. A device that kept a list from
+    // anywhere must have no frame that could put a removed tool back.
     h.connected = true
     h.settingsLoaded = true
-    h.toolNames = null
+    h.latest = { autoApproveTools: false, autoApproveToolNames: ['docs_search'] }
     const { result } = renderChat()
     await waitFor(() => {
       expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: false })
     })
     act(() => { result.current.sendChatMessage('do a task') })
-    const payload = h.sendMessage.mock.calls.find((call) => call[0]?.type === 'chat')[0]
-    expect(payload).not.toHaveProperty('auto_approve_tool_names')
+    expect(h.sendMessage.mock.calls.some((call) => call[0]?.type === 'chat')).toBe(true)
+    expect(JSON.stringify(h.sendMessage.mock.calls)).not.toContain('docs_search')
   })
 
   it('forwards a change another tab made on this socket', async () => {
@@ -237,7 +235,7 @@ describe('auto-approve is announced when the socket connects', () => {
     h.autoApprove = true
     const { rerender } = renderChat()
     await waitFor(() => {
-      expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: true, auto_approve_tool_names: [] })
+      expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: true })
     })
     h.sendMessage.mockClear()
 
@@ -246,58 +244,12 @@ describe('auto-approve is announced when the socket connects', () => {
     rerender()
 
     await waitFor(() => {
-      expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: [] })
+      expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: false })
     })
     // Re-rendering with the same value sends nothing more.
     h.sendMessage.mockClear()
     rerender()
     expect(h.sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'auto_approve_tools' }))
-  })
-
-  it('carries the Always allow list on the chat frame (#1310)', () => {
-    h.toolNames = ['docs_search']
-    const { result } = renderChat()
-    act(() => { result.current.sendChatMessage('do a task') })
-
-    const payload = h.sendMessage.mock.calls.find((call) => call[0]?.type === 'chat')[0]
-    expect(payload.auto_approve_tools).toBe(false)
-    expect(payload.auto_approve_tool_names).toEqual(['docs_search'])
-  })
-
-  it('publishes a change to the Always allow list with the switch (#1310)', async () => {
-    h.connected = true
-    h.settingsLoaded = true
-    const { result } = renderChat()
-    await waitFor(() => {
-      expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: [] })
-    })
-    h.sendMessage.mockClear()
-    h.updateSettings.mockReturnValueOnce({ autoApproveTools: false, autoApproveToolNames: ['docs_search'] })
-
-    act(() => { result.current.updateSettings({ autoApproveToolNames: ['docs_search'] }) })
-
-    expect(h.sendMessage).toHaveBeenCalledWith({
-      type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: ['docs_search'],
-    })
-  })
-
-  it('forwards a list another tab changed on this socket (#1310)', async () => {
-    h.connected = true
-    h.settingsLoaded = true
-    const { rerender } = renderChat()
-    await waitFor(() => {
-      expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: [] })
-    })
-    h.sendMessage.mockClear()
-
-    h.toolNames = ['docs_search']
-    rerender()
-
-    await waitFor(() => {
-      expect(h.sendMessage).toHaveBeenCalledWith({
-        type: 'auto_approve_tools', enabled: false, auto_approve_tool_names: ['docs_search'],
-      })
-    })
   })
 
   it('stops retrying a failing announcement after a bounded number of tries', async () => {

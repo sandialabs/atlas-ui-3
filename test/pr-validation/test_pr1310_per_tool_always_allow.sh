@@ -2,24 +2,27 @@
 # Test script for issue #1310: per-tool "Always allow" auto-approval
 #
 # Test plan:
-# - A tool the user set to Always allow runs without an approval request,
-#   with the switch off, on a tracked run and on a call with no run.
-# - A tool that is not on the list still asks.
-# - An admin-required tool, a hook escalation and a launched child still ask
-#   even when the tool is on the list.
-# - The list is validated (strings only, bounded, oversized list refused) and
-#   an absent field leaves the stored list unchanged.
-# - A change reaches runs owned by another replica, and the owner validates
-#   the routed list again.
-# - A server auto-approval logs and meters which choice answered it
-#   (source=switch or source=always_allow).
+# - Always allow on a tool's card covers its later calls; a plain Approve, a
+#   rejection, or a flag the card did not offer does not.
+# - User isolation: another user on the same browser is asked, and the first
+#   user's approval is still there when they return.
+# - Stale devices: after a removal, a device that reconnects and starts a chat
+#   with its old list is asked. A removal reaches a run already in progress.
+# - A changed definition asks again and says why, also when it changed while
+#   the card was open. One that cannot be read asks.
+# - An admin-required tool, a hook escalation and a launched child still ask.
 # - A tool's fingerprint changes when its definition or server changes, is read
 #   live from the server rather than from the startup copy, and is withheld
 #   whenever the definition cannot be established.
+# - Storage: both stores, the routes (read and remove only), which store a
+#   deployment gets, and migration 007.
+# - A server auto-approval logs and meters which choice answered it.
 # - Existing server-side auto-approve tests still pass.
-# - Frontend: the Always allow button, its exclusions, cross-tab revoke, and
-#   publication of the list with the switch; the Always allowed tools list
-#   in General settings (Remove, Remove all, Reset).
+# - Frontend: the Always allow button and its exclusions, no list kept or sent
+#   by the browser, and the Always allowed tools list in General settings.
+#
+# Two replicas: test/multireplica/test_always_allow_across_replicas.py, run
+# with test/multireplica_tests.sh.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -83,7 +86,8 @@ code = pytest.main([
     "-q",
     "-p",
     "no:cacheprovider",
-    "atlas/tests/test_tool_auto_approval_allowlist.py",
+    "atlas/tests/test_always_allow_gate.py",
+    "atlas/tests/test_tool_approval_storage.py",
     "atlas/tests/test_tool_definition_fingerprint.py",
     "atlas/tests/test_auto_approve_background.py",
     "atlas/tests/test_run_control_service.py",

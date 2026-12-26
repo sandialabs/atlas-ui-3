@@ -40,11 +40,6 @@ from atlas.domain.errors import (
 )
 from atlas.domain.messages.models import MessageType, ToolResult
 from atlas.domain.sessions.models import SAVE_FLOOR_CONTEXT_KEY, Session
-from atlas.domain.tool_auto_approval import (
-    TOOL_NAMES_FIELD,
-    allowlist_to_wire,
-    normalize_tool_allowlist,
-)
 from atlas.hooks import HookEvent, get_hook_manager
 from atlas.interfaces.events import EventPublisher
 from atlas.interfaces.llm import LLMProtocol
@@ -622,11 +617,6 @@ class ChatService:
         # anything other than True stays off. Popped so it is not forwarded
         # as an unexpected orchestrator argument.
         auto_approve_tools = kwargs.pop("auto_approve_tools", False) is True
-        # The tools the user marked "Always allow" (issue #1310). Revalidated
-        # here, since a direct caller may pass anything.
-        auto_approve_tool_names = normalize_tool_allowlist(
-            kwargs.pop("auto_approve_tool_names", None)
-        ) or frozenset()
 
         # Log sensitive content only at DEBUG level for development/testing
         if logger.isEnabledFor(logging.DEBUG):
@@ -676,7 +666,6 @@ class ChatService:
         # A websocket turn is a run, and the tool gate reads the switch from
         # the run's record, which a toggle updates while the turn executes.
         session.context["auto_approve_tools"] = auto_approve_tools
-        session.context[TOOL_NAMES_FIELD] = allowlist_to_wire(auto_approve_tool_names)
 
         # Rewind / edit-and-resubmit is the one turn that legitimately ends with
         # fewer messages than are stored: it drops the edited prompt and

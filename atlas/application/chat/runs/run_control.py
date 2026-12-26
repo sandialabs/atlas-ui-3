@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Awaitable, Callable, Dict, FrozenSet, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional
 from uuid import UUID
 
 from atlas.application.chat.runs.control_bus import (
@@ -43,11 +43,6 @@ from atlas.application.chat.runs.registry import (
     busy_message_for,
 )
 from atlas.core.user_identity import normalize_user_email
-from atlas.domain.tool_auto_approval import (
-    COMMAND_TOOL_NAMES_FIELD,
-    allowlist_to_wire,
-    normalize_tool_allowlist,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -167,12 +162,7 @@ class RunControlService:
         """
         if actor.get("kind") != "user" or not actor.get("email"):
             return reply(False, "run_not_found", "No such run.")
-        changed = self._registry().set_auto_approve_user_tools(
-            actor["email"],
-            args.get("enabled") is True,
-            # Validated again here: the command crossed a process boundary.
-            normalize_tool_allowlist(args.get(COMMAND_TOOL_NAMES_FIELD)),
-        )
+        changed = self._registry().set_auto_approve_user_tools(actor["email"], args.get("enabled") is True)
         return reply(True, changed=changed)
 
     async def _steer(self, run_id: str, actor: Dict[str, Any], args: Dict[str, Any],
@@ -459,12 +449,7 @@ async def route_approval(entry: Dict[str, Any], user_email: str, invocation_id: 
     return await _send(entry, APPROVAL, user_actor(user_email), args, request_id=request_id)
 
 
-async def route_auto_approve(
-    entry: Dict[str, Any],
-    user_email: str,
-    enabled: bool,
-    tool_names: Optional[FrozenSet[str]] = None,
-) -> Dict[str, Any]:
+async def route_auto_approve(entry: Dict[str, Any], user_email: str, enabled: bool) -> Dict[str, Any]:
     """Send the user's auto-approve switch to the owner of ``entry``'s run.
 
     ``entry`` is one of the user's live runs there; it addresses the replica
@@ -472,8 +457,4 @@ async def route_auto_approve(
     user's runs it holds. A fresh request id per send: each toggle is its own
     command, and the owner applying it twice changes nothing.
     """
-    args: Dict[str, Any] = {"enabled": enabled is True}
-    if tool_names is not None:
-        # Omitted when unchanged, so an owner keeps the list it has.
-        args[COMMAND_TOOL_NAMES_FIELD] = allowlist_to_wire(tool_names)
-    return await _send(entry, AUTO_APPROVE, user_actor(user_email), args)
+    return await _send(entry, AUTO_APPROVE, user_actor(user_email), {"enabled": enabled is True})

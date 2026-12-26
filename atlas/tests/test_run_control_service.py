@@ -624,36 +624,3 @@ async def test_auto_approve_toggle_never_reaches_another_users_run(cluster):
     mine = await cluster.run()
     await set_auto_approve(RunRegistry(), OTHER, True)
     assert cluster.registry.get(mine.run_id).auto_approve_user_tools is False
-
-
-async def test_always_allow_list_reaches_the_owned_run_on_another_replica(cluster):
-    """Issue #1310: the per-tool list travels with the switch."""
-    from atlas.application.chat.runs.commands import set_auto_approve
-
-    record = await cluster.run()
-    await set_auto_approve(RunRegistry(), OWNER, False, frozenset({"search_lookup"}))
-    owned = cluster.registry.get(record.run_id)
-    assert owned.auto_approve_user_tools is False
-    assert owned.auto_approve_tool_names == frozenset({"search_lookup"})
-    # A sender that does not carry the list leaves it alone.
-    await set_auto_approve(RunRegistry(), OWNER, True)
-    owned = cluster.registry.get(record.run_id)
-    assert owned.auto_approve_user_tools is True
-    assert owned.auto_approve_tool_names == frozenset({"search_lookup"})
-    # An empty list revokes every per-tool choice.
-    await set_auto_approve(RunRegistry(), OWNER, True, frozenset())
-    assert cluster.registry.get(record.run_id).auto_approve_tool_names == frozenset()
-
-
-async def test_owner_revalidates_a_routed_always_allow_list(cluster):
-    """The command crossed a process boundary, so the owner checks it again."""
-    record = await cluster.run()
-    answer = cluster.service._auto_approve(
-        user_actor(OWNER),
-        {"enabled": False, "tool_names": ["ok_tool", 7, "", None, "x" * 300]},
-    )
-    assert answer["ok"] is True
-    assert cluster.registry.get(record.run_id).auto_approve_tool_names == frozenset({"ok_tool"})
-    # Not a list: unchanged rather than cleared.
-    cluster.service._auto_approve(user_actor(OWNER), {"enabled": False, "tool_names": "ok_tool"})
-    assert cluster.registry.get(record.run_id).auto_approve_tool_names == frozenset({"ok_tool"})

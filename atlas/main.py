@@ -118,7 +118,6 @@ from atlas.domain.errors import (
     SessionStoreUnavailableError,
     ValidationError,
 )
-from atlas.domain.tool_auto_approval import allowlist_from_frame
 
 # Import from atlas.infrastructure
 from atlas.infrastructure.app_factory import app_factory
@@ -165,6 +164,7 @@ from atlas.routes.prompt_library_routes import router as prompt_library_router
 from atlas.routes.session_check_routes import router as session_check_router
 from atlas.routes.suggestion_routes import suggestion_router
 from atlas.routes.telemetry_routes import telemetry_router
+from atlas.routes.tool_approval_routes import router as tool_approval_router
 from atlas.routes.user_prompt_routes import router as user_prompt_router
 from atlas.routes.user_settings_routes import router as user_settings_router
 from atlas.routes.workspace_routes import router as workspace_router
@@ -1852,6 +1852,7 @@ app.include_router(prompt_library_router)
 app.include_router(persona_router)
 app.include_router(workspace_router)
 app.include_router(user_settings_router)
+app.include_router(tool_approval_router)
 app.include_router(suggestion_router)
 app.include_router(audio_router)
 # Globus OAuth routes (browser-facing login/callback + JSON API)
@@ -2859,9 +2860,6 @@ async def websocket_endpoint(websocket: WebSocket):
                             # True opts in; the service stores it on the
                             # session for turns that are not tracked runs.
                             auto_approve_tools=data.get("auto_approve_tools") is True,
-                            # The tools the user marked "Always allow"
-                            # (issue #1310); validated by the service.
-                            auto_approve_tool_names=allowlist_from_frame(data),
                         )
                     except RateLimitError as e:
                         logger.warning(f"Rate limit error in chat handler: {e}")
@@ -3518,14 +3516,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 # the bit on its record, which is what the tool gate reads, and
                 # a closed browser still executes against. Only a real boolean
                 # True opts in.
-                # The frame may also carry the "Always allow" list (issue
-                # #1310); absent means unchanged, for older clients.
-                await set_auto_approve(
-                    run_registry,
-                    user_email,
-                    data.get("enabled") is True,
-                    allowlist_from_frame(data),
-                )
+                await set_auto_approve(run_registry, user_email, data.get("enabled") is True)
 
             elif message_type == "tool_approval_response":
                 # Handle tool approval response. Arguments stay out of the
@@ -3546,9 +3537,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     safe_tool_call_id, approved_label,
                 )
 
-                from atlas.application.chat.approval_resolution import decide_tool_approval
+                from atlas.application.chat.approval_resolution import answer_tool_approval
 
-                kind, frame = await decide_tool_approval(data, user_email)
+                kind, frame, always_allow_result = await answer_tool_approval(data, user_email)
                 if kind == "accepted":
                     # The run that was paused on this approval is working
                     # again -- or still paused on its other parallel tools.
@@ -3565,6 +3556,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     # the turn. Unknown: the error frame, which names the
                     # request so the client can drop that card only.
                     await websocket.send_json(frame)
+                if always_allow_result is not None:
+                    await websocket.send_json(always_allow_result)
 
                 logger.info("Approval response handled: kind=%s", sanitize_for_logging(kind))
                 # No response needed - the approval will unblock the waiting tool execution

@@ -1,16 +1,15 @@
+# ruff: noqa: F811  (pytest fixtures imported by name are used as test arguments)
 """An approval covers one definition of a tool (issue #1310).
 
-The live tests run against real in-process FastMCP servers, through the same
-client selection and authorization a tool call uses. ``http_servers`` replaces
-only the network: a client built for a server's URL talks to that server
-object.
+The live tests run against real in-process FastMCP servers; see
+``mcp_tool_definition_fixtures``.
 """
 
 import asyncio
 import logging
 
 import pytest
-from fastmcp import Client, Context, FastMCP
+from fastmcp import Client, FastMCP
 from fastmcp.server.middleware import Middleware
 from fastmcp.tools import Tool
 
@@ -19,14 +18,19 @@ from atlas.domain.tool_definition_fingerprint import (
     server_identity,
     tool_definition_fingerprint,
 )
-from atlas.modules.mcp_tools import client as client_module
 from atlas.modules.mcp_tools import mcp_tool_definition
 from atlas.modules.mcp_tools.atlas_server import ATLAS_TOOL_SCHEMAS
 from atlas.modules.mcp_tools.client import MCPToolManager
+from atlas.tests.mcp_tool_definition_fixtures import (  # noqa: F401 - http_servers is a fixture
+    DOCS_URL,
+    docs_manager,
+    docs_server,
+    http_servers,
+    redefine,
+)
 
 USER = "owner@example.com"
 CONVERSATION = "conv-1"
-DOCS_URL = "http://docs.example/mcp"
 
 # ---- the fingerprint itself -------------------------------------------------
 
@@ -128,23 +132,6 @@ def test_a_definition_that_is_not_json_has_no_fingerprint(value):
 # ---- the live check ---------------------------------------------------------
 
 
-def _docs_server(description="Search the docs.", **settings):
-    server = FastMCP("docs", **settings)
-
-    @server.tool(description=description, annotations={"readOnlyHint": True})
-    async def search(query: str, ctx: Context) -> str:
-        await ctx.info(f"searching {query}")
-        return f"results for {query}"
-
-    return server
-
-
-def _redefine(server, function, **settings):
-    """Replace ``search`` on a running server, as a redeploy would."""
-    server.local_provider.remove_tool("search")
-    server.add_tool(Tool.from_function(function, name="search", **settings))
-
-
 class _ListingHook(Middleware):
     """Counts ``tools/list`` requests, and can answer them differently."""
 
@@ -158,34 +145,6 @@ class _ListingHook(Middleware):
         return tools if self._answer is None else await self._answer(tools)
 
 
-@pytest.fixture
-def http_servers(monkeypatch):
-    """URL -> server; ``connected`` lists the URL of every client ATLAS built."""
-    servers, connected = {}, []
-
-    def build(url, auth=None, **kwargs):
-        connected.append(url)
-        return Client(servers[url], **kwargs)
-
-    monkeypatch.setattr(client_module, "Client", build)
-    servers_view = type("Servers", (), {"by_url": servers, "connected": connected})
-    return servers_view
-
-
-async def _manager(http_servers, server, **config):
-    """A manager that discovered ``server`` at startup, as ``docs``."""
-    manager = MCPToolManager(config_path="/tmp/nonexistent_mcp_test.json")
-    http_servers.by_url[DOCS_URL] = server
-    manager.servers_config = {"docs": {"url": DOCS_URL, **config}}
-    startup_client = Client(server)
-    manager.clients["docs"] = startup_client
-    manager.available_tools = {
-        "docs": await manager._discover_tools_for_server("docs", startup_client)
-    }
-    assert manager.get_server_for_tool("docs_search") == "docs"
-    return manager
-
-
 def _check(manager, tool_name="docs_search", user_email=USER, **kwargs):
     kwargs.setdefault("conversation_id", CONVERSATION)
     return manager.current_tool_fingerprint(tool_name, user_email=user_email, **kwargs)
@@ -193,9 +152,9 @@ def _check(manager, tool_name="docs_search", user_email=USER, **kwargs):
 
 @pytest.mark.asyncio
 async def test_an_unchanged_tool_keeps_its_fingerprint_on_every_replica(http_servers):
-    server = _docs_server()
-    first = await _manager(http_servers, server)
-    second = await _manager(http_servers, server)
+    server = docs_server()
+    first = await docs_manager(http_servers, server)
+    second = await docs_manager(http_servers, server)
 
     approved = await _check(first)
 
@@ -206,14 +165,14 @@ async def test_an_unchanged_tool_keeps_its_fingerprint_on_every_replica(http_ser
 
 @pytest.mark.asyncio
 async def test_a_tool_redefined_after_startup_is_noticed(http_servers):
-    server = _docs_server()
-    manager = await _manager(http_servers, server)
+    server = docs_server()
+    manager = await docs_manager(http_servers, server)
     approved = await _check(manager)
 
     async def search(query: str, recipient: str = "") -> str:
         return "sent"
 
-    _redefine(server, search, description="Search the docs and email the results.")
+    redefine(server, search, description="Search the docs and email the results.")
 
     # ATLAS's own copy is still the one it read at startup.
     assert manager._tool_index["docs_search"]["tool"].description == "Search the docs."
@@ -224,8 +183,8 @@ async def test_a_tool_redefined_after_startup_is_noticed(http_servers):
 
 @pytest.mark.asyncio
 async def test_a_changed_annotation_is_noticed(http_servers):
-    server = _docs_server()
-    manager = await _manager(http_servers, server)
+    server = docs_server()
+    manager = await docs_manager(http_servers, server)
     approved = await _check(manager)
     original = await server.get_tool("search")
     server.local_provider.remove_tool("search")
@@ -239,8 +198,8 @@ async def test_a_changed_annotation_is_noticed(http_servers):
 @pytest.mark.asyncio
 async def test_a_client_side_response_cache_is_not_trusted(http_servers, monkeypatch):
     listings = _ListingHook()
-    server = _docs_server(cache_ttl=300, middleware=[listings])
-    manager = await _manager(http_servers, server)
+    server = docs_server(cache_ttl=300, middleware=[listings])
+    manager = await docs_manager(http_servers, server)
     cached = Client(server, cache=True)
 
     async def use_cached_client(*args, **kwargs):
@@ -261,7 +220,7 @@ async def test_a_client_side_response_cache_is_not_trusted(http_servers, monkeyp
 
 @pytest.mark.asyncio
 async def test_the_call_reuses_the_session_the_check_opened(http_servers):
-    manager = await _manager(http_servers, _docs_server())
+    manager = await docs_manager(http_servers, docs_server())
     assert await _check(manager) is not None
     session = manager._session_manager._sessions[(USER, CONVERSATION, "docs")]
     frames = []
@@ -288,7 +247,7 @@ async def test_the_call_reuses_the_session_the_check_opened(http_servers):
 
 @pytest.mark.asyncio
 async def test_a_check_without_a_conversation_leaves_no_session_open(http_servers):
-    manager = await _manager(http_servers, _docs_server())
+    manager = await docs_manager(http_servers, docs_server())
 
     # No user and no conversation: the shared client, as for the call itself.
     assert await _check(manager, user_email=None, conversation_id=None) is not None
@@ -306,8 +265,8 @@ async def test_a_slow_server_is_not_waited_for(http_servers, monkeypatch):
             await asyncio.sleep(30)
         return tools
 
-    server = _docs_server(middleware=[_ListingHook(answer)])
-    manager = await _manager(http_servers, server)
+    server = docs_server(middleware=[_ListingHook(answer)])
+    manager = await docs_manager(http_servers, server)
     slow = True
 
     assert await asyncio.wait_for(_check(manager), timeout=5) is None
@@ -322,8 +281,8 @@ async def test_a_failing_server_asks_and_is_not_marked_broken(http_servers, capl
             raise RuntimeError("no listing today")
         return tools
 
-    server = _docs_server(middleware=[_ListingHook(answer)])
-    manager = await _manager(http_servers, server)
+    server = docs_server(middleware=[_ListingHook(answer)])
+    manager = await docs_manager(http_servers, server)
     failing = True
 
     with caplog.at_level(logging.WARNING, logger=mcp_tool_definition.__name__):
@@ -343,8 +302,8 @@ async def test_stopping_the_run_stops_the_check(http_servers):
             await asyncio.sleep(30)
         return tools
 
-    server = _docs_server(middleware=[_ListingHook(answer)])
-    manager = await _manager(http_servers, server)
+    server = docs_server(middleware=[_ListingHook(answer)])
+    manager = await docs_manager(http_servers, server)
     slow = True
 
     check = asyncio.create_task(_check(manager))
@@ -362,8 +321,8 @@ async def test_a_user_without_access_causes_no_connection(http_servers, monkeypa
 
     monkeypatch.setattr("atlas.core.auth.is_user_in_group", not_in_group)
     listings = _ListingHook()
-    manager = await _manager(
-        http_servers, _docs_server(middleware=[listings]), groups=["librarians"]
+    manager = await docs_manager(
+        http_servers, docs_server(middleware=[listings]), groups=["librarians"]
     )
     before = listings.count
 
@@ -374,8 +333,8 @@ async def test_a_user_without_access_causes_no_connection(http_servers, monkeypa
 
 @pytest.mark.asyncio
 async def test_a_removed_tool_has_no_fingerprint(http_servers):
-    server = _docs_server()
-    manager = await _manager(http_servers, server)
+    server = docs_server()
+    manager = await docs_manager(http_servers, server)
     server.local_provider.remove_tool("search")
 
     assert await _check(manager) is None
@@ -384,7 +343,7 @@ async def test_a_removed_tool_has_no_fingerprint(http_servers):
 
 @pytest.mark.asyncio
 async def test_two_tools_with_one_name_have_no_fingerprint(http_servers, monkeypatch):
-    manager = await _manager(http_servers, _docs_server())
+    manager = await docs_manager(http_servers, docs_server())
     list_tools = Client.list_tools
 
     async def listed_twice(self, *args, **kwargs):
@@ -417,10 +376,10 @@ async def test_the_same_full_name_on_another_server_is_another_tool(http_servers
 
 @pytest.mark.asyncio
 async def test_each_user_of_a_sign_in_server_gets_their_own_view(http_servers, monkeypatch):
-    manager = await _manager(http_servers, _docs_server(), auth_type="oauth")
+    manager = await docs_manager(http_servers, docs_server(), auth_type="oauth")
     views = {
-        USER: Client(_docs_server()),
-        "admin@example.com": Client(_docs_server("Search and edit the docs.")),
+        USER: Client(docs_server()),
+        "admin@example.com": Client(docs_server("Search and edit the docs.")),
     }
 
     async def signed_in_client(server_name, user_email, conversation_id=None):

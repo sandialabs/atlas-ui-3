@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional, Tuple
 
+from atlas.application.chat.always_allow import ALREADY_ANSWERED, remember_always_allow
 from atlas.application.chat.approval_manager import get_approval_manager
 from atlas.application.chat.runs.execution_state import (
     approval_storage_key,
@@ -34,6 +35,7 @@ def _frame(outcome: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
         "invocation_id": outcome.get("invocation_id") or data.get("invocation_id"),
         "run_id": outcome.get("run_id") or data.get("run_id"),
         "status": outcome.get("status") or ("approved" if outcome.get("approved") else "rejected"),
+        "always_allow": outcome.get("always_allow") is True,
     }
 
 
@@ -71,6 +73,9 @@ def _outcome(data: Dict[str, Any], request=None, user_email: Optional[str] = Non
         "run_id": run_id,
         "user_email": normalize_user_email(owner),
         "status": "approved" if approved else "rejected",
+        # Kept so a later answer from another tab can be told whether its own
+        # Always allow was the one that counted (issue #1310).
+        "always_allow": approved and data.get("always_allow") is True,
     }
 
 
@@ -131,6 +136,64 @@ async def _pending_matches(user_email: str, data: Dict[str, Any]):
                     continue
                 matches.append(request)
     return matches
+
+
+async def _offered_definition(data: Dict[str, Any], user_email: str) -> Optional[Tuple[str, str]]:
+    """The tool and definition fingerprint of the request ``data`` answers.
+
+    From this server's own request, or its copy in the shared store when
+    another replica runs the call; never from the answer. None when the request
+    is not this user's, or did not offer Always allow.
+    """
+    request = get_approval_manager().find_open_request(
+        data.get("tool_call_id"), data.get("invocation_id"), data.get("run_id"), user_email
+    )
+    if request is not None:
+        if not _owns(request.user_email, user_email):
+            return None
+        name, fingerprint = request.tool_name, request.definition_fingerprint
+    else:
+        matches = await _pending_matches(user_email, data)
+        if len(matches) != 1:
+            return None
+        name, fingerprint = matches[0].get("tool_name"), matches[0].get("definition_fingerprint")
+    return (name, fingerprint) if name and fingerprint else None
+
+
+async def answer_tool_approval(
+    data: Dict[str, Any], user_email: str
+) -> Tuple[Kind, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Decide one approval response and keep its Always allow choice.
+
+    Returns :func:`decide_tool_approval`'s pair and the
+    ``tool_always_allow_result`` frame for the answering page, or None when
+    there is nothing to tell it.
+
+    The replica that takes the answer saves the choice right away. Leaving it
+    to the replica running the call would let one that stalled save an old
+    answer after the user had already removed the tool.
+    """
+    asked = bool(data.get("approved")) and data.get("always_allow") is True
+    offered = await _offered_definition(data, user_email) if asked else None
+    kind, frame = await decide_tool_approval(data, user_email)
+    if not asked:
+        return kind, frame, None
+    if kind in ("accepted", "recorded") and offered:
+        tool_name, fingerprint = offered
+        not_saved = await remember_always_allow(tool_name, user_email, fingerprint)
+    elif kind == "duplicate" and not (frame or {}).get("always_allow"):
+        # Another tab's answer counted, and it did not choose Always allow.
+        tool_name, not_saved = None, ALREADY_ANSWERED
+    else:
+        return kind, frame, None
+    # No run or conversation id: this reports on the page's own click, also
+    # when it has moved to another conversation since.
+    return kind, frame, {
+        "type": "tool_always_allow_result",
+        "tool_name": tool_name,
+        "saved": not_saved is None,
+        "reason": not_saved,
+    }
 
 
 async def decide_tool_approval(data: Dict[str, Any], user_email: str) -> Tuple[Kind, Optional[Dict[str, Any]]]:

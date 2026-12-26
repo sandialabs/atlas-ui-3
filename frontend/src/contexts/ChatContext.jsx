@@ -41,12 +41,7 @@ import { resolveTurnDataSources } from '../utils/ragSources'
 import { SEARCH_TOOL, ATLAS_SERVER, CANVAS_TOOL, migrateToolName } from '../constants/atlasTools'
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
-import {
-	autoApprovePublication,
-	autoApprovePublicationKey,
-	autoApproveToolNamesField,
-	clientMayAutoApprove,
-} from '../utils/toolApproval'
+import { ALWAYS_ALLOW_CHANGED_EVENT, alwaysAllowNotSavedText, clientMayAutoApprove } from '../utils/toolApproval'
 import {
 	enqueueElicitation as enqueueElicitationRequest,
 	settleElicitation as settleElicitationRequest,
@@ -934,11 +929,9 @@ export const ChatProvider = ({ children }) => {
 		if (typeof ctx.save_mode === 'string') setSaveMode(ctx.save_mode)
 		applyThemeSettings?.(ctx)
 		if (typeof ctx.auto_approve_tools === 'boolean') {
-			const next = updateSettings({ autoApproveTools: ctx.auto_approve_tools })
+			updateSettings({ autoApproveTools: ctx.auto_approve_tools })
 			// The server-side run state follows the restored choice at once.
-			// The frame carries the switch with this browser's Always allow
-			// list (#1310), which stays on the device and does not roam.
-			publishAutoApproveRef.current?.(autoApprovePublication(next || readLatestSettingsRef.current?.()))
+			publishAutoApproveRef.current?.(ctx.auto_approve_tools)
 		}
 	}, [updateSettings, applyWorkingContext, workspacesEnabled, setActiveWorkspaceId, setConfigModel, resetCurrentModelToDefault, currentModelAuto, agentModeAvailable, setAgentModeEnabled, complianceEnabled, complianceRequired, storeComplianceFilter, setSaveMode, applyThemeSettings])
 	const revalidateServerWorkingContext = useCallback(ctx => {
@@ -1165,6 +1158,11 @@ export const ChatProvider = ({ children }) => {
 			retrySteer: (errorFrame) => {
 				const frame = takeSteerRetry(steerRetryRef.current, errorFrame)
 				return !!frame && !!sendMessageRef.current && !!sendMessageRef.current(frame)
+			},
+			// An Always allow answer was kept, or not (#1310).
+			onAlwaysAllowResult: (data) => {
+				if (data?.saved) window.dispatchEvent(new Event(ALWAYS_ALLOW_CHANGED_EVENT))
+				else toast.info(alwaysAllowNotSavedText(data))
 			},
 			onRunStatus: (data) => {
 				if (data?.type === 'run_started' && !activeConversationIdRef.current) {
@@ -1810,10 +1808,6 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// the cross-tab forward do: render state can lag another tab's
 			// off-toggle and would admit the run with the older bit.
 			auto_approve_tools: (readLatestSettingsRef.current?.() || settings)?.autoApproveTools === true,
-			// The tools the user set to Always allow (#1310), recorded on the
-			// run with the switch and subject to the same server-side gates.
-			// Left out when this device holds no choice.
-			...autoApproveToolNamesField(autoApprovePublication(readLatestSettingsRef.current?.() || settings)),
 			compliance_level_filter: selections.complianceLevelFilter,
 			save_mode: saveMode,
 			// Backward compat: backend still checks incognito for older clients
@@ -3525,19 +3519,13 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	// A failed send stays pending. A reload drops that ref, so each new
 	// connection also sends the saved setting and retries until the socket
 	// accepts it. Either way the frame only updates runs on this process.
-	// The frame carries the switch and the Always allow list together (#1310),
-	// so a run never holds one without the other.
-	const publishAutoApprove = useCallback((publication) => {
+	const publishAutoApprove = useCallback((enabled) => {
 		const sent = sendMessageRef.current?.({
 			type: 'auto_approve_tools',
-			enabled: publication?.enabled === true,
-			// Left out when this device holds no Always allow choice, so a
-			// second browser or cleared storage cannot revoke the list
-			// another device set.
-			...autoApproveToolNamesField(publication),
+			enabled: enabled === true,
 		}) === true
-		pendingAutoApproveRef.current = sent ? null : publication
-		if (sent) lastPublishedAutoApproveRef.current = autoApprovePublicationKey(publication)
+		pendingAutoApproveRef.current = sent ? null : enabled === true
+		if (sent) lastPublishedAutoApproveRef.current = enabled === true
 		return sent
 	}, [])
 	publishAutoApproveRef.current = publishAutoApprove
@@ -3547,10 +3535,7 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		// restore of the saved context uses the raw setter.
 		if (autoApprove) noteLocalContextChangeRef.current(['auto_approve_tools'])
 		const next = updateSettings(patch)
-		const has = (key) => Boolean(patch) && Object.prototype.hasOwnProperty.call(patch, key)
-		if (has('autoApproveTools') || has('autoApproveToolNames')) {
-			publishAutoApprove(autoApprovePublication(next || readLatestSettingsRef.current?.()))
-		}
+		if (autoApprove) publishAutoApprove(patch.autoApproveTools === true)
 		return next
 	}, [updateSettings, publishAutoApprove])
 	useEffect(() => {
@@ -3570,7 +3555,8 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 			// may have turned the switch off since this one last rendered,
 			// and announcing the older value would turn it back on.
 			const latest = readLatestSettingsRef.current?.() || settingsRef.current
-			if (publishAutoApprove(autoApprovePublication(latest))) {
+			const enabled = latest?.autoApproveTools === true
+			if (publishAutoApprove(enabled)) {
 				autoApproveNeedsAnnounceRef.current = false
 				return
 			}
@@ -3594,13 +3580,14 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 	// The value sent is the latest persisted one, as for the announcement,
 	// so a render that lags behind another tab's off-toggle cannot send the
 	// older bit back.
-	const autoApproveSetting = autoApprovePublicationKey(autoApprovePublication(settings))
+	const autoApproveSetting = settings?.autoApproveTools === true
 	useEffect(() => {
 		if (!isConnected || !settingsLoaded || autoApproveNeedsAnnounceRef.current) return
 		if (lastPublishedAutoApproveRef.current === null) return
-		const latest = autoApprovePublication(readLatestSettingsRef.current?.() || settingsRef.current)
-		if (lastPublishedAutoApproveRef.current === autoApprovePublicationKey(latest)) return
-		publishAutoApprove(latest)
+		const latest = readLatestSettingsRef.current?.() || settingsRef.current
+		const enabled = latest?.autoApproveTools === true
+		if (lastPublishedAutoApproveRef.current === enabled) return
+		publishAutoApprove(enabled)
 	}, [autoApproveSetting, isConnected, settingsLoaded, publishAutoApprove])
 
 	const value = {
@@ -3782,7 +3769,6 @@ agent_mode: agent.agentModeAvailable && agent.agentModeEnabled,
 		addSystemEvent,
 		settings,
 		updateSettings: updateSettingsAndPublish,
-		readLatestSettings,
 		sendMessage,
 		sendApprovalResponse: sendMessage,
 		pendingElicitation,

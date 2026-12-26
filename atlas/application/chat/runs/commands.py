@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Dict, FrozenSet, Optional
+from typing import Any, Dict, Optional
 
 from atlas.application.chat.runs import external_runs
 from atlas.application.chat.runs.control_bus import OWNER_UNAVAILABLE, get_run_control_bus, reply
@@ -255,16 +255,8 @@ def nudge_approval(registry, user_email: str, outcome: Optional[Dict[str, Any]])
     task.add_done_callback(_APPROVAL_NUDGES.discard)
 
 
-async def set_auto_approve(
-    registry,
-    user_email: str,
-    enabled: bool,
-    tool_names: Optional[FrozenSet[str]] = None,
-) -> None:
+async def set_auto_approve(registry, user_email: str, enabled: bool) -> None:
     """Apply the user's auto-approve switch here, then on every other owner.
-
-    ``tool_names`` is the user's "Always allow" list (issue #1310), sent with
-    the switch so each owner applies both together; None leaves it unchanged.
 
     The switch belongs to the user: it is set on the user-started runs this
     replica holds, then sent to each distinct other replica that owns one of
@@ -273,7 +265,7 @@ async def set_auto_approve(
     logged, never surfaced; a run that starts later takes the flag from its
     own admission frame.
     """
-    registry.set_auto_approve_user_tools(user_email, enabled, tool_names)
+    registry.set_auto_approve_user_tools(user_email, enabled)
     bus = get_run_control_bus()
     if bus is None:
         return
@@ -289,7 +281,7 @@ async def set_auto_approve(
     if not owners:
         return
     answers = await asyncio.gather(
-        *(route_auto_approve(entry, user_email, enabled, tool_names) for entry in owners.values()),
+        *(route_auto_approve(entry, user_email, enabled) for entry in owners.values()),
         return_exceptions=True,
     )
     for replica, answer in zip(owners, answers):
