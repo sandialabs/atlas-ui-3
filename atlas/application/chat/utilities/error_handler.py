@@ -24,17 +24,23 @@ from atlas.domain.errors import (
 )
 from atlas.domain.messages.models import MessageType
 
+from .tool_availability import report_unavailable_tools
+
 logger = logging.getLogger(__name__)
 
 async def safe_get_tools_schema(
     tool_manager,
     selected_tools: List[str],
     user_email: Optional[str] = None,
+    event_publisher: Any = None,
 ) -> List[Dict[str, Any]]:
     """
-    Safely get tools schema with error handling.
+    Get the turn's tool schemas and report selected tools that have none.
 
-    Pure function that handles tool schema retrieval errors.
+    The orchestrator has already refreshed expired per-user catalogues, so a
+    tool without a schema here is unavailable for the turn: it is logged and
+    reported through ``event_publisher``. Retrieval errors are raised as
+    ValidationError.
     """
     if not tool_manager:
         raise ValidationError("Tool manager not configured")
@@ -42,10 +48,11 @@ async def safe_get_tools_schema(
     try:
         tools_schema = tool_manager.get_tools_schema(selected_tools, user_email)
         logger.info(f"Got {len(tools_schema)} tool schemas for selected tools: {selected_tools}")
-        return tools_schema
     except Exception as e:
         logger.error(f"Error getting tools schema: {e}", exc_info=True)
         raise ValidationError(f"Failed to get tools schema: {str(e)}")
+    await report_unavailable_tools(tool_manager, selected_tools, tools_schema, event_publisher)
+    return tools_schema
 
 
 # Mirrors the error_type strings the WebSocket handler in atlas/main.py sends,

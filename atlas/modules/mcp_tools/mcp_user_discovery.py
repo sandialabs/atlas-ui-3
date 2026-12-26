@@ -60,6 +60,12 @@ _USER_DISCOVERY_RETRY_SECONDS = 60.0
 # have.
 _MAX_USER_DISCOVERY_ENTRIES = 2000
 
+# Bounded wait when refreshing a missing or expired per-user catalogue right
+# before building tool schemas for a chat turn or sub-agent launch. Long enough
+# for an OAuth token refresh plus tools/list round-trip, short enough that a
+# hanging server cannot stall a turn indefinitely.
+TURN_START_DISCOVERY_WAIT_SECONDS = 5.0
+
 
 class UserDiscoveryMixin:
     """Authenticated, per-user tool discovery and its cache."""
@@ -514,6 +520,63 @@ class UserDiscoveryMixin:
                 wait_timeout,
             )
             return {}
+
+    def configured_server_for_tool(self, tool_name: str) -> Optional[str]:
+        """The configured server a qualified tool name belongs to, or None.
+
+        An expired catalogue is dropped from the tool index, so the name is
+        then matched against the configured servers. The longest prefix wins
+        because server names may contain underscores.
+        """
+        server = self.get_server_for_tool(tool_name)
+        if server is not None:
+            return server
+        matches = [name for name in self.servers_config if tool_name.startswith(f"{name}_")]
+        return max(matches, key=len, default=None)
+
+    async def refresh_user_tools_for_selection(
+        self, user_email: str, tool_names: List[str]
+    ) -> None:
+        """Re-discover the selected tools' servers whose catalogue is not live.
+
+        Only servers this user may use are contacted, and only with their own
+        credential. An expired catalogue is withdrawn rather than reused while
+        its replacement is fetched, and the failure cool-down still applies.
+        """
+        from atlas.modules.mcp_tools.mcp_authorization import McpOperation, authorize_mcp_server
+
+        stale = [
+            server
+            for server in dict.fromkeys(map(self.configured_server_for_tool, tool_names))
+            if server is not None
+            and self._requires_user_auth(server)
+            and not self._has_anonymous_catalogue(server)
+            and self.get_user_tools_for_server(user_email, server) is None
+        ]
+        if not stale:
+            return
+        try:
+            # One budget for everything: a group check may call an external
+            # authorizer, so it can stall a turn just as discovery can.
+            async with asyncio.timeout(TURN_START_DISCOVERY_WAIT_SECONDS):
+                decisions = await asyncio.gather(*(
+                    authorize_mcp_server(
+                        server,
+                        operation=McpOperation.TOOL,
+                        servers_config=self.servers_config,
+                        user_email=user_email,
+                    )
+                    for server in stale
+                ))
+                # The wait is shielded, so running out of time here leaves the
+                # discovery going for the next turn.
+                await self.discover_tools_for_user_servers(
+                    user_email,
+                    [decision.server_name for decision in decisions if decision.allowed],
+                    wait_timeout=TURN_START_DISCOVERY_WAIT_SECONDS,
+                )
+        except TimeoutError:
+            logger.debug("Turn-start tool refresh ran out of time; continuing without it")
 
     async def _discover_many(
         self, user_email: str, candidates: List[str]

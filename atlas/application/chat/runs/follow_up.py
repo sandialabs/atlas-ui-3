@@ -24,6 +24,7 @@ from typing import Any, Dict, Optional
 from atlas.application.chat.runs.launcher import (
     MAX_PROMPT_CHARS,
     LaunchRefused,
+    _report_unavailable_child_tools,
     _require_text,
     _scoped_children,
     _start_child_run,
@@ -267,7 +268,7 @@ async def follow_up_sub_conversation(
         sanitize_for_logging(user_email),
     )
 
-    return {
+    handle: Dict[str, Any] = {
         "run_id": record.run_id,
         "conversation_id": record.conversation_id,
         "previous_run_id": target.run_id,
@@ -288,6 +289,8 @@ async def follow_up_sub_conversation(
         "parent_run_id": record.parent_run_id,
         "tools_needing_approval": admin_gated,
     }
+    await _report_unavailable_child_tools(handle, new_spec, context)
+    return handle
 
 
 async def execute_follow_up_tool(
