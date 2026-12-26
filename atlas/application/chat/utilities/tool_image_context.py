@@ -72,6 +72,11 @@ _UNSEEN_NOTE = (
     "input, so the images cannot be shown here. Ask about them only via "
     "the tools that produced them.]"
 )
+_UNSHOWABLE_NOTE = (
+    _INTRO_PREFIX + "tool(s) {tools} returned image(s) that are saved in "
+    "the session files, but their type or size does not allow showing them "
+    "here.]"
+)
 _DEMOTED_NOTE = (
     _INTRO_PREFIX + "{count} image(s) returned by a tool were removed "
     "from context to stay within the tool-image budget. The file(s) "
@@ -154,6 +159,18 @@ def extract_llm_ready_images(
             )
             continue
 
+        if mime == "image/bmp":
+            # Several vision APIs reject BMP, which would fail the turn. The
+            # size limit below applies to what is sent, not to the raw bitmap.
+            try:
+                b64, mime = _convert_tiff_to_png_b64(b64), "image/png"
+            except Exception:
+                logger.warning(
+                    "Skipping tool image %r from %s: BMP data cannot be converted",
+                    artifact.get("name"), tool_name or "unknown tool",
+                )
+                continue
+
         if len(b64) > MAX_TOOL_IMAGE_B64_BYTES:
             logger.warning(
                 "Skipping tool image %r from %s: %d base64 bytes exceeds "
@@ -165,12 +182,9 @@ def extract_llm_ready_images(
 
         try:
             base64.b64decode(b64, validate=True)
-            if mime == "image/bmp":
-                # Several vision APIs reject BMP, which would fail the turn.
-                b64, mime = _convert_tiff_to_png_b64(b64), "image/png"
         except Exception:
             logger.warning(
-                "Skipping tool image %r from %s: invalid image data",
+                "Skipping tool image %r from %s: invalid base64 data",
                 artifact.get("name"), tool_name or "unknown tool",
             )
             continue
@@ -298,6 +312,7 @@ class ToolImageInjector:
     ) -> None:
         images: List[Dict[str, str]] = []
         tool_names_used: List[str] = []
+        returned = 0
         for result in tool_results:
             tool_name = tool_names.get(getattr(result, "tool_call_id", None), "")
             artifacts = getattr(result, "artifacts", None) or []
@@ -309,13 +324,16 @@ class ToolImageInjector:
                     if tool_name:
                         break
             result_images = extract_llm_ready_images(artifacts, tool_name)
-            if result_images:
+            # Count what the tool result may have named, usable here or not.
+            image_count = max(len(result_images), sum(map(_is_image_artifact, artifacts)))
+            if image_count:
                 tool_names_used.append(tool_name or "a tool")
                 images.extend(result_images)
+                returned += image_count
 
         if not images:
+            self._note_unseen(messages, tool_results, tool_names, _UNSHOWABLE_NOTE)
             return
-        returned = len(images)
 
         # A single step cannot hold more images than the rolling cap: one
         # oversized message would later be demoted wholesale. The newest of
@@ -349,6 +367,7 @@ class ToolImageInjector:
             pending_total += len(image["b64"])
             kept.append(image)
         if not kept:
+            self._note_unseen(messages, tool_results, tool_names, _UNSHOWABLE_NOTE)
             return
 
         message = build_tool_image_message(kept, tool_names_used, returned)
@@ -414,13 +433,14 @@ class ToolImageInjector:
             self._live.pop(0)
         return demoted, demoted_chars
 
-    # -- non-vision path -----------------------------------------------------
+    # -- images the model cannot see ----------------------------------------
 
     def _note_unseen(
         self,
         messages: List[Dict[str, Any]],
         tool_results: List[Any],
         tool_names: Dict[str, str],
+        note: str = _UNSEEN_NOTE,
     ) -> None:
         noted_tools: List[str] = []
         for result in tool_results:
@@ -443,13 +463,12 @@ class ToolImageInjector:
         # the tools-mode synthesis paths already use for their manifests).
         messages.append({
             "role": "system",
-            "content": _UNSEEN_NOTE.format(
+            "content": note.format(
                 tools=", ".join(dict.fromkeys(noted_tools)),
             ),
         })
         logger.info(
-            "Noted %d unseen tool-returned image(s) after the tool results "
-            "(model does not support vision)",
+            "Noted unseen images from %d tool result(s) after the tool results",
             len(noted_tools),
         )
 

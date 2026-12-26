@@ -19,7 +19,11 @@ from mcp.types import ImageContent
 from PIL import Image as PILImage
 
 from atlas.application.chat.utilities.file_processor import process_tool_artifacts
-from atlas.application.chat.utilities.tool_image_context import ToolImageInjector, extract_llm_ready_images
+from atlas.application.chat.utilities.tool_image_context import (
+    MAX_TOOL_IMAGE_B64_BYTES,
+    ToolImageInjector,
+    extract_llm_ready_images,
+)
 from atlas.domain.messages.models import ToolCall
 from atlas.modules.file_storage.manager import FileManager
 from atlas.modules.file_storage.mock_s3_client import MockS3StorageClient
@@ -352,6 +356,32 @@ async def test_vision_model_is_told_which_images_it_sees(run_tool):
     names = [a["name"] for a in result.artifacts]
     assert len(shown) == 6
     assert f"returned 8 images, but only 6 of them can be shown below: {', '.join(names[-6:])}." in note["text"]
+
+
+async def test_vision_model_is_told_about_images_it_cannot_see(run_tool):
+    injector = ToolImageInjector(enabled=True)
+    svg, png = await run_tool("svg_bytes"), await run_tool("from_bytes")
+    messages = []
+
+    injector.after_tool_results(messages, [svg])
+    assert [m["role"] for m in messages] == ["system"]
+    assert "images_svg_bytes returned image(s)" in messages[0]["content"]
+
+    injector.after_tool_results(messages, [svg, png])
+    note, *shown = messages[1]["content"]
+    assert len(shown) == 1
+    assert f"returned 2 images, but only 1 of them can be shown below: {png.artifacts[0]['name']}." in note["text"]
+
+
+def test_size_limit_applies_to_the_converted_bmp():
+    buffer = io.BytesIO()
+    PILImage.new("RGB", (1920, 1080), "red").save(buffer, "BMP")
+    b64 = base64.b64encode(buffer.getvalue()).decode()
+    assert len(b64) > MAX_TOOL_IMAGE_B64_BYTES
+
+    [image] = extract_llm_ready_images([{"name": "screen.bmp", "b64": b64, "mime": "image/bmp"}])
+
+    assert len(image["b64"]) <= MAX_TOOL_IMAGE_B64_BYTES
 
 
 @pytest.mark.parametrize("raw, sent", [(_encode("BMP"), ["PNG"]), (b"BM" + bytes(20), [])], ids=["valid", "damaged"])

@@ -322,8 +322,9 @@ async def _handle_file_download(file_key: str, token: str | None, current_user: 
         # Default to attachment to reduce XSS risk; allow inline only for a small allowlist
         # An SVG can carry script, which runs when its URL is opened directly.
         # The canvas is unaffected: it fetches the bytes and uses an <img>.
+        content_kind = content_type.strip().lower()
         inline_allow = (
-            (content_type.startswith("image/") and not content_type.startswith("image/svg"))
+            (content_kind.startswith("image/") and not content_kind.startswith("image/svg"))
             or content_type.startswith("text/plain")
             or content_type in ("application/pdf",)
         )

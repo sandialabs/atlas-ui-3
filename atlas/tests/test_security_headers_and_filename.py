@@ -96,6 +96,7 @@ def test_download_filename_sanitized(monkeypatch):
 @pytest.mark.parametrize("content_type, disposition", [
     ("image/svg+xml", "attachment"),  # can carry script
     ("image/svg+xml; charset=utf-8", "attachment"),
+    ("image/SVG+xml", "attachment"),
     ("image/png", "inline"),
 ])
 def test_download_opens_only_safe_images_inline(monkeypatch, content_type, disposition):

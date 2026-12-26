@@ -167,7 +167,8 @@ Details and limits of that pipeline:
   configured with `supports_vision: true` in `llmconfig.yml`. On other
   models a `role: "system"` note is appended after the tool results saying
   images were returned but cannot be shown -- the tool result JSON itself
-  is never modified.
+  is never modified. A similar note is added when none of a step's images can be
+  shown because of their type or size.
 * **Rolling recency cap.** At most 6 tool-returned images are kept in the
   live transcript at once, newest wins: when a new image pushes past the
   cap or the size budget, the oldest image blocks are removed (individually,
