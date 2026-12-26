@@ -40,7 +40,7 @@ class ListingSupersededError(Exception):
     """
 
 _CATEGORY_EXTENSIONS = {
-    "image": frozenset({"jpg", "jpeg", "png", "gif", "svg", "webp"}),
+    "image": frozenset({"jpg", "jpeg", "png", "gif", "svg", "webp", "bmp"}),
     "code": frozenset({"js", "jsx", "ts", "tsx", "py", "java", "cpp", "c", "go", "rs"}),
     "data": frozenset({"json", "csv", "xlsx", "xls"}),
     "document": frozenset({"pdf", "doc", "docx", "txt", "md"}),

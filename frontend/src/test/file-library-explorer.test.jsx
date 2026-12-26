@@ -49,6 +49,7 @@ const bigPage = Array.from({ length: 50 }, (_, i) => ({
 describe('file library model', () => {
   it('classifies the same folders the API does', () => {
     expect(categoryForFilename('plot.png')).toBe('image')
+    expect(categoryForFilename('plot.bmp')).toBe('image')
     expect(categoryForFilename('notes.txt')).toBe('document')
     expect(categoryForFilename('sheet.csv')).toBe('data')
     expect(categoryForFilename('main.py')).toBe('code')

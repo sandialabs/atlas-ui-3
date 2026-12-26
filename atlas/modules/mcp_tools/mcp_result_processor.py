@@ -6,10 +6,23 @@ inlined into the textual result to avoid prompt bloat.
 """
 import json
 import logging
-import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+from atlas.domain.messages.models import MAX_TOOL_ARTIFACTS
+from atlas.modules.mcp_tools.mcp_image_content import (
+    ImageBlocks,
+    describe_images,
+    extract_image_blocks,
+    short_label,
+)
 
 logger = logging.getLogger(__name__)
+
+# Contract keys that tell Atlas what to do with a result, not what it found.
+_NON_RESULT_KEYS = frozenset({
+    "artifacts", "display", "meta_data", "meta-data", "metadata",
+    "returned_file_names", "returned_file_contents",
+})
 
 
 def _to_jsonable(value: Any) -> Any:
@@ -36,11 +49,6 @@ def _to_jsonable(value: Any) -> Any:
         return value
 
 
-def _short_label(value: Any) -> Optional[str]:
-    """A server sets these labels, so only a short plain one reaches the model."""
-    return value if isinstance(value, str) and re.fullmatch(r"[\w.+/-]{1,64}", value) else None
-
-
 def _describe_without_payloads(raw_result: Any) -> str:
     """Describe a result nothing could be extracted from, without its data.
 
@@ -55,15 +63,36 @@ def _describe_without_payloads(raw_result: Any) -> str:
         if kind == "text" and isinstance(text, str):
             parts.append(text)
             continue
-        mime_type = _short_label(getattr(item, "mimeType", None)) or _short_label(getattr(item, "mime_type", None))
-        parts.append(f"[{_short_label(kind) or 'unknown'} content omitted{f': {mime_type}' if mime_type else ''}]")
+        mime_type = short_label(getattr(item, "mimeType", None)) or short_label(getattr(item, "mime_type", None))
+        parts.append(f"[{short_label(kind) or 'unknown'} content omitted{f': {mime_type}' if mime_type else ''}]")
     return "\n".join(parts) or f"<{type(raw_result).__name__} result with no readable content>"
+
+
+def _content_text(raw_result: Any) -> str:
+    """Join the text blocks of a result."""
+    contents = getattr(raw_result, "content", None)
+    parts = []
+    for item in contents if isinstance(contents, (list, tuple)) else ():
+        text = getattr(item, "text", None)
+        if getattr(item, "type", None) == "text" and text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def _has_result_data(structured: Dict[str, Any]) -> bool:
+    """Whether structured content holds anything for the model to read."""
+    return any(
+        value not in (None, "", {}, []) if key in ("results", "result") else key not in _NON_RESULT_KEYS
+        for key, value in structured.items()
+    )
 
 
 class ResultProcessorMixin:
     """Normalize MCP tool results and extract v2 artifact components."""
 
-    def _normalize_mcp_tool_result(self, raw_result: Any) -> Dict[str, Any]:
+    def _normalize_mcp_tool_result(
+        self, raw_result: Any, images: Optional[ImageBlocks] = None
+    ) -> Dict[str, Any]:
         """Normalize a FastMCP CallToolResult (or similar object) into our contract.
 
         Returns a dict shaped like:
@@ -71,7 +100,8 @@ class ResultProcessorMixin:
           "results": <payload or string>,
           "meta_data": {...optional...},
           "returned_file_names": [...optional...],
-          "returned_file_count": N (if file contents present)
+          "returned_file_count": N (if file contents present),
+          "skipped_images": [...reasons, if an image could not be used...]
         }
 
         Notes:
@@ -79,7 +109,11 @@ class ResultProcessorMixin:
         - Handles legacy key forms (result, meta-data, metadata).
         - Falls back to the text blocks, with other blocks named but not
           included, if structured extraction fails.
+        - ``images`` is what ``_extract_components`` found in the same result;
+          pass it to avoid decoding every image a second time.
         """
+        if images is None:
+            images = self._extract_components(raw_result, "")[3]
         normalized: Dict[str, Any] = {}
         structured: Dict[str, Any] = {}
 
@@ -95,35 +129,24 @@ class ResultProcessorMixin:
             elif hasattr(raw_result, "structured_content") and raw_result.structured_content:  # type: ignore[attr-defined]
                 structured = _to_jsonable(raw_result.structured_content)  # type: ignore[attr-defined]
             else:
-                # Fallback: extract text content from content array
-                if hasattr(raw_result, "content"):
-                    contents = getattr(raw_result, "content")
-                    if contents:
-                        # Collect all text from TextContent items
-                        text_parts = []
-                        for item in contents:
-                            if hasattr(item, "type") and getattr(item, "type") == "text":
-                                text = getattr(item, "text", None)
-                                if text:
-                                    text_parts.append(text)
-
-                        if text_parts:
-                            combined_text = "\n".join(text_parts)
-                            # Try to parse as JSON if it looks like JSON
-                            if combined_text.strip().startswith(("{", "[")):
-                                try:
-                                    logger.info("MCP tool result normalization: using content text JSON fallback for structured extraction")
-                                    parsed = json.loads(combined_text)
-                                    if not isinstance(parsed, dict):
-                                        # A list would fail the dict check below and nothing would be extracted.
-                                        return {"results": parsed}
-                                    structured = parsed
-                                except Exception:  # pragma: no cover - defensive
-                                    # Not valid JSON, use as plain text result
-                                    structured = {"results": combined_text}
-                            else:
-                                # Plain text - use as results directly
-                                structured = {"results": combined_text}
+                # Fallback: use the text blocks of the content array
+                combined_text = _content_text(raw_result)
+                # Try to parse as JSON if it looks like JSON
+                if combined_text.strip().startswith(("{", "[")):
+                    try:
+                        logger.info("MCP tool result normalization: using content text JSON fallback for structured extraction")
+                        parsed = json.loads(combined_text)
+                        if isinstance(parsed, dict):
+                            structured = parsed
+                        else:
+                            # A list has no contract keys to read below: it is the result.
+                            normalized["results"] = parsed
+                    except Exception:  # pragma: no cover - defensive
+                        # Not valid JSON, use as plain text result
+                        structured = {"results": combined_text}
+                elif combined_text:
+                    # Plain text - use as results directly
+                    structured = {"results": combined_text}
         except Exception as parse_err:  # pragma: no cover - defensive
             logger.debug(f"Non-fatal parse issue extracting structured tool result: {parse_err}")
 
@@ -156,6 +179,16 @@ class ResultProcessorMixin:
                     len(returned_file_contents) if isinstance(returned_file_contents, (list, tuple)) else 1
                 )
 
+            # Without data, the images are the result. {} or bare display hints
+            # would read as "nothing came back".
+            if "results" not in normalized and not _has_result_data(structured):
+                image_text = describe_images(images)
+                if image_text:
+                    caption = _content_text(raw_result)
+                    # Servers may repeat the structured content as JSON text; that is no caption.
+                    is_caption = caption and not caption.lstrip().startswith("{")
+                    normalized["results"] = caption if is_caption else image_text
+
             # Phase 5 fallback: if no explicit results key, treat *entire* structured dict (minus large/base64 fields) as results
             if "results" not in normalized:
                 # Prune potentially huge / sensitive keys before fallback
@@ -176,6 +209,9 @@ class ResultProcessorMixin:
 
         if not normalized:
             normalized = {"results": _describe_without_payloads(raw_result)}
+
+        if images.skipped:
+            normalized["skipped_images"] = images.skipped
         return normalized
 
     def _extract_v2_components(self, raw_result: Any, tool_name: str):
@@ -185,6 +221,13 @@ class ResultProcessorMixin:
         ImageContent blocks into image artifacts. Returns a 3-tuple of
         ``(artifacts, display_config, meta_data)``.
         """
+        return self._extract_components(raw_result, tool_name)[:3]
+
+    def _extract_components(
+        self, raw_result: Any, tool_name: str
+    ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]], ImageBlocks]:
+        """``_extract_v2_components`` plus the image blocks it decoded."""
+        images = ImageBlocks([], [])
         artifacts: List[Dict[str, Any]] = []
         display_config: Optional[Dict[str, Any]] = None
         meta_data: Optional[Dict[str, Any]] = None
@@ -238,67 +281,15 @@ class ResultProcessorMixin:
                 if isinstance(md, dict):
                     meta_data = md
 
-            # Extract ImageContent from the content array
-            # Allowlist of safe image MIME types
-            ALLOWED_IMAGE_MIMES = {
-                "image/png", "image/jpeg", "image/gif",
-                "image/svg+xml", "image/webp", "image/bmp"
-            }
-
-            if hasattr(raw_result, "content"):
-                contents = getattr(raw_result, "content")
-                if isinstance(contents, list):
-                    image_counter = 0
-                    for item in contents:
-                        # Check if this is an ImageContent object
-                        if hasattr(item, "type") and getattr(item, "type") == "image":
-                            data = getattr(item, "data", None)
-                            mime_type = getattr(item, "mime_type", None)
-
-                            # Validate mime type against allowlist
-                            if mime_type and mime_type not in ALLOWED_IMAGE_MIMES:
-                                logger.warning(
-                                    f"Skipping ImageContent with unsupported mime type: {mime_type}"
-                                )
-                                continue
-
-                            # Validate base64 data
-                            if data:
-                                try:
-                                    import base64
-                                    base64.b64decode(data, validate=True)
-                                except Exception:
-                                    logger.warning(
-                                        "Skipping ImageContent with invalid base64 data"
-                                    )
-                                    continue
-
-                            if data and mime_type:
-                                # Generate a filename based on image counter and mime type
-                                # Use mcp_image_ prefix to avoid collisions with structured artifacts
-                                ext = mime_type.split("/")[-1] if "/" in mime_type else "bin"
-                                filename = f"mcp_image_{image_counter}.{ext}"
-
-                                # Create artifact in the expected format
-                                artifact = {
-                                    "name": filename,
-                                    "b64": data,
-                                    "mime": mime_type,
-                                    "viewer": "image",
-                                    "description": f"Image returned by {tool_name}"
-                                }
-                                artifacts.append(artifact)
-                                logger.debug(f"Extracted ImageContent as artifact: {filename} ({mime_type})")
-
-                                # If no display config exists and this is the first image, auto-open canvas
-                                if not display_config and image_counter == 0:
-                                    display_config = {
-                                        "primary_file": filename,
-                                        "open_canvas": True
-                                    }
-
-                                image_counter += 1
+            # Artifacts the server named itself come first and share the limit.
+            images = extract_image_blocks(raw_result, tool_name, max(0, MAX_TOOL_ARTIFACTS - len(artifacts)))
+            for reason in images.skipped:
+                logger.warning("Skipping image returned by a tool: %s", reason)
+            artifacts.extend(images.artifacts)
+            if images.artifacts and not display_config:
+                # Returning an image is enough to show it; no display hint needed.
+                display_config = {"primary_file": images.artifacts[0]["name"], "open_canvas": True}
         except Exception:
             logger.warning("Error extracting v2 MCP components from tool result", exc_info=True)
 
-        return artifacts, display_config, meta_data
+        return artifacts, display_config, meta_data, images

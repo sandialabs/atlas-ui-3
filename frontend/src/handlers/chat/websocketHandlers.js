@@ -2,6 +2,7 @@
 
 import { isCanvasTool } from '../../constants/atlasTools'
 import { isOpenLegacyRow, isSleepTool, toolStatusFromEvent } from '../../utils/executionState'
+import { IMAGE_EXTENSIONS } from '../../utils/imageTypes'
 import { interruptedRunNotice } from '../../utils/interruptedRunNotice'
 
 function withIdentity(message, data) {
@@ -674,7 +675,7 @@ export function createWebSocketHandler(deps) {
           if (updateData) {
             setSessionFiles(() => {
               if (updateData.files && updateData.files.length > 0) {
-                const viewableFiles = updateData.files.filter(f => ['png','jpg','jpeg','gif','svg','pdf','html'].includes(f.filename.toLowerCase().split('.').pop()))
+                const viewableFiles = updateData.files.filter(f => [...IMAGE_EXTENSIONS, 'pdf', 'html'].includes(f.filename.toLowerCase().split('.').pop()))
                 // Only auto-open canvas for tool-generated files or when explicitly requested
                 // Skip auto-open for library attachments (source === 'user')
                 const shouldAutoOpenCanvas = viewableFiles.length > 0 &&

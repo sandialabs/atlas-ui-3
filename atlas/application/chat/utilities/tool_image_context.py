@@ -42,8 +42,9 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from atlas.modules.config.models import lookup_model_config
+from atlas.modules.mcp_tools.mcp_image_content import short_label
 
-from .file_processor import _LLM_READY_IMAGE_MIME_TYPES
+from .file_processor import _LLM_READY_IMAGE_MIME_TYPES, _convert_tiff_to_png_b64
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,11 @@ _UNSEEN_NOTE = (
     "the session files, but the current model does not support vision "
     "input, so the images cannot be shown here. Ask about them only via "
     "the tools that produced them.]"
+)
+_UNSHOWABLE_NOTE = (
+    _INTRO_PREFIX + "tool(s) {tools} returned image(s) that are saved in "
+    "the session files, but their type or size does not allow showing them "
+    "here.]"
 )
 _DEMOTED_NOTE = (
     _INTRO_PREFIX + "{count} image(s) returned by a tool were removed "
@@ -153,6 +159,18 @@ def extract_llm_ready_images(
             )
             continue
 
+        if mime == "image/bmp":
+            # Several vision APIs reject BMP, which would fail the turn. The
+            # size limit below applies to what is sent, not to the raw bitmap.
+            try:
+                b64, mime = _convert_tiff_to_png_b64(b64), "image/png"
+            except Exception:
+                logger.warning(
+                    "Skipping tool image %r from %s: BMP data cannot be converted",
+                    artifact.get("name"), tool_name or "unknown tool",
+                )
+                continue
+
         if len(b64) > MAX_TOOL_IMAGE_B64_BYTES:
             logger.warning(
                 "Skipping tool image %r from %s: %d base64 bytes exceeds "
@@ -179,8 +197,13 @@ def extract_llm_ready_images(
 def build_tool_image_message(
     images: List[Dict[str, str]],
     tool_names: List[str],
+    returned: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build the synthetic user message carrying tool-returned images.
+
+    ``returned`` is how many images the tools returned. When some are not in
+    ``images``, the note says which ones are, because the tool results may
+    name them all.
 
     Uses the ``image_url`` data-URI block shape that
     ``message_builder._build_multimodal_user_message`` emits for user
@@ -192,11 +215,16 @@ def build_tool_image_message(
         if tool and tool not in seen:
             seen.append(tool)
     tool_label = ", ".join(seen) if seen else "a tool"
-    count = len(images)
+    count = returned or len(images)
+    shown = "shown below for you to inspect"
+    if count > len(images):
+        names = [short_label(image["name"]) for image in images]
+        listed = f": {', '.join(names)}" if all(names) else ""
+        shown = f"but only {len(images)} of them can be shown below{listed}"
     intro = (
         f"{_INTRO_PREFIX} tool {tool_label} returned {count} "
-        f"image{'s' if count != 1 else ''}, shown below for you to "
-        "inspect. The file(s) are also in the session files.]"
+        f"image{'s' if count != 1 else ''}, {shown}. "
+        "The file(s) are also in the session files.]"
     )
     content_blocks: List[Dict[str, Any]] = [{"type": "text", "text": intro}]
     for image in images:
@@ -284,6 +312,7 @@ class ToolImageInjector:
     ) -> None:
         images: List[Dict[str, str]] = []
         tool_names_used: List[str] = []
+        returned = 0
         for result in tool_results:
             tool_name = tool_names.get(getattr(result, "tool_call_id", None), "")
             artifacts = getattr(result, "artifacts", None) or []
@@ -295,11 +324,15 @@ class ToolImageInjector:
                     if tool_name:
                         break
             result_images = extract_llm_ready_images(artifacts, tool_name)
-            if result_images:
+            # Count what the tool result may have named, usable here or not.
+            image_count = max(len(result_images), sum(map(_is_image_artifact, artifacts)))
+            if image_count:
                 tool_names_used.append(tool_name or "a tool")
                 images.extend(result_images)
+                returned += image_count
 
         if not images:
+            self._note_unseen(messages, tool_results, tool_names, _UNSHOWABLE_NOTE)
             return
 
         # A single step cannot hold more images than the rolling cap: one
@@ -334,9 +367,10 @@ class ToolImageInjector:
             pending_total += len(image["b64"])
             kept.append(image)
         if not kept:
+            self._note_unseen(messages, tool_results, tool_names, _UNSHOWABLE_NOTE)
             return
 
-        message = build_tool_image_message(kept, tool_names_used)
+        message = build_tool_image_message(kept, tool_names_used, returned)
         messages.append(message)
         self._live.append({
             "message": message,
@@ -399,13 +433,14 @@ class ToolImageInjector:
             self._live.pop(0)
         return demoted, demoted_chars
 
-    # -- non-vision path -----------------------------------------------------
+    # -- images the model cannot see ----------------------------------------
 
     def _note_unseen(
         self,
         messages: List[Dict[str, Any]],
         tool_results: List[Any],
         tool_names: Dict[str, str],
+        note: str = _UNSEEN_NOTE,
     ) -> None:
         noted_tools: List[str] = []
         for result in tool_results:
@@ -428,13 +463,12 @@ class ToolImageInjector:
         # the tools-mode synthesis paths already use for their manifests).
         messages.append({
             "role": "system",
-            "content": _UNSEEN_NOTE.format(
+            "content": note.format(
                 tools=", ".join(dict.fromkeys(noted_tools)),
             ),
         })
         logger.info(
-            "Noted %d unseen tool-returned image(s) after the tool results "
-            "(model does not support vision)",
+            "Noted unseen images from %d tool result(s) after the tool results",
             len(noted_tools),
         )
 

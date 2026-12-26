@@ -114,6 +114,25 @@ describe('createWebSocketHandler – intermediate updates', () => {
     expect(deps.setIsCanvasOpen).toHaveBeenCalledWith(true)
   })
 
+  it.each(['webp', 'bmp', 'png'])('shows a tool-generated .%s file from files_update in the canvas', (extension) => {
+    const deps = makeDeps()
+    deps.setSessionFiles = vi.fn(update => update())
+    deps.getFileType = vi.fn(() => 'image')
+    const handler = createWebSocketHandler(deps)
+    const filename = `mcp_image_0_1a2b3c4d.${extension}`
+
+    handler({
+      type: 'intermediate_update',
+      update_type: 'files_update',
+      data: { files: [{ filename, source: 'tool' }] },
+    })
+
+    expect(deps.setCanvasFiles).toHaveBeenCalledWith(
+      [{ filename, source: 'tool', type: 'image' }],
+      { origin: 'files_update' },
+    )
+  })
+
   it('creates iframe canvas file from display config with type=iframe', () => {
     const deps = makeDeps()
     const handler = createWebSocketHandler(deps)

@@ -296,8 +296,11 @@ class TestToolImageInjector:
             if isinstance(b, dict) and b.get("type") == "image_url"
         ]
         assert len(image_blocks) == MAX_TOOL_IMAGES_PER_TURN
-        # The intro must say 6 (the retained count), not 9.
-        assert f"returned {MAX_TOOL_IMAGES_PER_TURN} images" in messages[-1]["content"][0]["text"]
+        # The intro must not promise 9 pictures: only 6 are there to look at.
+        assert (
+            f"returned {len(artifacts)} images, but only {MAX_TOOL_IMAGES_PER_TURN} of them can be shown"
+            in messages[-1]["content"][0]["text"]
+        )
 
     def test_batch_boundary_demotes_individually_not_wholesale(self):
         # 4 images, then 4 more: the rolling cap of 6 must trim 2 images off

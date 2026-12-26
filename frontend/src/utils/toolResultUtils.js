@@ -2,6 +2,8 @@
 //
 // Extracted from Message.jsx. Behavior is unchanged from the inline versions.
 
+import { IMAGE_MIME_TYPES } from './imageTypes'
+
 export const filterArgumentsForDisplay = (args) => {
   if (!args || typeof args !== 'object') return args
 
@@ -93,10 +95,7 @@ const MIME_TYPES = {
   'txt': 'text/plain',
   'json': 'application/json',
   'csv': 'text/csv',
-  'png': 'image/png',
-  'jpg': 'image/jpeg',
-  'jpeg': 'image/jpeg',
-  'gif': 'image/gif',
+  ...IMAGE_MIME_TYPES,
   'doc': 'application/msword',
   'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',

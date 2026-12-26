@@ -1,0 +1,17 @@
+{
+  "image_demo": {
+    "command": [
+      "python",
+      "mcp/image_demo/main.py"
+    ],
+    "cwd": "atlas",
+    "groups": [
+      "users"
+    ],
+    "description": "Demonstrates returning images with FastMCP's Image type: one image, several images, an image file, an image with a caption, and an image with structured data. Images open in the canvas.",
+    "author": "Atlas UI Team",
+    "short_description": "Image return type demonstration",
+    "help_email": "support@example.com",
+    "compliance_level": "Public"
+  }
+}

@@ -128,6 +128,11 @@ class ToolCall:
         }
 
 
+# Artifacts of one tool call that are saved to the session files; the rest are
+# dropped, so nothing past this may be described to the model as saved.
+MAX_TOOL_ARTIFACTS = 10
+
+
 @dataclass
 class ToolResult:
     """Domain model for a tool result with v2 MCP support."""
