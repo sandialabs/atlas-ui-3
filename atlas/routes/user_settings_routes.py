@@ -1,7 +1,7 @@
 """REST API for per-user working-context settings (issue #1306).
 
 Stores the user's active workspace and selections (tools, prompts, data
-sources, RAG toggle, active prompt, model, agent mode) server-side so they
+sources, RAG toggle, active prompt, model, agent mode, theme preferences) so they
 follow the user across browsers and devices. Reads are scoped to the
 authenticated user; writes use optimistic concurrency (``expected_version``)
 so two devices or replicas cannot silently overwrite each other.
@@ -12,7 +12,7 @@ from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, BeforeValidator, Field, StringConstraints, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from atlas.modules.chat_history.user_settings_repository import MAX_WORKSPACE_ID_LEN, SettingsVersionConflict
@@ -60,6 +60,15 @@ WorkspaceId = Annotated[str, StringConstraints(max_length=MAX_WORKSPACE_ID_LEN)]
 Selection = Annotated[list[SettingString], Field(max_length=MAX_SELECTION_ITEMS)]
 
 
+def _theme_string(value: object) -> str | None:
+    # Invalid values are ignored, not clears. The repository checks exact
+    # enum membership; keep at most a short string to pass to it.
+    return value if isinstance(value, str) and len(value) <= MAX_SELECTION_KEY_LEN else None
+
+
+ThemeSetting = Annotated[SettingString | None, BeforeValidator(_theme_string)]
+
+
 class UserSettingsChanges(BaseModel):
     """The closed set of settings a client may save; extra keys are rejected."""
 
@@ -77,6 +86,11 @@ class UserSettingsChanges(BaseModel):
     auto_approve_tools: Optional[bool] = None
     # "none", "local" or "server"; any other value is ignored, not stored.
     save_mode: Optional[SettingString] = None
+    theme: ThemeSetting = None
+    theme_accent: ThemeSetting = None
+    theme_density: ThemeSetting = None
+    theme_width: ThemeSetting = None
+    theme_font: ThemeSetting = None
 
 
 class UpdateUserSettingsRequest(BaseModel):

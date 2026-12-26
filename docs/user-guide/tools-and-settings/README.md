@@ -67,7 +67,10 @@ shown, so nothing you typed is lost.
 ## Light and dark mode
 
 The theme toggle moved off the top bar into **General → Appearance**. The
-choice is still saved per browser. The Light/Dark shortcut replaces a selected
+choice is saved in this browser. When your administrator has turned on account
+settings sync, the theme and its accent, density, message width and font are
+also saved to your account once you choose them, and follow you to your other
+browsers and devices; until then each browser keeps its own. The Light/Dark shortcut replaces a selected
 retro preset with the opposite classic Light or Dark theme; it does not keep
 the retro preset and only change its base mode.
 

@@ -13,6 +13,8 @@ import httpx
 phase, base, state_file = sys.argv[1], sys.argv[2], sys.argv[3]
 ALICE = {"X-User-Email": "Alice@Example.com"}
 BOB = {"X-User-Email": "bob@example.com"}
+THEME = {"theme": "warm-paper", "theme_accent": "rose", "theme_density": "compact",
+         "theme_width": "narrow", "theme_font": "serif"}
 failures = []
 
 
@@ -62,7 +64,7 @@ def write_phase():
     check(empty == {"settings": {}, "version": 0, "updated_at": None}, "settings start empty at version 0", empty)
     first = call("PATCH", "/api/user-settings", json={"expected_version": 0, "changes": {
         "active_workspace_id": ws["id"], "selected_tools": ["a_b"], "rag_enabled": True,
-        "selected_model": "gpt-test", "agent_mode_enabled": True}})
+        "selected_model": "gpt-test", "agent_mode_enabled": True, **THEME}})
     check(first.status_code == 200 and first.json()["version"] == 1, "first settings PATCH -> version 1", first.text)
     stale = call("PATCH", "/api/user-settings", json={"expected_version": 0, "changes": {"rag_enabled": False}})
     detail = stale.json().get("detail", {}) if stale.status_code == 409 else {}
@@ -84,6 +86,13 @@ def write_phase():
     check(after["version"] == 1 and after["settings"]["selected_model"] == "gpt-test",
           "refused changes store nothing", json.dumps(after))
     check(call("GET", "/api/user-settings", headers=BOB).json()["version"] == 0, "settings are per user")
+    themes = call("GET", "/api/user-settings", headers={"X-User-Email": "alice@example.com"}).json()
+    check(all(themes["settings"].get(k) == v for k, v in THEME.items()),
+          "a second client gets the account's theme and customization", themes)
+    bad_theme = call("PATCH", "/api/user-settings", json={"expected_version": 1, "changes": {
+        "theme": "not-a-theme", "theme_width": "100vw", "theme_accent": ["violet"]}})
+    check(bad_theme.status_code == 200 and bad_theme.json() == themes,
+          "invalid theme settings are ignored", bad_theme.text)
 
     with open(state_file, "w") as fh:
         json.dump({"workspace_id": ws["id"]}, fh)
@@ -97,8 +106,9 @@ def verify_phase():
           "workspace survived the restart (and mixed-case email maps to the same user)", listed)
     settings = call("GET", "/api/user-settings").json()
     check(settings["version"] == 1 and settings["settings"]["active_workspace_id"] == state["workspace_id"]
-          and settings["settings"]["selected_model"] == "gpt-test",
-          "user settings survived the restart", settings)
+          and settings["settings"]["selected_model"] == "gpt-test"
+          and all(settings["settings"].get(k) == v for k, v in THEME.items()),
+          "user settings including theme survived the restart", settings)
     check(call("PATCH", "/api/user-settings", json={"expected_version": 1, "changes": {"rag_enabled": False}}
                ).json()["version"] == 2, "settings keep versioning after restart")
 

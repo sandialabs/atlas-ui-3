@@ -53,7 +53,7 @@ export function themeSupportsAccent(themeId) {
   return accentThemes.has(themeId)
 }
 
-function isOption(key, value) {
+export function isCustomizationOption(key, value) {
   return typeof value === 'string' && CUSTOMIZATION_OPTIONS[key].some(option => option.id === value)
 }
 
@@ -62,7 +62,7 @@ export function sanitizeCustomization(value) {
   const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   return Object.freeze(Object.fromEntries(CUSTOMIZATION_KEYS.map(key => [
     key,
-    Object.prototype.hasOwnProperty.call(source, key) && isOption(key, source[key])
+    Object.prototype.hasOwnProperty.call(source, key) && isCustomizationOption(key, source[key])
       ? source[key] : DEFAULT_CUSTOMIZATION[key],
   ])))
 }

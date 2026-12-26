@@ -38,7 +38,7 @@
 ARG ATLAS_STDIO_MCP_SERVERS=""
 ARG ATLAS_PYTHON_MINOR="3.14"
 
-FROM docker.io/library/node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS frontend-build
+FROM docker.io/library/node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS frontend-build
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
 ENV NPM_CONFIG_CACHE=/app/.npm
@@ -59,10 +59,10 @@ ARG APP_VERSION="unknown"
 ENV GIT_HASH=${GIT_HASH} APP_VERSION=${APP_VERSION}
 RUN npm run build
 
-FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 # Builder: Wolfi base with the same python-<minor> package as the final rootfs.
-FROM cgr.dev/chainguard/wolfi-base@sha256:cfff18f50a493b2187d38f35387a4ba2c906ecbc9fc80c3434fdb526837ed063 AS python-build
+FROM cgr.dev/chainguard/wolfi-base@sha256:2784fca8e78c1f0625487a63bc01b0c86c5fe66c1f3f67ed6bbed48aa6f16200 AS python-build
 USER root
 ARG ATLAS_PYTHON_MINOR
 ARG ATLAS_STDIO_MCP_SERVERS
@@ -116,7 +116,7 @@ RUN mkdir -p /skel/logs /skel/runtime/logs /skel/runtime/feedback /skel/runtime/
 # python-<minor>) installed with apk into a directory. apk, busybox and a shell
 # are never installed into it. The apk package database stays so scanners can
 # see the package inventory.
-FROM cgr.dev/chainguard/wolfi-base@sha256:cfff18f50a493b2187d38f35387a4ba2c906ecbc9fc80c3434fdb526837ed063 AS rootfs
+FROM cgr.dev/chainguard/wolfi-base@sha256:2784fca8e78c1f0625487a63bc01b0c86c5fe66c1f3f67ed6bbed48aa6f16200 AS rootfs
 USER root
 ARG ATLAS_PYTHON_MINOR
 # apk exits non-zero because its ldconfig trigger needs a shell inside the new

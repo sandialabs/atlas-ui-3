@@ -19,7 +19,7 @@ derived, audience-bound token is handed to the downstream client.
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
@@ -237,14 +237,22 @@ def build_provider(
     return provider_class(token_endpoint, credentials_factory)
 
 
+@dataclass
+class _KeyLock:
+    """A cache key's lock and the callers holding or waiting for it; dropped at zero."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    callers: int = 0
+
+
 class DelegationManager:
-    """Caches delegated tokens per (user, audience, scope) and serialises misses."""
+    """Caches delegated tokens per (user, audience, resource, scope); misses are serialized per key."""
 
     def __init__(self, provider: DelegationProvider, min_ttl_seconds: float = 60.0) -> None:
         self.provider = provider
         self.min_ttl_seconds = min_ttl_seconds
         self._cache: Dict[Tuple[str, str, str, str], DelegatedToken] = {}
-        self._lock = asyncio.Lock()
+        self._locks: Dict[Tuple[str, str, str, str], _KeyLock] = {}
         self._pending: Dict[str, set[asyncio.Event]] = {}
 
     async def get_token(self, request: DelegationRequest) -> DelegatedToken:
@@ -259,8 +267,12 @@ class DelegationManager:
         revoked = asyncio.Event()
         pending = self._pending.setdefault(key[0], set())
         pending.add(revoked)
+        # No await between creating or reusing the slot and counting this caller
+        # (or between the decrement and the pop below), so the count stays exact.
+        slot = self._locks.setdefault(key, _KeyLock())
+        slot.callers += 1
         try:
-            async with self._lock:
+            async with slot.lock:
                 if revoked.is_set():
                     raise DelegationError("Delegated credentials were revoked during exchange")
                 cached = self._cache.get(key)
@@ -281,6 +293,9 @@ class DelegationManager:
                 )
                 return token
         finally:
+            slot.callers -= 1
+            if slot.callers == 0:
+                self._locks.pop(key, None)
             pending.discard(revoked)
             if not pending:
                 self._pending.pop(key[0], None)

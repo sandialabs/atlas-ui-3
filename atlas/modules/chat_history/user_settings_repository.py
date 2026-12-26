@@ -2,8 +2,8 @@
 
 One row per user holds a small, closed JSON document (active workspace,
 selected tools/prompts/data sources, RAG toggle, active prompt, selected
-model, agent mode, security-level filter) so a user's working context follows them across browsers
-and devices.
+model, agent mode, security-level filter, theme preferences) so a user's
+working context follows them across browsers and devices.
 
 Writes use optimistic concurrency, enforced by the database rather than by
 in-process locks so they are safe across replicas: the first write is a
@@ -22,6 +22,7 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from atlas.core.theme_policy import KNOWN_THEME_IDS
 from atlas.core.user_identity import require_user_email
 
 from .models import UserSettingsRecord
@@ -56,6 +57,13 @@ _ENUM_KEYS = {
     # Where conversations are kept: a preference the user chooses, so it
     # follows them like their selections.
     "save_mode": ("none", "local", "server"),
+    "theme": KNOWN_THEME_IDS,
+    # Match themeCustomization.js. Each option is independently mergeable;
+    # its default is also an explicit choice (reset), not a missing value.
+    "theme_accent": ("theme", "blue", "emerald", "amber", "violet", "rose"),
+    "theme_density": ("comfortable", "compact"),
+    "theme_width": ("full", "narrow"),
+    "theme_font": ("theme", "sans", "serif", "mono", "readable"),
 }
 
 ALLOWED_KEYS = (
