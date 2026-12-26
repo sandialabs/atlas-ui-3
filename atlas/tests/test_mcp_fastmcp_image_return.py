@@ -360,7 +360,8 @@ def test_bmp_is_sent_to_the_model_as_png(raw, sent):
 
     images = extract_llm_ready_images([artifact])
 
-    assert [PILImage.open(io.BytesIO(base64.b64decode(i["b64"]))).format for i in images] == sent
+    formats = [PILImage.open(io.BytesIO(base64.b64decode(i["b64"]))).format for i in images]
+    assert formats == sent
     assert all(i["mime"] == "image/png" for i in images)
 
 
