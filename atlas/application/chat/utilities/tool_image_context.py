@@ -42,8 +42,9 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from atlas.modules.config.models import lookup_model_config
+from atlas.modules.mcp_tools.mcp_image_content import short_label
 
-from .file_processor import _LLM_READY_IMAGE_MIME_TYPES
+from .file_processor import _LLM_READY_IMAGE_MIME_TYPES, _convert_tiff_to_png_b64
 
 logger = logging.getLogger(__name__)
 
@@ -164,9 +165,12 @@ def extract_llm_ready_images(
 
         try:
             base64.b64decode(b64, validate=True)
+            if mime == "image/bmp":
+                # Several vision APIs reject BMP, which would fail the turn.
+                b64, mime = _convert_tiff_to_png_b64(b64), "image/png"
         except Exception:
             logger.warning(
-                "Skipping tool image %r from %s: invalid base64 data",
+                "Skipping tool image %r from %s: invalid image data",
                 artifact.get("name"), tool_name or "unknown tool",
             )
             continue
@@ -179,8 +183,13 @@ def extract_llm_ready_images(
 def build_tool_image_message(
     images: List[Dict[str, str]],
     tool_names: List[str],
+    returned: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build the synthetic user message carrying tool-returned images.
+
+    ``returned`` is how many images the tools returned. When some are not in
+    ``images``, the note says which ones are, because the tool results may
+    name them all.
 
     Uses the ``image_url`` data-URI block shape that
     ``message_builder._build_multimodal_user_message`` emits for user
@@ -192,11 +201,16 @@ def build_tool_image_message(
         if tool and tool not in seen:
             seen.append(tool)
     tool_label = ", ".join(seen) if seen else "a tool"
-    count = len(images)
+    count = returned or len(images)
+    shown = "shown below for you to inspect"
+    if count > len(images):
+        names = [short_label(image["name"]) for image in images]
+        listed = f": {', '.join(names)}" if all(names) else ""
+        shown = f"but only {len(images)} of them can be shown below{listed}"
     intro = (
         f"{_INTRO_PREFIX} tool {tool_label} returned {count} "
-        f"image{'s' if count != 1 else ''}, shown below for you to "
-        "inspect. The file(s) are also in the session files.]"
+        f"image{'s' if count != 1 else ''}, {shown}. "
+        "The file(s) are also in the session files.]"
     )
     content_blocks: List[Dict[str, Any]] = [{"type": "text", "text": intro}]
     for image in images:
@@ -301,6 +315,7 @@ class ToolImageInjector:
 
         if not images:
             return
+        returned = len(images)
 
         # A single step cannot hold more images than the rolling cap: one
         # oversized message would later be demoted wholesale. The newest of
@@ -336,7 +351,7 @@ class ToolImageInjector:
         if not kept:
             return
 
-        message = build_tool_image_message(kept, tool_names_used)
+        message = build_tool_image_message(kept, tool_names_used, returned)
         messages.append(message)
         self._live.append({
             "message": message,

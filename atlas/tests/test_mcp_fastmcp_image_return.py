@@ -19,7 +19,7 @@ from mcp.types import ImageContent
 from PIL import Image as PILImage
 
 from atlas.application.chat.utilities.file_processor import process_tool_artifacts
-from atlas.application.chat.utilities.tool_image_context import ToolImageInjector
+from atlas.application.chat.utilities.tool_image_context import ToolImageInjector, extract_llm_ready_images
 from atlas.domain.messages.models import ToolCall
 from atlas.modules.file_storage.manager import FileManager
 from atlas.modules.file_storage.mock_s3_client import MockS3StorageClient
@@ -340,6 +340,28 @@ async def test_vision_model_receives_every_image(run_tool):
 
     urls = [b["image_url"]["url"] for b in messages[0]["content"] if b["type"] == "image_url"]
     assert [u.split(";")[0] for u in urls] == ["data:image/png", "data:image/jpeg", "data:image/png"]
+
+
+async def test_vision_model_is_told_which_images_it_sees(run_tool):
+    result = await run_tool("many", count=8)
+    messages = []
+
+    ToolImageInjector(enabled=True).after_tool_results(messages, [result])
+
+    note, *shown = messages[0]["content"]
+    names = [a["name"] for a in result.artifacts]
+    assert len(shown) == 6
+    assert f"returned 8 images, but only 6 of them can be shown below: {', '.join(names[-6:])}." in note["text"]
+
+
+@pytest.mark.parametrize("raw, sent", [(_encode("BMP"), ["PNG"]), (b"BM" + bytes(20), [])], ids=["valid", "damaged"])
+def test_bmp_is_sent_to_the_model_as_png(raw, sent):
+    artifact = {"name": "scan.bmp", "b64": base64.b64encode(raw).decode(), "mime": "image/bmp"}
+
+    images = extract_llm_ready_images([artifact])
+
+    assert [PILImage.open(io.BytesIO(base64.b64decode(i["b64"]))).format for i in images] == sent
+    assert all(i["mime"] == "image/png" for i in images)
 
 
 class _Session:

@@ -1,3 +1,4 @@
+import pytest
 from main import app
 from starlette.testclient import TestClient
 
@@ -90,3 +91,24 @@ def test_download_filename_sanitized(monkeypatch):
     assert "\r" not in cd and "\n" not in cd
     assert cd.startswith("attachment;") or cd.startswith("inline;")
     assert r.headers.get("X-Content-Type-Options") == "nosniff"
+
+
+@pytest.mark.parametrize("content_type, disposition", [
+    ("image/svg+xml", "attachment"),  # can carry script
+    ("image/svg+xml; charset=utf-8", "attachment"),
+    ("image/png", "inline"),
+])
+def test_download_opens_only_safe_images_inline(monkeypatch, content_type, disposition):
+    from atlas.infrastructure.app_factory import app_factory
+
+    async def get_stub(user_email, key):
+        return {"key": key, "filename": "picture", "content_base64": "SGVsbG8=", "content_type": content_type}
+
+    monkeypatch.setattr(app_factory.get_file_storage(), "get_file", get_stub)
+
+    r = TestClient(app).get(
+        "/api/files/download/k_img", headers={"X-User-Email": config_manager.app_settings.test_user}
+    )
+
+    assert r.status_code == 200
+    assert r.headers["Content-Disposition"].startswith(f"{disposition};")

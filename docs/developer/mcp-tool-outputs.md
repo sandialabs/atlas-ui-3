@@ -182,7 +182,8 @@ Details and limits of that pipeline:
   later turn sees the tool call (via the agent tool digest) and the file in
   the session files list, but not the pixels.
 * **Validation.** MIME types are checked against a raster allowlist
-  (PNG/JPEG/GIF/WebP/BMP -- SVG is excluded) and base64 payloads are
+  (PNG/JPEG/GIF/WebP/BMP -- SVG is excluded, and BMP is converted to PNG
+  because several providers reject it) and base64 payloads are
   re-validated and size-capped at injection time. The MIME type sent to the
   model is the one found in the image data, because providers reject an
   image whose declared type does not match its bytes.
