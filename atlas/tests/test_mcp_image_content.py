@@ -4,6 +4,7 @@ These tests verify that Atlas can extract and process ImageContent items
 from MCP tool responses and convert them to artifacts for display.
 """
 
+import base64
 import re
 from unittest.mock import AsyncMock, patch
 
@@ -131,11 +132,11 @@ class TestImageContentHandling:
             arguments={}
         )
 
-        # Use valid base64 encoded strings
+        # The type is read from the data, so each needs its real signature
         images = [
-            {"data": "aW1hZ2UgZGF0YSAxCg==", "mime": "image/png"},
-            {"data": "aW1hZ2UgZGF0YSAyCg==", "mime": "image/jpeg"},
-            {"data": "aW1hZ2UgZGF0YSAzCg==", "mime": "image/gif"}
+            {"data": base64.b64encode(b"\x89PNG\r\n\x1a\n1").decode(), "mime": "image/png"},
+            {"data": base64.b64encode(b"\xff\xd8\xff2").decode(), "mime": "image/jpeg"},
+            {"data": base64.b64encode(b"GIF89a3").decode(), "mime": "image/gif"}
         ]
         raw_result = MockMCPResultWithMultipleImages(images)
 
@@ -180,8 +181,8 @@ class TestImageContentHandling:
         )
 
         text = "Here is your visualization"
-        # Use valid base64 encoded string
-        image_b64 = "aW1hZ2VkYXRhCg=="
+        # A PNG signature: the type is read from the data
+        image_b64 = "iVBORw0KGgo="
         raw_result = MockMCPResultWithMixedContent(text, image_b64)
 
         with patch.object(manager, 'call_tool', new_callable=AsyncMock) as mock_call:

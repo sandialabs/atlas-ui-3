@@ -26,7 +26,7 @@ class MockTextContent:
         self.type = "text"
 
 
-IMAGE_DATA = "aW1hZ2UgYnl0ZXM="
+IMAGE_DATA = "iVBORw0KGgppbWFnZQ=="  # PNG signature, then filler
 
 
 # Dataclasses, because their repr shows the field values as the SDK objects' does.

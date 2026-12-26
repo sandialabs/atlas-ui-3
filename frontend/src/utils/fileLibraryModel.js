@@ -5,6 +5,8 @@
  * opened in the browser is the same set the paged API returns.
  */
 
+import { IMAGE_EXTENSIONS } from './imageTypes'
+
 export const PAGE_SIZE = 50
 
 export const SOURCE_FOLDERS = [
@@ -24,7 +26,7 @@ export const TYPE_FOLDERS = [
 export const FOLDERS = [...SOURCE_FOLDERS, ...TYPE_FOLDERS]
 
 const EXTENSIONS = {
-  image: ['jpg', 'jpeg', 'png', 'gif', 'svg', 'webp'],
+  image: IMAGE_EXTENSIONS,
   code: ['js', 'jsx', 'ts', 'tsx', 'py', 'java', 'cpp', 'c', 'go', 'rs'],
   data: ['json', 'csv', 'xlsx', 'xls'],
   document: ['pdf', 'doc', 'docx', 'txt', 'md'],

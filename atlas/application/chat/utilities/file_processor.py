@@ -14,6 +14,7 @@ from io import BytesIO
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from atlas.core.capabilities import create_download_url
+from atlas.domain.messages.models import MAX_TOOL_ARTIFACTS
 from atlas.modules.file_storage.content_extractor import get_content_extractor
 
 if TYPE_CHECKING:
@@ -951,8 +952,7 @@ async def ingest_v2_artifacts(
     updated_context = dict(session_context)
 
     # Safety: avoid huge ingestions
-    MAX_ARTIFACTS = 10
-    artifacts = tool_result.artifacts[:MAX_ARTIFACTS]
+    artifacts = tool_result.artifacts[:MAX_TOOL_ARTIFACTS]
 
     try:
         # Prepare files for upload

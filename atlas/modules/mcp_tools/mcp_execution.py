@@ -1199,10 +1199,9 @@ class ExecutionMixin:
                         conversation_id=conversation_id,
                         update_cb=update_cb,
                     )
-            normalized_content = self._normalize_mcp_tool_result(raw_result)
+            artifacts, display_config, meta_data, images = self._extract_components(raw_result, tool_call.name)
+            normalized_content = self._normalize_mcp_tool_result(raw_result, images)
             content_str = json.dumps(normalized_content, ensure_ascii=False, default=str)
-
-            artifacts, display_config, meta_data = self._extract_v2_components(raw_result, tool_call.name)
 
             log_metric("tool_call", user_email, tool_name=actual_tool_name)
 

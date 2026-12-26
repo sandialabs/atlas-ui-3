@@ -285,6 +285,7 @@ const AllFilesView = () => {
       case 'gif':
       case 'svg':
       case 'webp':
+      case 'bmp':
         return <Image className="w-4 h-4 atlas-fg-success" />
       case 'json':
       case 'csv':

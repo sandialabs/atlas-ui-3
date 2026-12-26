@@ -65,22 +65,18 @@ async def main() -> int:
     failures: List[str] = []
 
     async with Client(mcp) as client:
-        # 1. Image tool: the bug path. The normalized text result normalizes
-        #    to an empty results dict (prompt bloat policy), and the image
-        #    travels only as an artifact -- exactly what the LLM never saw
-        #    before this fix.
+        # 1. Image tool: the bug path. The text result only names the image
+        #    (prompt bloat policy), and the image itself travels as an
+        #    artifact -- exactly what the LLM never saw before this fix.
         image_call = await client.call_tool("take_screenshot", {})
         content, artifacts, display_config = _run_tool(
             image_call, "take_screenshot",
         )
         decoded = json.loads(content)
-        if decoded.get("results") != {}:
-            failures.append(
-                f"image tool text result should normalize to {{'results': {{}}}}, "
-                f"got {decoded!r}"
-            )
         if not artifacts or artifacts[0].get("mime") != "image/png":
             failures.append(f"image tool should yield one png artifact, got {artifacts!r}")
+        elif decoded != {"results": f"Returned 1 image: {artifacts[0]['name']}"}:
+            failures.append(f"image tool text result should only name the image, got {decoded!r}")
 
         # 2. Now the fix: feed the ToolResult through the injector exactly as
         #    the agentic loop does, with vision enabled.

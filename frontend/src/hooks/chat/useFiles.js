@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { canvasHistoryReducer, EMPTY_CANVAS_HISTORY } from '../../utils/canvasHistory'
+import { IMAGE_EXTENSIONS } from '../../utils/imageTypes'
 
 const initialSessionFiles = {
   total_files: 0,
@@ -9,7 +10,7 @@ const initialSessionFiles = {
 
 function getFileType(filename) {
   const extension = filename.toLowerCase().split('.').pop()
-  if (['png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'tif', 'tiff'].includes(extension)) return 'image'
+  if ([...IMAGE_EXTENSIONS, 'tif', 'tiff'].includes(extension)) return 'image'
   if (extension === 'pdf') return 'pdf'
   if (extension === 'html') return 'html'
   return 'other'

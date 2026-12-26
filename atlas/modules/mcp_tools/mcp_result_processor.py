@@ -6,11 +6,23 @@ inlined into the textual result to avoid prompt bloat.
 """
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from atlas.modules.mcp_tools.mcp_image_content import describe_images, extract_image_blocks, short_label
+from atlas.domain.messages.models import MAX_TOOL_ARTIFACTS
+from atlas.modules.mcp_tools.mcp_image_content import (
+    ImageBlocks,
+    describe_images,
+    extract_image_blocks,
+    short_label,
+)
 
 logger = logging.getLogger(__name__)
+
+# Contract keys that tell Atlas what to do with a result, not what it found.
+_NON_RESULT_KEYS = frozenset({
+    "artifacts", "display", "meta_data", "meta-data", "metadata",
+    "returned_file_names", "returned_file_contents",
+})
 
 
 def _to_jsonable(value: Any) -> Any:
@@ -56,10 +68,31 @@ def _describe_without_payloads(raw_result: Any) -> str:
     return "\n".join(parts) or f"<{type(raw_result).__name__} result with no readable content>"
 
 
+def _content_text(raw_result: Any) -> str:
+    """Join the text blocks of a result."""
+    contents = getattr(raw_result, "content", None)
+    parts = []
+    for item in contents if isinstance(contents, (list, tuple)) else ():
+        text = getattr(item, "text", None)
+        if getattr(item, "type", None) == "text" and text:
+            parts.append(text)
+    return "\n".join(parts)
+
+
+def _has_result_data(structured: Dict[str, Any]) -> bool:
+    """Whether structured content holds anything for the model to read."""
+    return any(
+        value not in (None, "", {}, []) if key in ("results", "result") else key not in _NON_RESULT_KEYS
+        for key, value in structured.items()
+    )
+
+
 class ResultProcessorMixin:
     """Normalize MCP tool results and extract v2 artifact components."""
 
-    def _normalize_mcp_tool_result(self, raw_result: Any) -> Dict[str, Any]:
+    def _normalize_mcp_tool_result(
+        self, raw_result: Any, images: Optional[ImageBlocks] = None
+    ) -> Dict[str, Any]:
         """Normalize a FastMCP CallToolResult (or similar object) into our contract.
 
         Returns a dict shaped like:
@@ -76,7 +109,11 @@ class ResultProcessorMixin:
         - Handles legacy key forms (result, meta-data, metadata).
         - Falls back to the text blocks, with other blocks named but not
           included, if structured extraction fails.
+        - ``images`` is what ``_extract_components`` found in the same result;
+          pass it to avoid decoding every image a second time.
         """
+        if images is None:
+            images = self._extract_components(raw_result, "")[3]
         normalized: Dict[str, Any] = {}
         structured: Dict[str, Any] = {}
 
@@ -92,35 +129,24 @@ class ResultProcessorMixin:
             elif hasattr(raw_result, "structured_content") and raw_result.structured_content:  # type: ignore[attr-defined]
                 structured = _to_jsonable(raw_result.structured_content)  # type: ignore[attr-defined]
             else:
-                # Fallback: extract text content from content array
-                if hasattr(raw_result, "content"):
-                    contents = getattr(raw_result, "content")
-                    if contents:
-                        # Collect all text from TextContent items
-                        text_parts = []
-                        for item in contents:
-                            if hasattr(item, "type") and getattr(item, "type") == "text":
-                                text = getattr(item, "text", None)
-                                if text:
-                                    text_parts.append(text)
-
-                        if text_parts:
-                            combined_text = "\n".join(text_parts)
-                            # Try to parse as JSON if it looks like JSON
-                            if combined_text.strip().startswith(("{", "[")):
-                                try:
-                                    logger.info("MCP tool result normalization: using content text JSON fallback for structured extraction")
-                                    parsed = json.loads(combined_text)
-                                    if not isinstance(parsed, dict):
-                                        # A list would fail the dict check below and nothing would be extracted.
-                                        return {"results": parsed}
-                                    structured = parsed
-                                except Exception:  # pragma: no cover - defensive
-                                    # Not valid JSON, use as plain text result
-                                    structured = {"results": combined_text}
-                            else:
-                                # Plain text - use as results directly
-                                structured = {"results": combined_text}
+                # Fallback: use the text blocks of the content array
+                combined_text = _content_text(raw_result)
+                # Try to parse as JSON if it looks like JSON
+                if combined_text.strip().startswith(("{", "[")):
+                    try:
+                        logger.info("MCP tool result normalization: using content text JSON fallback for structured extraction")
+                        parsed = json.loads(combined_text)
+                        if isinstance(parsed, dict):
+                            structured = parsed
+                        else:
+                            # A list has no contract keys to read below: it is the result.
+                            normalized["results"] = parsed
+                    except Exception:  # pragma: no cover - defensive
+                        # Not valid JSON, use as plain text result
+                        structured = {"results": combined_text}
+                elif combined_text:
+                    # Plain text - use as results directly
+                    structured = {"results": combined_text}
         except Exception as parse_err:  # pragma: no cover - defensive
             logger.debug(f"Non-fatal parse issue extracting structured tool result: {parse_err}")
 
@@ -153,6 +179,16 @@ class ResultProcessorMixin:
                     len(returned_file_contents) if isinstance(returned_file_contents, (list, tuple)) else 1
                 )
 
+            # Without data, the images are the result. {} or bare display hints
+            # would read as "nothing came back".
+            if "results" not in normalized and not _has_result_data(structured):
+                image_text = describe_images(images)
+                if image_text:
+                    caption = _content_text(raw_result)
+                    # Servers may repeat the structured content as JSON text; that is no caption.
+                    is_caption = caption and not caption.lstrip().startswith("{")
+                    normalized["results"] = caption if is_caption else image_text
+
             # Phase 5 fallback: if no explicit results key, treat *entire* structured dict (minus large/base64 fields) as results
             if "results" not in normalized:
                 # Prune potentially huge / sensitive keys before fallback
@@ -174,12 +210,8 @@ class ResultProcessorMixin:
         if not normalized:
             normalized = {"results": _describe_without_payloads(raw_result)}
 
-        images, skipped = extract_image_blocks(raw_result)
-        if images and normalized.get("results") == {}:
-            # The image is the whole result; {} would read as "nothing came back".
-            normalized["results"] = describe_images(images)
-        if skipped:
-            normalized["skipped_images"] = skipped
+        if images.skipped:
+            normalized["skipped_images"] = images.skipped
         return normalized
 
     def _extract_v2_components(self, raw_result: Any, tool_name: str):
@@ -189,6 +221,13 @@ class ResultProcessorMixin:
         ImageContent blocks into image artifacts. Returns a 3-tuple of
         ``(artifacts, display_config, meta_data)``.
         """
+        return self._extract_components(raw_result, tool_name)[:3]
+
+    def _extract_components(
+        self, raw_result: Any, tool_name: str
+    ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]], ImageBlocks]:
+        """``_extract_v2_components`` plus the image blocks it decoded."""
+        images = ImageBlocks([], [])
         artifacts: List[Dict[str, Any]] = []
         display_config: Optional[Dict[str, Any]] = None
         meta_data: Optional[Dict[str, Any]] = None
@@ -242,14 +281,15 @@ class ResultProcessorMixin:
                 if isinstance(md, dict):
                     meta_data = md
 
-            images, skipped = extract_image_blocks(raw_result, tool_name)
-            for reason in skipped:
+            # Artifacts the server named itself come first and share the limit.
+            images = extract_image_blocks(raw_result, tool_name, max(0, MAX_TOOL_ARTIFACTS - len(artifacts)))
+            for reason in images.skipped:
                 logger.warning("Skipping image returned by a tool: %s", reason)
-            artifacts.extend(images)
-            if images and not display_config:
+            artifacts.extend(images.artifacts)
+            if images.artifacts and not display_config:
                 # Returning an image is enough to show it; no display hint needed.
-                display_config = {"primary_file": images[0]["name"], "open_canvas": True}
+                display_config = {"primary_file": images.artifacts[0]["name"], "open_canvas": True}
         except Exception:
             logger.warning("Error extracting v2 MCP components from tool result", exc_info=True)
 
-        return artifacts, display_config, meta_data
+        return artifacts, display_config, meta_data, images

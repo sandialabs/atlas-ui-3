@@ -137,12 +137,12 @@ Add a `display` object to `structured_content` only to change the default behavi
 
 ### Things to know
 
-* **Supported types** are PNG, JPEG, GIF, WebP, BMP and SVG. Any other image, such as TIFF, is left out, and the tool result says so under `skipped_images`. SVG is shown in the canvas but is not sent to the model.
+* **Supported types** are PNG, JPEG, GIF, WebP, BMP and SVG. Any other image, such as TIFF, is left out, and the tool result says so under `skipped_images`. This goes by the image data, so TIFF or SVG bytes returned without a `format` (which FastMCP labels PNG) are left out too. SVG is shown in the canvas but is not sent to the model.
 * **Set `format` for SVG bytes** (`format="svg"`). For the other types Atlas reads the type from the image data, so a missing `format` or an unusual file extension still works.
 * **A file must still exist after the tool returns.** FastMCP reads `Image(path=...)` when it converts the result, so a file inside a `with TemporaryDirectory()` block is already gone. Read the bytes and use `Image(data=...)` instead.
 * **Do not put an `Image` inside a `dict`.** FastMCP does not convert it there: the call fails, or the model receives the text `<... Image object at 0x...>`. Use a list or a `ToolResult`.
 * **Names are generated**, because MCP image blocks carry no file name. Names contain a short hash of the image, so images from later calls do not replace earlier ones. To choose the file name, return the image under `artifacts`.
-* **At most 10 files per tool call** are saved and shown in the canvas.
+* **At most 10 files per tool call** are saved and shown in the canvas, counting any `artifacts` first. The tool result names only the saved images and says under `skipped_images` how many were left out.
 
 ### Returning `ImageContent` directly
 

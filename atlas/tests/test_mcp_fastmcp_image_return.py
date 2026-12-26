@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from fastmcp import Client, FastMCP
+from fastmcp.exceptions import ToolError
 from fastmcp.tools import ToolResult
 from fastmcp.utilities.types import Image
 from mcp.types import ImageContent
@@ -22,6 +23,7 @@ from atlas.application.chat.utilities.tool_image_context import ToolImageInjecto
 from atlas.domain.messages.models import ToolCall
 from atlas.modules.file_storage.manager import FileManager
 from atlas.modules.file_storage.mock_s3_client import MockS3StorageClient
+from atlas.modules.mcp_tools import mcp_image_content
 from atlas.modules.mcp_tools.client import MCPToolManager
 
 USER = "test@test.com"
@@ -36,6 +38,8 @@ def _encode(fmt="PNG", color="red"):
 
 PNG, BLUE_PNG, JPEG = _encode(), _encode(color="blue"), _encode("JPEG")
 SVG = b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>"
+TIFF = _encode("TIFF")
+NOT_PNG = {"tiff": TIFF, "svg": SVG, "text": b"not an image", "riff-audio": b"RIFF\x00\x00\x00\x00WAVEfmt "}
 
 
 @pytest.fixture
@@ -97,6 +101,35 @@ def server(tmp_path):
         return ToolResult(
             content=[Image(data=PNG)],
             structured_content={"results": {"points": 3}, "display": {"open_canvas": False}},
+        )
+
+    @mcp.tool
+    def mislabelled(kind: str) -> Image:
+        return Image(data=NOT_PNG[kind])  # FastMCP declares image/png
+
+    @mcp.tool
+    def only_display(caption: str = "", good: bool = True) -> ToolResult:
+        image = Image(data=PNG if good else TIFF)
+        return ToolResult(
+            content=[caption, image] if caption else [image],
+            structured_content={"display": {"open_canvas": False}},
+        )
+
+    @mcp.tool
+    def json_array_and_bad_image():
+        return ToolResult(content=["[1, 2]", Image(data=TIFF)])
+
+    @mcp.tool
+    def many(count: int, caption: str = ""):
+        images = [Image(data=PNG + bytes([i])) for i in range(count)]
+        return ToolResult(content=[caption, *images] if caption else images)
+
+    @mcp.tool
+    def many_and_named() -> ToolResult:
+        named = {"name": "named.png", "b64": base64.b64encode(PNG).decode(), "mime": "image/png"}
+        return ToolResult(
+            content=[Image(data=PNG + bytes([i])) for i in range(10)],
+            structured_content={"artifacts": [named]},
         )
 
     @mcp.tool
@@ -212,6 +245,93 @@ async def test_non_image_file_is_reported(run_tool):
     assert len(json.loads(result.content)["skipped_images"]) == 1
 
 
+@pytest.mark.parametrize("kind", NOT_PNG)
+async def test_png_label_is_not_trusted_without_a_png_signature(run_tool, kind):
+    result = await run_tool("mislabelled", kind=kind)
+
+    assert not result.artifacts and result.display_config is None
+    content = json.loads(result.content)
+    assert content["results"] == "No returned image could be used; see skipped_images for the reason."
+    [reason] = content["skipped_images"]
+    assert "image/png" in reason and 'format="svg"' in reason
+
+
+async def test_display_hint_alone_does_not_hide_the_image_from_the_model(run_tool):
+    result = await run_tool("only_display")
+    assert json.loads(result.content) == {"results": f"Returned 1 image: {result.artifacts[0]['name']}"}
+    assert result.display_config == {"open_canvas": False}
+
+    captioned = await run_tool("only_display", caption="A red square")
+    assert json.loads(captioned.content) == {"results": "A red square"}
+
+    unusable = json.loads((await run_tool("only_display", good=False)).content)
+    assert unusable["results"].startswith("No returned image could be used")
+    assert len(unusable["skipped_images"]) == 1
+
+
+async def test_bad_image_next_to_a_json_array_is_reported(run_tool):
+    content = json.loads((await run_tool("json_array_and_bad_image")).content)
+
+    assert content["results"] == [1, 2]
+    assert len(content["skipped_images"]) == 1
+
+
+async def test_model_is_told_only_about_images_that_are_saved(run_tool):
+    session = _Session()
+    result = await run_tool("many", count=12)
+    await session.add(result)
+
+    content = json.loads(result.content)
+    [update] = session.canvas
+    saved = [f["filename"] for f in update["files"]]
+    assert len(saved) == 10
+    assert content["results"] == f"Returned 10 images: {', '.join(saved)} (2 more not saved)"
+    assert content["skipped_images"] == ["2 more images not saved: at most 10 files are kept per tool call"]
+
+    # A caption replaces the list of names, not the notice.
+    captioned = json.loads((await run_tool("many", count=11, caption="Frames")).content)
+    assert captioned["results"] == "Frames"
+    assert captioned["skipped_images"] == ["1 more image not saved: at most 10 files are kept per tool call"]
+
+
+async def test_named_artifacts_count_towards_the_limit(run_tool):
+    result = await run_tool("many_and_named")
+
+    assert len(result.artifacts) == 10
+    assert result.artifacts[0]["name"] == "named.png"
+    content = json.loads(result.content)
+    assert content["results"].startswith("Returned 9 images: ")
+    assert len(content["skipped_images"]) == 1
+
+
+async def test_each_image_is_decoded_once_per_call(run_tool, monkeypatch):
+    decoded = []
+    monkeypatch.setattr(
+        mcp_image_content, "_resolve_mime", lambda declared, raw: decoded.append(raw) or "image/png",
+    )
+
+    await run_tool("several")
+
+    assert decoded == [PNG, JPEG, BLUE_PNG]
+
+
+@pytest.mark.parametrize("declared, raw, expected", [
+    ("image/png", _encode("WEBP"), "image/webp"),
+    ("image/png", _encode("GIF"), "image/gif"),
+    ("image/png", _encode("BMP"), "image/bmp"),
+    ("image/webp", b"RIFF\x00\x00\x00\x00WAVEfmt ", None),
+    ("image/webp", b"RIFF", None),
+    ("image/gif", b"GIF90a", None),
+    ("image/png", b"BMW is a car maker", None),
+    ("image/bmp", b"BM\x46\x00\x00\x00\x01\x00\x01\x00", "image/bmp"),
+    ("image/bmp", b"not a bitmap", None),
+    ("image/jpeg", b"\xff\xd8", None),
+    ("text/plain", PNG, None),
+])
+def test_type_comes_from_the_signature(declared, raw, expected):
+    assert mcp_image_content._resolve_mime(declared, raw) == expected
+
+
 async def test_vision_model_receives_every_image(run_tool):
     result = await run_tool("several")
     messages = []
@@ -275,6 +395,15 @@ async def test_image_demo_plots_any_number_of_values(values):
 
     assert result.structured_content["results"]["count"] == len(values)
     assert [block.type for block in result.content] == ["image"]
+
+
+@pytest.mark.parametrize("values", [[], [3, -1]], ids=["empty", "negative"])
+async def test_image_demo_rejects_values_it_cannot_plot(values):
+    from atlas.mcp.image_demo.main import mcp
+
+    async with Client(mcp) as client:
+        with pytest.raises(ToolError, match="non-empty list of non-negative numbers"):
+            await client.call_tool("plot_values", {"values": values})
 
 
 async def test_image_demo_server_over_stdio(tmp_path):
