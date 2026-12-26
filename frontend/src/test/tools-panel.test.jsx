@@ -1826,10 +1826,10 @@ describe('ToolsPanel - catalogue refresh after an in-page auth change', () => {
     authHookState.removeToken = null
   })
 
-  const setup = ({ authenticated = false, selectedTools = new Set(), removeTools = vi.fn(), oauthResult = null } = {}) => {
+  const setup = ({ authenticated = false, selectedTools = new Set(), removeTools = vi.fn(), callbackNotice = null } = {}) => {
     sessionStorage.clear()
-    if (oauthResult) {
-      sessionStorage.setItem('mcpOAuthResult', JSON.stringify(oauthResult))
+    if (callbackNotice) {
+      sessionStorage.setItem('mcpOAuthResult', JSON.stringify(callbackNotice))
     }
     refreshConfig = vi.fn(() => Promise.resolve({}))
     authHookState.getServerAuth = vi.fn(() => ({
@@ -1922,7 +1922,7 @@ describe('ToolsPanel - catalogue refresh after an in-page auth change', () => {
   it('refreshes the catalogue when returning from a successful OAuth callback', async () => {
     setup({
       authenticated: true,
-      oauthResult: { server: 'token-mcp', connected: true },
+      callbackNotice: { server: 'token-mcp', connected: true },
     })
 
     await waitFor(() => expect(refreshConfig).toHaveBeenCalled())

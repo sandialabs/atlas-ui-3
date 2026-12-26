@@ -46,11 +46,12 @@ def start(work):
     token_file = work / "token"
     token_file.write_text(TOKEN)
     gated_port, port = free_port(), free_port()
-    gated = subprocess.Popen(
-        [sys.executable, str(HERE / "gated_mcp.py")],
-        env=base_env({"GATED_PORT": str(gated_port), "GATED_TOKEN_FILE": str(token_file)}),
-        stdout=open(work / "gated.log", "ab"), stderr=subprocess.STDOUT,
-    )
+    with open(work / "gated.log", "ab") as log:  # the child keeps its own handle
+        gated = subprocess.Popen(
+            [sys.executable, str(HERE / "gated_mcp.py")],
+            env=base_env({"GATED_PORT": str(gated_port), "GATED_TOKEN_FILE": str(token_file)}),
+            stdout=log, stderr=subprocess.STDOUT,
+        )
     llm = MockLLM(work)
     llm.start()
     config = work / "config"
