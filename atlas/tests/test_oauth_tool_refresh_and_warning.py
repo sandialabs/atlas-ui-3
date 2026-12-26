@@ -22,6 +22,7 @@ import pytest
 from atlas.application.chat.agent.agentic_loop import AgenticLoop
 from atlas.application.chat.agent.protocols import AgentContext
 from atlas.application.chat.modes.tools import ToolsModeRunner
+from atlas.application.chat.orchestrator import ChatOrchestrator
 from atlas.application.chat.runs.context import clear_current_run, set_current_run
 from atlas.application.chat.runs.follow_up import follow_up_sub_conversation
 from atlas.application.chat.runs.launcher import (
@@ -30,9 +31,13 @@ from atlas.application.chat.runs.launcher import (
 )
 from atlas.application.chat.runs.registry import get_run_registry, reset_run_registry
 from atlas.application.chat.utilities import error_handler
-from atlas.application.chat.utilities.tool_availability import find_unavailable_tools
+from atlas.application.chat.utilities.tool_availability import (
+    find_unavailable_tools,
+    refresh_selected_tools,
+)
 from atlas.domain.messages.models import ConversationHistory
 from atlas.domain.sessions.models import Session
+from atlas.infrastructure.sessions.in_memory_repository import InMemorySessionRepository
 from atlas.interfaces.llm import LLMResponse
 from atlas.modules.mcp_tools.client import MCPToolManager
 from atlas.modules.mcp_tools.mcp_user_discovery import _USER_DISCOVERY_TTL_SECONDS
@@ -88,6 +93,12 @@ def _seed_catalogue(
     manager._promote_user_tools(server, tools, key[0])
 
 
+async def _resolve(manager, tools, user, event_publisher=None):
+    """What a turn does: refresh at the turn boundary, then build schemas."""
+    await refresh_selected_tools(manager, tools, user)
+    return await error_handler.safe_get_tools_schema(manager, tools, user, event_publisher)
+
+
 # ---------------------------------------------------------------------------
 # Bounded refresh & revocation safety in UserDiscoveryMixin + error_handler
 # ---------------------------------------------------------------------------
@@ -111,7 +122,7 @@ async def test_expired_oauth_catalogue_refreshes_at_turn_start():
     manager._list_tools_with_client = AsyncMock(return_value=[_tool("lookup")])
     publisher = SimpleNamespace(publish_warning=AsyncMock())
 
-    schemas = await error_handler.safe_get_tools_schema(
+    schemas = await _resolve(
         manager,
         [f"{SERVER}_lookup"],
         USER,
@@ -133,7 +144,7 @@ async def test_cold_withdrawn_oauth_catalogue_resolves_server_by_prefix_and_refr
     manager._list_tools_with_client = AsyncMock(return_value=[_tool("search")])
     publisher = SimpleNamespace(publish_warning=AsyncMock())
 
-    schemas = await error_handler.safe_get_tools_schema(
+    schemas = await _resolve(
         manager,
         [f"{SERVER}_search"],
         USER,
@@ -155,7 +166,7 @@ async def test_fresh_oauth_catalogue_does_not_reprobe():
     manager._list_tools_with_client = AsyncMock(return_value=[_tool("lookup")])
     publisher = SimpleNamespace(publish_warning=AsyncMock())
 
-    schemas = await error_handler.safe_get_tools_schema(
+    schemas = await _resolve(
         manager,
         [f"{SERVER}_lookup"],
         USER,
@@ -232,7 +243,7 @@ async def test_revoked_user_never_receives_stale_catalogue_and_gets_warning(capl
     publisher = SimpleNamespace(publish_warning=AsyncMock())
 
     with caplog.at_level(logging.WARNING):
-        schemas = await error_handler.safe_get_tools_schema(
+        schemas = await _resolve(
             manager,
             [f"{SERVER}_lookup"],
             USER,
@@ -269,7 +280,7 @@ async def test_disconnect_during_inflight_refresh_discards_result():
     publisher = SimpleNamespace(publish_warning=AsyncMock())
 
     task = asyncio.create_task(
-        error_handler.safe_get_tools_schema(
+        _resolve(
             manager, [f"{SERVER}_lookup"], USER, event_publisher=publisher
         )
     )
@@ -311,7 +322,7 @@ async def test_bounded_timeout_returns_promptly_logs_warning_and_notifies_user(c
         ):
             with caplog.at_level(logging.WARNING):
                 t0 = time.monotonic()
-                schemas = await error_handler.safe_get_tools_schema(
+                schemas = await _resolve(
                     manager,
                     [f"{SERVER}_lookup"],
                     USER,
@@ -338,7 +349,7 @@ async def test_other_users_catalogue_remains_isolated_on_failed_refresh():
     manager._get_user_client = AsyncMock(return_value=None)
     publisher = SimpleNamespace(publish_warning=AsyncMock())
 
-    schemas = await error_handler.safe_get_tools_schema(
+    schemas = await _resolve(
         manager,
         [f"{SERVER}_private_tool"],
         USER,
@@ -363,7 +374,7 @@ async def test_notice_does_not_reveal_whether_a_server_or_tool_exists():
     messages = []
     for name in (f"{SERVER}_private", "nosuch_tool"):
         publisher = SimpleNamespace(publish_warning=AsyncMock())
-        await error_handler.safe_get_tools_schema(manager, [name], USER, publisher)
+        await _resolve(manager, [name], USER, publisher)
         messages.append(publisher.publish_warning.call_args.kwargs["message"].replace(name, "X"))
 
     assert messages[0] == messages[1]
@@ -375,7 +386,7 @@ async def test_failed_refresh_or_publish_does_not_fail_the_turn():
     manager.discover_tools_for_user_servers = AsyncMock(side_effect=RuntimeError("down"))
     publisher = SimpleNamespace(publish_warning=AsyncMock(side_effect=RuntimeError("closed")))
 
-    assert await error_handler.safe_get_tools_schema(
+    assert await _resolve(
         manager, [f"{SERVER}_search"], USER, publisher
     ) == []
 
@@ -392,7 +403,7 @@ async def test_many_unavailable_tools_warning_is_concise():
     selected = [f"{SERVER}_tool_{i}" for i in range(10)]
     publisher = SimpleNamespace(publish_warning=AsyncMock())
 
-    schemas = await error_handler.safe_get_tools_schema(
+    schemas = await _resolve(
         manager, selected, USER, event_publisher=publisher
     )
 
@@ -408,47 +419,62 @@ async def test_many_unavailable_tools_warning_is_concise():
 
 
 @pytest.mark.asyncio
-async def test_tools_mode_refreshes_expired_oauth_catalogue_before_llm_call():
-    """ToolsModeRunner refreshes expired per-user catalogues so the LLM receives the tool schema."""
+@pytest.mark.parametrize("agent_mode", [False, True])
+async def test_orchestrator_refreshes_before_the_context_estimate(agent_mode):
+    """Compaction and the mode runner both see the refreshed tools."""
     manager = _make_oauth_manager()
-    _seed_catalogue(
-        manager,
-        USER,
-        SERVER,
-        [_tool("search")],
-        age_seconds=_USER_DISCOVERY_TTL_SECONDS + 20.0,
-    )
+    _seed_catalogue(manager, USER, SERVER, [_tool("search")], age_seconds=_USER_DISCOVERY_TTL_SECONDS + 1)
     manager._get_user_client = AsyncMock(return_value=object())
     manager._list_tools_with_client = AsyncMock(return_value=[_tool("search")])
 
-    captured_schemas = []
+    seen = []
 
-    async def _fake_stream(model, messages, tools_schema, tool_choice, **kwargs):
-        captured_schemas.append(tools_schema)
-        yield "done"
-        yield LLMResponse(content="done", tool_calls=[])
+    def _record(*args, **kwargs):
+        seen.append([s["function"]["name"] for s in manager.get_tools_schema([f"{SERVER}_search"], USER)])
 
-    llm = SimpleNamespace(stream_with_tools=_fake_stream)
-    publisher = SimpleNamespace(
-        publish_token_stream=AsyncMock(),
-        publish_warning=AsyncMock(),
-        publish_response_complete=AsyncMock(),
-        send_json=AsyncMock(),
+    repo = InMemorySessionRepository()
+    session = Session(id=uuid4(), user_email=USER)
+    await repo.create(session)
+    orchestrator = ChatOrchestrator(
+        llm=AsyncMock(),
+        event_publisher=AsyncMock(),
+        session_repository=repo,
+        tool_manager=manager,
+        tools_mode=SimpleNamespace(run_streaming=AsyncMock(side_effect=_record)),
+        agent_mode=SimpleNamespace(run=AsyncMock(side_effect=_record)),
     )
-    runner = ToolsModeRunner(llm=llm, tool_manager=manager, event_publisher=publisher)
-    session = Session(id=uuid4(), user_email=USER, history=ConversationHistory())
+    orchestrator._agent_mode_available = lambda: True
+    orchestrator.turn_context.compact_before_turn = AsyncMock(side_effect=_record)
 
-    await runner.run_streaming(
-        session=session,
-        model="gpt-4o",
-        messages=[{"role": "user", "content": "hi"}],
-        selected_tools=[f"{SERVER}_search"],
-        user_email=USER,
+    await orchestrator.execute(
+        session_id=session.id, content="hi", model="m", user_email=USER,
+        selected_tools=[f"{SERVER}_search"], agent_mode=agent_mode,
     )
 
-    assert len(captured_schemas) == 1
-    assert [s["function"]["name"] for s in captured_schemas[0]] == [f"{SERVER}_search"]
-    publisher.publish_warning.assert_not_awaited()
+    assert seen == [[f"{SERVER}_search"]] * 2
+
+
+@pytest.mark.asyncio
+async def test_slow_group_checks_share_the_refresh_budget():
+    """Group checks run together and count against the same limit as discovery."""
+    servers = {
+        f"svc{i}": {"url": "https://x.example.com/mcp", "auth_type": "oauth", "groups": ["g"]}
+        for i in range(5)
+    }
+    manager = _make_oauth_manager(servers)
+    manager._get_user_client = AsyncMock(return_value=None)
+
+    async def _hang(user, group):
+        await asyncio.sleep(30)
+
+    started = time.monotonic()
+    with patch("atlas.core.auth.is_user_in_group", _hang), patch(
+        "atlas.modules.mcp_tools.mcp_user_discovery.TURN_START_DISCOVERY_WAIT_SECONDS", 0.05
+    ):
+        await manager.refresh_user_tools_for_selection(USER, [f"{name}_x" for name in servers])
+
+    assert time.monotonic() - started < 2
+    manager._get_user_client.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -484,73 +510,27 @@ async def test_tools_mode_warns_user_when_oauth_tool_remains_unavailable():
 
 
 @pytest.mark.asyncio
-async def test_agentic_loop_refreshes_expired_oauth_catalogue_and_warns_on_failure():
-    """AgenticLoop refreshes expired catalogues and warns when tools stay unavailable."""
-    # Case 1: Refresh succeeds.
-    manager = _make_oauth_manager()
-    _seed_catalogue(
-        manager,
-        USER,
-        SERVER,
-        [_tool("search")],
-        age_seconds=_USER_DISCOVERY_TTL_SECONDS + 15.0,
-    )
-    manager._get_user_client = AsyncMock(return_value=object())
-    manager._list_tools_with_client = AsyncMock(return_value=[_tool("search")])
-
-    captured = []
-
-    async def _fake_call_with_tools(model, messages, tools_schema, tool_choice, **kwargs):
-        captured.append(tools_schema)
-        return LLMResponse(content="answer", tool_calls=[])
-
-    llm = SimpleNamespace(call_with_tools=_fake_call_with_tools)
+async def test_agentic_loop_warns_when_oauth_tool_is_unavailable():
+    llm = SimpleNamespace(call_with_tools=AsyncMock(return_value=LLMResponse(content="answer")))
     publisher = SimpleNamespace(publish_warning=AsyncMock())
-    loop = AgenticLoop(llm=llm, tool_manager=manager, prompt_provider=None)
-    ctx = AgentContext(
-        session_id=uuid4(),
-        user_email=USER,
-        files={},
-        history=ConversationHistory(),
-    )
+    loop = AgenticLoop(llm=llm, tool_manager=_make_oauth_manager(), prompt_provider=None)
 
     await loop.run(
-        model="gpt-4o",
+        model="m",
         messages=[{"role": "user", "content": "go"}],
-        context=ctx,
+        context=AgentContext(
+            session_id=uuid4(), user_email=USER, files={}, history=ConversationHistory()
+        ),
         selected_tools=[f"{SERVER}_search"],
         data_sources=[],
         max_steps=3,
         temperature=0.0,
         event_handler=AsyncMock(),
-        streaming=False,
         event_publisher=publisher,
     )
 
-    assert [s["function"]["name"] for s in captured[0]] == [f"{SERVER}_search"]
-    publisher.publish_warning.assert_not_awaited()
-
-    # Case 2: Refresh fails -> warning emitted.
-    failing_manager = _make_oauth_manager()
-    failing_manager._get_user_client = AsyncMock(return_value=None)
-    publisher2 = SimpleNamespace(publish_warning=AsyncMock())
-    loop2 = AgenticLoop(llm=llm, tool_manager=failing_manager, prompt_provider=None)
-
-    await loop2.run(
-        model="gpt-4o",
-        messages=[{"role": "user", "content": "go"}],
-        context=ctx,
-        selected_tools=[f"{SERVER}_search"],
-        data_sources=[],
-        max_steps=3,
-        temperature=0.0,
-        event_handler=AsyncMock(),
-        streaming=False,
-        event_publisher=publisher2,
-    )
-
-    publisher2.publish_warning.assert_awaited_once()
-    assert f"{SERVER}_search" in publisher2.publish_warning.call_args.kwargs["message"]
+    publisher.publish_warning.assert_awaited_once()
+    assert f"{SERVER}_search" in publisher.publish_warning.call_args.kwargs["message"]
 
 
 # ---------------------------------------------------------------------------

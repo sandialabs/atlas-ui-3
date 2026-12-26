@@ -24,7 +24,7 @@ from atlas.domain.errors import (
 )
 from atlas.domain.messages.models import MessageType
 
-from .tool_availability import refresh_selected_tools, report_unavailable_tools
+from .tool_availability import report_unavailable_tools
 
 logger = logging.getLogger(__name__)
 
@@ -35,15 +35,16 @@ async def safe_get_tools_schema(
     event_publisher: Any = None,
 ) -> List[Dict[str, Any]]:
     """
-    Get the turn's tool schemas, refreshing expired per-user catalogues first.
+    Get the turn's tool schemas and report selected tools that have none.
 
-    Selected tools that still have no schema are logged and reported through
-    ``event_publisher``; retrieval errors are raised as ValidationError.
+    The orchestrator has already refreshed expired per-user catalogues, so a
+    tool without a schema here is unavailable for the turn: it is logged and
+    reported through ``event_publisher``. Retrieval errors are raised as
+    ValidationError.
     """
     if not tool_manager:
         raise ValidationError("Tool manager not configured")
 
-    await refresh_selected_tools(tool_manager, selected_tools, user_email)
     try:
         tools_schema = tool_manager.get_tools_schema(selected_tools, user_email)
         logger.info(f"Got {len(tools_schema)} tool schemas for selected tools: {selected_tools}")
