@@ -164,6 +164,7 @@ from atlas.routes.prompt_library_routes import router as prompt_library_router
 from atlas.routes.session_check_routes import router as session_check_router
 from atlas.routes.suggestion_routes import suggestion_router
 from atlas.routes.telemetry_routes import telemetry_router
+from atlas.routes.tool_approval_routes import router as tool_approval_router
 from atlas.routes.user_prompt_routes import router as user_prompt_router
 from atlas.routes.user_settings_routes import router as user_settings_router
 from atlas.routes.workspace_routes import router as workspace_router
@@ -1851,6 +1852,7 @@ app.include_router(prompt_library_router)
 app.include_router(persona_router)
 app.include_router(workspace_router)
 app.include_router(user_settings_router)
+app.include_router(tool_approval_router)
 app.include_router(suggestion_router)
 app.include_router(audio_router)
 # Globus OAuth routes (browser-facing login/callback + JSON API)
@@ -3535,9 +3537,9 @@ async def websocket_endpoint(websocket: WebSocket):
                     safe_tool_call_id, approved_label,
                 )
 
-                from atlas.application.chat.approval_resolution import decide_tool_approval
+                from atlas.application.chat.approval_resolution import answer_tool_approval
 
-                kind, frame = await decide_tool_approval(data, user_email)
+                kind, frame, always_allow_result = await answer_tool_approval(data, user_email)
                 if kind == "accepted":
                     # The run that was paused on this approval is working
                     # again -- or still paused on its other parallel tools.
@@ -3554,6 +3556,8 @@ async def websocket_endpoint(websocket: WebSocket):
                     # the turn. Unknown: the error frame, which names the
                     # request so the client can drop that card only.
                     await websocket.send_json(frame)
+                if always_allow_result is not None:
+                    await websocket.send_json(always_allow_result)
 
                 logger.info("Approval response handled: kind=%s", sanitize_for_logging(kind))
                 # No response needed - the approval will unblock the waiting tool execution

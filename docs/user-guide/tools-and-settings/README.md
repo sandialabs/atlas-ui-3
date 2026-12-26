@@ -279,6 +279,37 @@ row says why it is asking: auto-approve is off, an administrator marked the
 tool as requiring approval, or auto-approve is on but the server still asked
 and the automatic answer could not be sent, so it waits for you.
 
+### Always allow one tool
+
+You can stop being asked about a single tool without turning auto-approve on
+for everything (issue #1310). An **APPROVAL REQUIRED** row offers **Always
+allow** next to **Approve**: it approves that call and remembers the tool, so
+later calls of the same tool run without asking while every other tool still
+asks. This suits a read-only tool such as a search or a lookup, while tools
+that write, delete or send stay behind the prompt.
+
+- The choice is saved to your account, not to the browser. It works on every
+  device you sign in on, in conversations you are not viewing and after you
+  close the browser. Someone else who signs in on the same browser does not get
+  it.
+- It covers the tool as it was when you allowed it. If the tool's description,
+  its inputs or its server changes, the tool asks again and the row says why.
+  Choose **Always allow** again if you still want it.
+- If ATLAS cannot check the tool's current definition, for example because its
+  server is down, it asks.
+- It never answers a tool an administrator marked as requiring approval, a
+  call a policy hook escalated to "ask", or a call inside a conversation an
+  agent launched. **Always allow** is not offered on those rows.
+- It matches the tool's exact name (`server_tool`). A tool with the same name
+  on a different server is a different tool and still asks.
+- **General > Auto-Approve Tool Calls** lists your always allowed tools once
+  you have one. **Remove** stops allowing a tool and **Remove all** clears the
+  list. **Reset to Defaults** in General clears it too. A removal applies to
+  the next call, on every device and in conversations that are already running.
+- Some deployments have nowhere to keep the choice, and there the button does
+  not appear. On a server without a database, your choices last until it
+  restarts.
+
 ## Model capability icons
 
 Each row in the model picker shows two icons, each with a tooltip and a screen

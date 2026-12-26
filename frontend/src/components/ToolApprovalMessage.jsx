@@ -1,7 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useToast } from './ui/toastContext'
-import { approvalReason, resolveAutoApproved } from '../utils/toolApproval'
+import {
+  AUTO_APPROVE_SETTINGS_LOCATION,
+  approvalReason,
+  canOfferAlwaysAllow,
+  resolveAutoApproved,
+} from '../utils/toolApproval'
 import { FOCUS_RING } from '../utils/focusRing'
 import ToolNameLabel from './ToolNameLabel'
 
@@ -137,7 +142,10 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     }
   }, [settings?.autoApproveTools, message.admin_required, message.auto_approvable, message.status, message.auto_approved, message.tool_call_id, message.arguments, message.run_id, message.conversation_id, message.invocation_id, message.step, sendApprovalResponse, updateToolResult])
 
-  const handleApprove = () => {
+  // `alwaysAllow` also stops asking about this tool (#1310). The server saves
+  // it with the definition this request was about; nothing is stored here.
+  // Undone from Tools and Settings > General.
+  const handleApprove = ({ alwaysAllow = false } = {}) => {
     if (resolvedStatus !== 'pending') return
     // Persist terminal state only after a successful send — same rule as the
     // auto path. A dropped socket must leave the controls available to retry.
@@ -146,6 +154,7 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
       tool_call_id: message.tool_call_id,
       approved: true,
       arguments: isEditing ? editedArgs : message.arguments,
+      ...(alwaysAllow ? { always_allow: true } : {}),
       ...approvalIdentity(message),
     })
     if (!sent) {
@@ -155,6 +164,17 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
     setDecision('approved')
     updateToolResult?.(message.tool_call_id, resultPatch(message, { status: 'approved', auto_approved: false }))
   }
+
+  const alwaysAllowButton = isPending && !isEditing && canOfferAlwaysAllow(message, settings) ? (
+    <button
+      type="button"
+      onClick={() => handleApprove({ alwaysAllow: true })}
+      title={`Approve this call and stop asking about this tool. Other tools still ask. Undo in ${AUTO_APPROVE_SETTINGS_LOCATION}.`}
+      className={`px-3 py-1.5 text-sm bg-gray-700 hover:bg-gray-600 text-gray-200 rounded border border-gray-600 transition-colors whitespace-nowrap shrink-0 ${FOCUS_RING}`}
+    >
+      Always allow
+    </button>
+  ) : null
 
   const handleReject = () => {
     if (resolvedStatus !== 'pending') return
@@ -302,11 +322,12 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
         <div className="flex flex-wrap gap-2 items-center">
           <button
             type="button"
-            onClick={handleApprove}
+            onClick={() => handleApprove()}
             className={`px-3 py-1.5 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors whitespace-nowrap shrink-0 ${FOCUS_RING}`}
           >
             Approve {isEditing ? '(with edits)' : ''}
           </button>
+          {alwaysAllowButton}
           <button
             type="button"
             onClick={handleReject}
@@ -409,11 +430,12 @@ const ToolApprovalMessage = ({ message, compact = true }) => {
       <div className="flex flex-wrap gap-2 items-center mt-2 ml-5">
         <button
           type="button"
-          onClick={handleApprove}
+          onClick={() => handleApprove()}
           className={`px-3 py-1.5 text-sm bg-blue-600 hover:bg-blue-700 text-white rounded transition-colors whitespace-nowrap shrink-0 ${FOCUS_RING}`}
         >
           Approve {isEditing ? '(with edits)' : ''}
         </button>
+        {alwaysAllowButton}
         <button
           type="button"
           onClick={handleReject}

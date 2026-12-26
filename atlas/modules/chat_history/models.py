@@ -160,6 +160,22 @@ class UserSettingsRecord(Base):
     updated_at = Column(DateTime(timezone=True), default=_now_utc, onupdate=_now_utc, nullable=False)
 
 
+class ToolApprovalRecord(Base):
+    """One tool a user set to Always allow (issue #1310).
+
+    ``fingerprint`` identifies the tool definition the user approved. The tool
+    gate compares it with the tool's live definition on every call, so the row
+    stops counting when the tool changes.
+    """
+
+    __tablename__ = "tool_approvals"
+
+    user_email = Column(String(255), primary_key=True)
+    tool_name = Column(String(256), primary_key=True)
+    fingerprint = Column(String(128), nullable=False)
+    approved_at = Column(DateTime(timezone=True), default=_now_utc, nullable=False)
+
+
 # ---------------------------------------------------------------------------
 # Team-shared prompt library (issue #1169)
 #

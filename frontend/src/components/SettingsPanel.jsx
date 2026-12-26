@@ -3,11 +3,13 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useChat } from '../contexts/ChatContext'
 import { useTheme } from '../contexts/ThemeContext'
 import { useGlobusAuth } from '../hooks/useGlobusAuth'
+import { useAlwaysAllowedTools } from '../hooks/useAlwaysAllowedTools'
 import { useToast } from './ui/toastContext'
 import PromptManager from './PromptManager'
 import ToolsPanel from './ToolsPanel'
 import DataSourcesSelector from './DataSourcesSelector'
 import AdminQuickPanel from './admin/AdminQuickPanel'
+import AlwaysAllowedTools from './AlwaysAllowedTools'
 import CaptureConsentSection from './CaptureConsentSection'
 import UnsavedChangesDialog from './UnsavedChangesDialog'
 import { useFocusTrap } from '../utils/focusTrap'
@@ -103,6 +105,8 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
 
   // Also get live settings from ChatContext for always-in-sync fields
   const { settings: ctxSettings, updateSettings: updateCtxSettings, features, agentModeAvailable, isInAdminGroup, agentMaxStepsLimit, agentCeilingConfirmed } = useChat()
+  // Kept on the server per user (#1310), so it loads when it is on screen.
+  const alwaysAllowed = useAlwaysAllowedTools(isOpen && activeTab === 'general')
   // Optional explanatory copy and hover hints can be turned off by people who
   // already know the interface. Labels, state, and warnings always stay.
   const reduceHelpText = !!ctxSettings?.reduceHelpText
@@ -436,6 +440,9 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
     // default visibility applies again (#1251); automatic dictation
     // sending goes back off (#1269).
     updateCtxSettings({ ...defaults, autoApproveTools: false, compactMessages: true, showSttButton: null, showTtsButton: null, autoSubmitDictation: false, ttsPlaybackRate: 1 })
+    // Also when the list is still loading or failed to load: an empty list on
+    // screen does not mean the server holds none.
+    if (alwaysAllowed.available) alwaysAllowed.remove()
     setSettings(defaults)
     setGeneralDirty(false)
   }
@@ -809,6 +816,13 @@ const SettingsPanel = ({ isOpen, onClose, initialTab = null, promptIntent = null
                 {ctxSettings?.autoApproveTools && ' This includes tool calls in conversations you are not currently viewing, and it keeps working after you close the browser.'}
               </p>
             </div>
+            <AlwaysAllowedTools
+              tools={alwaysAllowed.tools}
+              error={alwaysAllowed.error}
+              onRemove={name => alwaysAllowed.remove(name)}
+              onRemoveAll={() => alwaysAllowed.remove()}
+              onRetry={alwaysAllowed.reload}
+            />
           </div>
 
           {/* Compact Messages Setting (always in sync via context) */}
