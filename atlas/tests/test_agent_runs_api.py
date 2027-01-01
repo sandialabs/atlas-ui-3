@@ -396,6 +396,23 @@ async def test_the_compliance_level_travels_with_the_run(factory):
     assert factory.services[0].calls[0]["compliance_level"] == "Internal"
 
 
+async def test_the_handle_names_tools_that_could_not_be_reached(factory, monkeypatch):
+    create = factory.create_chat_service
+
+    def _create(connection=None):
+        service = create(connection=connection)
+        service.tool_authorization.tool_manager = SimpleNamespace(
+            get_tools_schema=lambda tools, user_email: []
+        )
+        return service
+
+    monkeypatch.setattr(factory, "create_chat_service", _create)
+    async with _client(factory) as client:
+        response = await client.post("/api/agent-runs", json=LAUNCH, headers=AUTH)
+    assert response.status_code == 202
+    assert response.json()["tools_unavailable"] == response.json()["tools"] == ["math_add"]
+
+
 async def test_approval_mandatory_tools_are_refused_unless_pausing_is_allowed(factory, monkeypatch):
     monkeypatch.setattr(
         "atlas.application.chat.utilities.tool_executor.requires_approval",

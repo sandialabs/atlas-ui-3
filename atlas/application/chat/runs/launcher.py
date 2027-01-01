@@ -55,6 +55,12 @@ from atlas.application.chat.runs.registry import (
     RunStatus,
     get_run_registry,
 )
+from atlas.application.chat.utilities.tool_availability import (
+    find_unavailable_tools,
+    log_unavailable_tools,
+    refresh_selected_tools,
+    unavailable_tools_message,
+)
 from atlas.core.auth import is_user_in_group
 from atlas.core.log_sanitizer import sanitize_for_logging
 from atlas.core.model_access import (
@@ -335,6 +341,10 @@ async def resolve_child_tools(
     A workspace is a saved bookmark, and the ACLs behind it move. Filtering
     here rather than trusting the stored list is what makes "the child cannot
     exceed the caller's own access" true for a workspace saved last month.
+
+    Also performs a bounded per-user discovery refresh for any authorized
+    per-user-auth MCP servers whose catalogue is missing or expired, so the
+    child run starts with live schemas rather than silently dropping tools.
     """
     selected = workspace_config.get("selected_tools") or []
     authorization = getattr(chat_service, "tool_authorization", None)
@@ -352,7 +362,50 @@ async def resolve_child_tools(
             "Pick a workspace with tools, or do the work in this conversation.",
             code="no_authorized_tools",
         )
+    await refresh_selected_tools(
+        getattr(authorization, "tool_manager", None), authorized, user_email
+    )
     return authorized
+
+
+def _unavailable_child_tools(chat_service: Any, tools: List[str], user_email: str) -> List[str]:
+    """Authorized child tools that have no schema for this user right now."""
+    manager = getattr(getattr(chat_service, "tool_authorization", None), "tool_manager", None)
+    if manager is None:
+        return []
+    try:
+        unavailable = find_unavailable_tools(tools, manager.get_tools_schema(tools, user_email))
+    except Exception:
+        # The child resolves its schemas itself and reports its own failure.
+        logger.warning("Could not check a launched run's tools", exc_info=True)
+        return []
+    if unavailable:
+        log_unavailable_tools(manager, unavailable)
+    return unavailable
+
+
+async def _report_unavailable_child_tools(
+    handle: Dict[str, Any], spec: Dict[str, Any], context: Optional[Dict[str, Any]]
+) -> None:
+    """Tell the launching model and the user which child tools are missing.
+
+    The child warns in its own conversation, which the user may never open, so
+    the launching conversation says it too.
+    """
+    unavailable = spec.get("tools_unavailable")
+    if not unavailable:
+        return
+    handle["tools_unavailable"] = unavailable
+    update_callback = (context or {}).get("update_callback")
+    if update_callback is None:
+        return
+    try:
+        await update_callback({
+            "type": "warning",
+            "message": f"Sub-conversation: {unavailable_tools_message(unavailable)}",
+        })
+    except Exception:
+        logger.debug("Dropping sub-conversation warning; transport unavailable", exc_info=True)
 
 
 def _parent_run_identity(registry: Any, run_context: Any) -> Tuple[Optional[str], int]:
@@ -822,7 +875,7 @@ async def launch_sub_conversation(
         sanitize_for_logging(user_email),
     )
 
-    return {
+    handle: Dict[str, Any] = {
         "run_id": record.run_id,
         "conversation_id": record.conversation_id,
         "status": record.status.value,
@@ -836,6 +889,8 @@ async def launch_sub_conversation(
         # on those tools; the model should say so rather than promise a result.
         "tools_needing_approval": admin_gated,
     }
+    await _report_unavailable_child_tools(handle, spec, context)
+    return handle
 
 
 async def _start_child_run(
@@ -990,6 +1045,9 @@ async def _start_child_run(
 
     record.launch_spec = spec
     connection.bind_run(record.run_id)
+    # Added after admission, which persists the spec for API continuations:
+    # what is reachable right now is not part of what the run may use.
+    spec["tools_unavailable"] = _unavailable_child_tools(chat_service, tools, user_email)
 
     task = asyncio.create_task(
         _run_child(

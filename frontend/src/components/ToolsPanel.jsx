@@ -18,6 +18,7 @@ import {
   isSearchSelected,
   searchToolAutoEnabled
 } from '../utils/searchToolAvailability'
+import { findServerConfigForMcpKey } from '../utils/mcpKeys'
 import { FOCUS_RING } from '../utils/focusRing'
 
 // Tool and prompt chips are on/off toggles. Green alone was the only cue that
@@ -268,13 +269,20 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     }
     if (!stashed) return
 
+    let parsedNotice = null
     try {
-      setOauthNotice(JSON.parse(stashed))
+      parsedNotice = JSON.parse(stashed)
+      setOauthNotice(parsedNotice)
     } catch {
       return
     }
     fetchAuthStatus()
-  }, [isOpen, fetchAuthStatus])
+    if (!parsedNotice?.error && refreshConfig) {
+      Promise.resolve(refreshConfig()).catch(err => {
+        console.error('Failed to refresh config after OAuth callback:', err)
+      })
+    }
+  }, [isOpen, fetchAuthStatus, refreshConfig])
   
   // Use pending state while editing
   const selectedTools = pendingSelectedTools
@@ -554,6 +562,12 @@ const ToolsPanel = ({ isOpen, onClose, embedded = false, active = true, closeGua
     setDisconnectError(null)
     try {
       await removeToken(disconnectServer)
+      // The user gave this server up, so its tools are deselected here; a
+      // refresh alone keeps them, since an empty catalogue may be temporary.
+      const ownedBy = key => findServerConfigForMcpKey(key, allTools)?.server === disconnectServer
+      const disconnected = [...savedSelectedTools].filter(ownedBy)
+      if (disconnected.length > 0) saveRemoveTools(disconnected)
+      setPendingSelectedTools(prev => new Set([...prev].filter(key => !ownedBy(key))))
       setDisconnectServer(null)
       // Dropping the token can remove tools that were only visible through it.
       refreshCatalogue()

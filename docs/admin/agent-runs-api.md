@@ -73,7 +73,8 @@ curl -sS -X POST https://atlas.example.com/api/agent-runs \
 
 Returns `202 Accepted` as soon as the run is admitted, with a `Location` header and a handle:
 `run_id`, `conversation_id`, `status`, `status_url`, the resolved `workspace`, `model`, `tools`
-and `data_sources`, and `tools_needing_approval`. The run keeps going after the response.
+and `data_sources`, `tools_unavailable` (tools that could not be reached when the run
+started), and `tools_needing_approval`. The run keeps going after the response.
 
 - `workspace` is one of the user's saved workspaces, by id or name. It is the run's whole
   capability surface: its tools (re-filtered through the user's ACLs now) and, when the

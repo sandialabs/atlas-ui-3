@@ -398,6 +398,12 @@ export function useChatConfig() {
   const fullFailuresRef = useRef(0)
   const unmountedRef = useRef(false)
   const fetchFullConfigRef = useRef(null)
+  // { promise, background } of the /api/config request in the air, if any.
+  const fullConfigInFlightRef = useRef(null)
+  // Whether the lists now applied came from a background poll. Consumers must
+  // not drop selections on one: a server that is briefly down looks removed.
+  const [appliedInBackground, setAppliedInBackground] = useState(false)
+  const fullConfigRequestIdRef = useRef(0)
   useEffect(() => {
     unmountedRef.current = false
     return () => {
@@ -406,57 +412,83 @@ export function useChatConfig() {
     }
   }, [])
 
-  // Phase 2: Fetch full /api/config (includes tools, prompts, RAG - slower)
-  const fetchFullConfig = useCallback(async () => {
+  // Phase 2: Fetch full /api/config (includes tools, prompts, RAG - slower).
+  // `background` marks a periodic poll. `dedupe` joins a request already in the
+  // air; an explicit refresh after an auth or admin change must not, because
+  // that request may predate the change.
+  const fetchFullConfig = useCallback(async ({ dedupe = false, background = false } = {}) => {
+    if (dedupe && fullConfigInFlightRef.current) {
+      const joined = fullConfigInFlightRef.current
+      joined.background = joined.background && background
+      return joined.promise
+    }
+
+    const requestId = ++fullConfigRequestIdRef.current
+    const request = { background }
+    fullConfigInFlightRef.current = request
+    request.promise = (async () => {
+      try {
+        const res = await fetch('/api/config')
+        if (!res.ok) throw new Error(res.status)
+        const cfg = await res.json()
+        // Ignore stale out-of-order responses if a newer fetch already started.
+        if (requestId === fullConfigRequestIdRef.current) {
+          fullConfigAppliedRef.current = true
+          fullFailuresRef.current = 0
+          if (fullRetryTimerRef.current) { clearTimeout(fullRetryTimerRef.current); fullRetryTimerRef.current = null }
+          setAppliedInBackground(request.background)
+          applyConfig(cfg, false)
+          setFullConfigUser(cfg.user || 'Unknown')
+          // Cache the full response for next page load
+          writeCachedConfig(cfg)
+        }
+        return cfg
+      } catch (err) {
+        console.error('Failed to fetch /api/config:', err)
+        // Only reset to unauthenticated on the initial startup fetch when no prior
+        // config source (cache or shell) has loaded. Once configReady is true, a
+        // failed refresh (e.g. after admin MCP reload) intentionally preserves the
+        // existing UI state rather than wiping to defaults — stale-but-functional
+        // is better UX than flashing to "Unauthenticated" on transient errors.
+        if (!configReadyRef.current) {
+          setAppName('Chat UI (Unauthenticated)')
+          setModels([])
+          setLlmGateways([])
+          setTools([])
+          setDataSources([])
+          setUser('Unauthenticated')
+          userRef.current = 'Unauthenticated'
+          setFeatures(DEFAULT_FEATURES)
+          setFileUpload(DEFAULT_FILE_UPLOAD)
+          setAgentModeAvailable(false)
+        }
+        if (!fullConfigAppliedRef.current && !unmountedRef.current && !fullRetryTimerRef.current) {
+          fullFailuresRef.current += 1
+          fullRetryTimerRef.current = setTimeout(() => {
+            fullRetryTimerRef.current = null
+            if (!fullConfigAppliedRef.current && !unmountedRef.current) fetchFullConfigRef.current?.()
+          }, calculateBackoffDelay(fullFailuresRef.current, 2000, 120000))
+        }
+        return null
+      }
+    })()
+
     try {
-      const res = await fetch('/api/config')
-      if (!res.ok) throw new Error(res.status)
-      const cfg = await res.json()
-      fullConfigAppliedRef.current = true
-      fullFailuresRef.current = 0
-      if (fullRetryTimerRef.current) { clearTimeout(fullRetryTimerRef.current); fullRetryTimerRef.current = null }
-      applyConfig(cfg, false)
-      setFullConfigUser(cfg.user || 'Unknown')
-      // Cache the full response for next page load
-      writeCachedConfig(cfg)
-      return cfg
-    } catch (err) {
-      console.error('Failed to fetch /api/config:', err)
-      // Only reset to unauthenticated on the initial startup fetch when no prior
-      // config source (cache or shell) has loaded. Once configReady is true, a
-      // failed refresh (e.g. after admin MCP reload) intentionally preserves the
-      // existing UI state rather than wiping to defaults — stale-but-functional
-      // is better UX than flashing to "Unauthenticated" on transient errors.
-      if (!configReadyRef.current) {
-        setAppName('Chat UI (Unauthenticated)')
-        setModels([])
-        setLlmGateways([])
-        setTools([])
-        setDataSources([])
-        setUser('Unauthenticated')
-        userRef.current = 'Unauthenticated'
-        setFeatures(DEFAULT_FEATURES)
-        setFileUpload(DEFAULT_FILE_UPLOAD)
-        setAgentModeAvailable(false)
+      return await request.promise
+    } finally {
+      if (fullConfigInFlightRef.current === request) {
+        fullConfigInFlightRef.current = null
       }
-      if (!fullConfigAppliedRef.current && !unmountedRef.current && !fullRetryTimerRef.current) {
-        fullFailuresRef.current += 1
-        fullRetryTimerRef.current = setTimeout(() => {
-          fullRetryTimerRef.current = null
-          if (!fullConfigAppliedRef.current && !unmountedRef.current) fetchFullConfigRef.current?.()
-        }, calculateBackoffDelay(fullFailuresRef.current, 2000, 120000))
-      }
-      return null
     }
   }, [applyConfig])
   fetchFullConfigRef.current = fetchFullConfig
 
   // Combined fetch: shell first (fast), then full config (slow)
-  const fetchConfig = useCallback(async () => {
+  const fetchConfig = useCallback(async ({ dedupe = false } = {}) => {
     // Start shell fetch immediately for fast UI hydration
     const shellPromise = fetchShellConfig()
     // Start full config fetch in parallel
-    const fullPromise = fetchFullConfig()
+    const fullPromise = fetchFullConfig({ dedupe })
 
     // Wait for shell first to update UI quickly
     await shellPromise
@@ -469,7 +501,7 @@ export function useChatConfig() {
   // applies -- the signed-in user and the model list -- drives the per-user
   // model restoration below.
   useEffect(() => {
-    fetchConfig()
+    fetchConfig({ dedupe: true })
   }, [fetchConfig])
 
   // Once the config says who is signed in, start them on their own saved
@@ -695,5 +727,7 @@ export function useChatConfig() {
     configReady,
     fullConfigLoaded: fullConfigUser !== null && fullConfigUser === user,
     refreshConfig: fetchConfig, // Allow manual refresh of config (e.g., after MCP reload)
+    refreshFullConfig: fetchFullConfig, // Full /api/config only (background polls)
+    appliedInBackground,
   }
 }

@@ -495,4 +495,61 @@ describe('full config retry after a failure (issue #1306 review)', () => {
     await act(async () => { vi.advanceTimersByTime(300000) })
     expect(fullCalls).toBe(1)
   })
+
+  describe('full config requests', () => {
+    const stubFetch = () => {
+      const releases = []
+      vi.stubGlobal('fetch', vi.fn((url) => {
+        if (url.includes('/api/config/shell')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve(SHELL_CONFIG) })
+        }
+        return new Promise(resolve => {
+          releases.push((cfg = FULL_CONFIG) => resolve({ ok: true, json: () => Promise.resolve(cfg) }))
+        })
+      }))
+      return releases
+    }
+
+    it('shares one request between the initial load and a background poll', async () => {
+      const releases = stubFetch()
+      const { result } = renderHook(() => useChatConfig())
+      let polled
+      await act(async () => {
+        const poll = result.current.refreshFullConfig({ dedupe: true, background: true })
+        releases[0]()
+        polled = await poll
+      })
+      expect(releases).toHaveLength(1)
+      expect(polled).toEqual(FULL_CONFIG)
+      // The initial load took part, so selections are still validated.
+      expect(result.current.appliedInBackground).toBe(false)
+    })
+
+    it('applies a background poll and marks it as one', async () => {
+      const releases = stubFetch()
+      const { result } = renderHook(() => useChatConfig())
+      await act(async () => { releases[0]() })
+      const tools = [{ server: 'oauth_svc', tools: ['search'] }]
+      await act(async () => {
+        const poll = result.current.refreshFullConfig({ dedupe: true, background: true })
+        releases[1]({ ...FULL_CONFIG, tools })
+        await poll
+      })
+      expect(result.current.tools).toEqual(tools)
+      expect(result.current.appliedInBackground).toBe(true)
+    })
+
+    it('does not let an older response overwrite an explicit refresh', async () => {
+      const releases = stubFetch()
+      const { result } = renderHook(() => useChatConfig())
+      const fresh = [{ server: 'fresh', tools: ['a'] }]
+      await act(async () => {
+        const refresh = result.current.refreshFullConfig()
+        releases[1]({ ...FULL_CONFIG, tools: fresh })
+        await refresh
+        releases[0]()
+      })
+      expect(result.current.tools).toEqual(fresh)
+    })
+  })
 })

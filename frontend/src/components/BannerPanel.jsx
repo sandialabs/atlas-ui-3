@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { X } from 'lucide-react'
+import { useChat } from '../contexts/ChatContext'
 import { usePollingWithBackoff } from '../hooks/usePollingWithBackoff'
 import { useUserActivity } from '../hooks/useUserActivity'
 
@@ -8,6 +9,7 @@ const BANNER_MAX_BACKOFF = 30 * 60 * 1000 // 30 minutes max backoff
 const BANNER_IDLE_TIMEOUT = 5 * 60 * 1000 // pause polling after 5 min idle
 
 function BannerPanel() {
+  const { refreshFullConfig } = useChat()
   const [bannerMessages, setBannerMessages] = useState([])
   const [dismissedMessages, setDismissedMessages] = useState(new Set())
   const [bannerEnabled, setBannerEnabled] = useState(false)
@@ -18,9 +20,10 @@ function BannerPanel() {
 
   usePollingWithBackoff(
     async () => {
-      const configResponse = await fetch('/api/config')
-      if (!configResponse.ok) throw new Error(`HTTP ${configResponse.status}`)
-      const config = await configResponse.json()
+      // Refresh through ChatContext so periodic /api/config polls also update
+      // client tool, prompt, model, and RAG lists instead of discarding them.
+      const config = await refreshFullConfig({ dedupe: true, background: true })
+      if (!config) throw new Error('Failed to refresh /api/config')
 
       if (!config.banner_enabled) {
         setBannerEnabled(false)

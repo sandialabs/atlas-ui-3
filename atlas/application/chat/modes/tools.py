@@ -124,6 +124,7 @@ class ToolsModeRunner:
             self.tool_manager,
             normalize_selected_tools(selected_tools),
             user_email,
+            event_publisher=self.event_publisher,
         )
 
         tool_choice = "auto"

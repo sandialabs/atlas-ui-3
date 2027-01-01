@@ -459,6 +459,7 @@ def _handle(record: Any, spec: Dict[str, Any], admin_gated: List[str]) -> Dict[s
         "workspace": spec.get("workspace_name"),
         "model": spec.get("model"),
         "tools": list(spec.get("tools") or []),
+        "tools_unavailable": list(spec.get("tools_unavailable") or []),
         "data_sources": list(spec.get("data_sources") or []),
         "data_sources_unavailable": [
             source

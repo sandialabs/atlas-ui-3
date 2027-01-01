@@ -7,6 +7,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { renderHook, act } from '@testing-library/react'
 import { useSelections } from '../hooks/chat/useSelections'
+import { findStaleSelectedTools } from '../utils/toolSelectionValidation'
 
 // In-memory localStorage mock (per-test isolated)
 const createLocalStorageMock = () => {
@@ -18,20 +19,6 @@ const createLocalStorageMock = () => {
     clear: vi.fn(() => { store = {} }),
     _dump: () => ({ ...store }),
   }
-}
-
-/**
- * Mirrors the stale tool detection logic from ChatContext.jsx.
- * Given a config tools array and a set of selected tool keys,
- * returns the keys that are stale (no longer in config).
- */
-function findStaleTools(configTools, selectedToolKeys) {
-  const validToolKeys = new Set(
-    configTools.flatMap(server =>
-      server.tools.map(tool => `${server.server}_${tool}`)
-    )
-  )
-  return [...selectedToolKeys].filter(key => !validToolKeys.has(key))
 }
 
 /**
@@ -63,7 +50,7 @@ describe('stale tool detection', () => {
     ]
     const selected = new Set(['atlas_canvas', 'calculator_add', 'calculator_multiply'])
 
-    const stale = findStaleTools(configTools, selected)
+    const stale = findStaleSelectedTools(configTools, selected)
     expect(stale).toEqual(['calculator_add', 'calculator_multiply'])
   })
 
@@ -73,7 +60,7 @@ describe('stale tool detection', () => {
     ]
     const selected = new Set(['math_add', 'math_multiply'])
 
-    const stale = findStaleTools(configTools, selected)
+    const stale = findStaleSelectedTools(configTools, selected)
     expect(stale).toEqual(['math_multiply'])
   })
 
@@ -84,7 +71,7 @@ describe('stale tool detection', () => {
     ]
     const selected = new Set(['atlas_canvas', 'math_add'])
 
-    const stale = findStaleTools(configTools, selected)
+    const stale = findStaleSelectedTools(configTools, selected)
     expect(stale).toEqual([])
   })
 
@@ -94,7 +81,7 @@ describe('stale tool detection', () => {
     ]
     const selected = new Set()
 
-    const stale = findStaleTools(configTools, selected)
+    const stale = findStaleSelectedTools(configTools, selected)
     expect(stale).toEqual([])
   })
 
@@ -104,7 +91,7 @@ describe('stale tool detection', () => {
 
     // Note: in ChatContext, the early return prevents this case,
     // but the logic itself would correctly flag them as stale
-    const stale = findStaleTools(configTools, selected)
+    const stale = findStaleSelectedTools(configTools, selected)
     expect(stale).toEqual(['math_add', 'atlas_canvas'])
   })
 
@@ -114,8 +101,35 @@ describe('stale tool detection', () => {
     ]
     const selected = new Set(['ui-demo_create_form', 'ui-demo_delete_form'])
 
-    const stale = findStaleTools(configTools, selected)
+    const stale = findStaleSelectedTools(configTools, selected)
     expect(stale).toEqual(['ui-demo_delete_form'])
+  })
+
+  it('preserves selections for auth-gated servers temporarily reporting empty tools', () => {
+    const configTools = [
+      { server: 'atlas', tools: ['canvas'] },
+      { server: 'oauth_svc', auth_required: true, auth_type: 'oauth', tools: [] },
+      { server: 'delegated_svc', auth_required: false, auth_type: 'delegated', tools: [] },
+    ]
+    const selected = new Set([
+      'atlas_canvas',
+      'oauth_svc_search',
+      'delegated_svc_query',
+      'removed_srv_ping',
+    ])
+
+    const stale = findStaleSelectedTools(configTools, selected)
+    expect(stale).toEqual(['removed_srv_ping'])
+  })
+
+  it('still prunes removed tools when an auth-gated server returns a populated catalogue', () => {
+    const configTools = [
+      { server: 'oauth_svc', auth_required: true, auth_type: 'oauth', tools: ['search'] },
+    ]
+    const selected = new Set(['oauth_svc_search', 'oauth_svc_deprecated'])
+
+    const stale = findStaleSelectedTools(configTools, selected)
+    expect(stale).toEqual(['oauth_svc_deprecated'])
   })
 })
 

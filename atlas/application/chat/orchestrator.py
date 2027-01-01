@@ -38,6 +38,7 @@ from .utilities.effective_tools import (
     has_search_tool,
     resolve_effective_tools,
 )
+from .utilities.tool_availability import refresh_selected_tools
 
 logger = logging.getLogger(__name__)
 
@@ -698,6 +699,9 @@ class ChatOrchestrator:
         # really send. A checkpoint written here is applied by the build
         # below; a failure leaves history untouched and the turn runs as is.
         turn_state["tools"] = list(effective_tools) if model_supports_tools else []
+        # Refreshed before the estimate, which counts the same tool schemas the
+        # mode runners send later.
+        await refresh_selected_tools(self.tool_manager, turn_state["tools"], user_email)
         await self.turn_context.compact_before_turn(
             session, model, user_email, turn_state["tools"], auto_compact,
             kwargs.get("custom_system_prompt"),

@@ -202,6 +202,13 @@ class RunHandle(BaseModel):
     workspace: Optional[str] = None
     model: Optional[str] = None
     tools: List[str] = []
+    tools_unavailable: List[str] = Field(
+        [],
+        description=(
+            "Tools in 'tools' that had no live schema when the run started, so the "
+            "model may not have them."
+        ),
+    )
     data_sources: List[str] = []
     data_sources_unavailable: List[str] = []
     compliance_level: Optional[str] = None
