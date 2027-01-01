@@ -698,7 +698,7 @@ raw_workflow = (ROOT / ".github/workflows/security.yml").read_text()
 sha = re.compile(r"^[0-9a-f]{40}$")
 expected_pins = {
     "actions/github-script": ("3a2844b7e9c422d3c10d287c895573f7108da1b3", "v9.0.0"),
-    "trufflesecurity/trufflehog": ("4ef51f69ca6347aaa76a5e64a87eac9c0c909f71", "v3.100.1"),
+    "trufflesecurity/trufflehog": ("3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47", "v3.101.0"),
     "aquasecurity/trivy-action": ("ed142fd0673e97e23eac54620cfb913e5ce36c25", "v0.36.0"),
     "docker/scout-action": ("b265cd48f8a1451d2680815b3e8dc4ed65ee16e7", "v1.30.0"),
     "anchore/sbom-action": ("dfcb83b97731532d72be422cbc51ee64adb6fd56", "v0.24.4"),
@@ -721,9 +721,13 @@ assert checkouts("secrets-scan")[0]["with"]["fetch-depth"] == 0
 trufflehog = next(step for step in workflow["jobs"]["secrets-scan"]["steps"]
                   if str(step.get("uses", "")).startswith("trufflesecurity/trufflehog@"))
 assert trufflehog["with"]["version"] == (
-    "3.100.1@sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452"
+    "3.101.0@sha256:690ced359cf0dbb746e191ec3e418e0624aeb7af919944128137ce5220e0bdbf"
 )
-assert re.fullmatch(r"3\.100\.1@sha256:[0-9a-f]{64}", trufflehog["with"]["version"])
+# The action ref and the scanner image are pinned separately. Both must name the
+# same release, or an action bump leaves the scan running the previous image.
+trufflehog_release = expected_pins["trufflesecurity/trufflehog"][1].removeprefix("v")
+assert re.fullmatch(re.escape(trufflehog_release) + r"@sha256:[0-9a-f]{64}",
+                    trufflehog["with"]["version"]), "TruffleHog action ref and image version differ"
 trivy = next(step for step in workflow["jobs"]["container-scan"]["steps"]
              if str(step.get("uses", "")).startswith("aquasecurity/trivy-action@"))
 assert trivy["with"]["version"] == "v0.70.0"
