@@ -651,13 +651,24 @@ def _server_tls() -> None:
     assert relaxed["startupProbe"]["httpGet"]["scheme"] == "HTTPS"
     test_pod = next(d for d in docs if d["kind"] == "Pod")
     assert f'"https://{FULL}:8000"' in test_pod["spec"]["containers"][0]["command"][-1]
+    assert cm["CHATUI_BACKEND_BASE_URL"].startswith(f"https://{FULL}.") and cm["CHATUI_BACKEND_BASE_URL"].endswith(".svc:8000")
+    own = env_configmap(render({**tls, "env.CHATUI_BACKEND_BASE_URL": "https://files.example.com"}))
+    assert own["CHATUI_BACKEND_BASE_URL"] == "https://files.example.com"
     # Off: nothing of it is rendered.
     plain = render()
-    assert "ATLAS_TLS_CERT_FILE" not in env_configmap(plain)
+    assert not {"ATLAS_TLS_CERT_FILE", "CHATUI_BACKEND_BASE_URL"} & set(env_configmap(plain))
+    # ... except to override an extraEnvFrom source (the ConfigMap comes last), which the probes would not follow.
+    cm = env_configmap(render({"extraEnvFrom[0].secretRef.name": "site-env"}))
+    assert cm["ATLAS_TLS_CERT_FILE"] == "" and cm["ATLAS_TLS_KEY_FILE"] == ""
     assert "scheme" not in api_deployment(plain)["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["httpGet"]
     render_fails({"tls.enabled": True}, "tls.enabled needs tls.secretName")
     render_fails({**tls, "nginx.enabled": True}, "does not work with the bundled nginx")
     render_fails({"env.ATLAS_TLS_CERT_FILE": "/x"}, "Set tls.enabled and tls.secretName")
+    route = {**tls, "openshift.route.enabled": True}
+    render_fails(route, "any other Route connects to ATLAS over plain HTTP")  # edge is the default
+    render_fails({**route, "openshift.route.tls.termination": ""}, "any other Route connects to ATLAS over plain HTTP")
+    for termination in ("reencrypt", "passthrough"):
+        render({**route, "openshift.route.tls.termination": termination})
 
 
 def main() -> int:

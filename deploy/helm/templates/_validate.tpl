@@ -42,6 +42,9 @@ logins in one pod. Only release tags can be compared. */ -}}
 {{- if and .Values.tls.enabled .Values.nginx.enabled -}}
 {{- fail "tls.enabled does not work with the bundled nginx, which connects to ATLAS over plain HTTP. Turn one of them off." -}}
 {{- end -}}
+{{- if and .Values.tls.enabled .Values.openshift.route.enabled (not (has ((.Values.openshift.route.tls | default dict).termination | default "") (list "reencrypt" "passthrough"))) -}}
+{{- fail "tls.enabled needs openshift.route.tls.termination=reencrypt (with destinationCACertificate) or passthrough: any other Route connects to ATLAS over plain HTTP." -}}
+{{- end -}}
 {{- if or (include "atlas.envSet" (dict "ctx" . "key" "ATLAS_TLS_CERT_FILE")) (include "atlas.envSet" (dict "ctx" . "key" "ATLAS_TLS_KEY_FILE")) -}}
 {{- fail "Set tls.enabled and tls.secretName instead of env.ATLAS_TLS_CERT_FILE / env.ATLAS_TLS_KEY_FILE: the probes must follow." -}}
 {{- end -}}

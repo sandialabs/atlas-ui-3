@@ -6,9 +6,9 @@
 #   1. With a certificate the port serves HTTPS, verified against its CA, and no plain HTTP.
 #   2. A changed certificate is served without a restart.
 #   3. A changed certificate that cannot be loaded is logged and the previous one stays.
-#   4. Only one of the two settings, or `uvicorn main:app`, does not start.
+#   4. Only one of the two settings, a file that is missing, or `uvicorn main:app`, does not start.
 #   5. Without the settings the port serves plain HTTP, as before.
-#   6. atlas-server serves HTTPS too.
+#   6. atlas-server serves HTTPS too, also with several workers.
 # Needs openssl and curl. Takes about a minute besides the unit tests.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -130,6 +130,8 @@ echo "--- Configurations that must not start"
 cp "$WORK/second.crt" "$WORK/tls.crt"
 refuses "or neither" env -u ATLAS_TLS_KEY_FILE python main.py
 print_result $? "A certificate without its key is refused"
+refuses "Cannot load the certificate in ATLAS_TLS_CERT_FILE" env ATLAS_TLS_CERT_FILE="$WORK/absent.crt" python main.py
+print_result $? "A missing certificate file is refused, naming the settings"
 refuses "would serve plain HTTP" python -m uvicorn main:app --port "$PORT"
 print_result $? "uvicorn main:app is refused instead of serving plain HTTP"
 
@@ -137,6 +139,15 @@ echo "--- atlas-server"
 start cli.log python -m atlas.server_cli --port "$PORT"
 [ "$(status --cacert "$WORK/ca.crt" "https://localhost:$PORT/api/heartbeat")" = 200 ]
 print_result $? "atlas-server serves HTTPS"
+stop_server
+start workers.log python -m atlas.server_cli --port "$PORT" --workers 2
+for _ in $(seq 60); do  # the port is open before the workers are ready
+    [ "$(status --cacert "$WORK/ca.crt" "https://localhost:$PORT/api/heartbeat")" = 200 ] && break
+    sleep 1
+done
+[ "$(status --cacert "$WORK/ca.crt" "https://localhost:$PORT/api/heartbeat")" = 200 ] \
+    && [ "$(grep -c 'Started server process' "$WORK/workers.log")" -ge 2 ]
+print_result $? "atlas-server --workers 2 serves HTTPS"
 stop_server
 
 echo "--- Without the settings"
@@ -166,7 +177,7 @@ fi
 echo ""
 echo "Passed: $PASSED | Failed: $FAILED"
 if [ "$FAILED" -ne 0 ]; then
-    for log in https refused cli http; do
+    for log in https refused cli workers http; do
         [ -f "$WORK/$log.log" ] && { echo "--- end of $log.log"; tail -15 "$WORK/$log.log"; }
     done
     exit 1

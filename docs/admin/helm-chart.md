@@ -271,8 +271,11 @@ The port then serves only HTTPS, and the probes and `helm test` follow. Kubernet
 mounted files after a renewal, and ATLAS uses them for new connections without a
 restart. Tell the ingress controller to use HTTPS towards the Service, with its own
 annotation (ingress-nginx: `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"`), or
-use a Route with `tls.termination: reencrypt` and `destinationCACertificate`. The
-bundled nginx does not support this. See
+use a Route with `tls.termination: reencrypt` and `destinationCACertificate`; the chart
+refuses an edge Route. The bundled nginx does not support this.
+
+`CHATUI_BACKEND_BASE_URL`, which bundled MCP servers download files from when there is no
+public URL, defaults to the Service's `https` URL. They need the certificate's CA, see
 [HTTPS on the ATLAS Port](configuration.md#https-on-the-atlas-port).
 
 ## OpenShift

@@ -126,7 +126,8 @@ def run_server(args: argparse.Namespace) -> int:
         )
     else:
         run_web_server(
-            app,
+            # Uvicorn starts several workers only from an import string.
+            "atlas.main:app" if args.workers > 1 else app,
             tls_cert_file=tls_cert_file,
             tls_key_file=tls_key_file,
             host=host,

@@ -221,24 +221,70 @@ def test_without_a_certificate_uvicorn_runs_as_before(monkeypatch):
 
 
 @pytest.mark.parametrize("options", [{"reload": True}, {"workers": 2}])
-def test_several_processes_serve_https_without_renewal(monkeypatch, caplog, options):
+def test_several_processes_serve_https_without_renewal(monkeypatch, tmp_path, caplog, options):
+    cert_file, key_file = _write_certificate(tmp_path, "first")
     run = Mock()
     monkeypatch.setattr(uvicorn, "run", run)
     with caplog.at_level(logging.WARNING, logger=server_tls.logger.name):
-        server_tls.run_web_server("app", tls_cert_file="c", tls_key_file="k", **options)
+        server_tls.run_web_server("app", tls_cert_file=cert_file, tls_key_file=key_file, **options)
     run.assert_called_once_with(
-        "app", ssl_certfile="c", ssl_keyfile="k", ssl_ciphers=server_tls.TLS12_CIPHERS,
+        "app", ssl_certfile=cert_file, ssl_keyfile=key_file, ssl_ciphers=server_tls.TLS12_CIPHERS,
         timeout_graceful_shutdown=server_tls.GRACEFUL_SHUTDOWN_SECONDS, **options,
     )
     assert "needs a restart" in caplog.text
 
 
-def test_refuses_plain_http_when_a_certificate_is_configured(monkeypatch):
+@pytest.mark.parametrize("options", [{}, {"workers": 2}])
+@pytest.mark.parametrize("damage", ["missing", "directory", "not PEM", "encrypted key"])
+def test_unusable_files_at_startup_name_the_settings(tmp_path, damage, options):
+    cert_file, key_file = _write_certificate(tmp_path, "first")
+    if damage == "missing":
+        cert_file = str(tmp_path / "absent.crt")
+    elif damage == "directory":
+        cert_file = str(tmp_path)
+    elif damage == "not PEM":
+        Path(cert_file).write_text("nonsense")
+    else:
+        Path(key_file).write_bytes(ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(b"secret"),
+        ))
+    with pytest.raises(RuntimeError, match="ATLAS_TLS_CERT_FILE .* ATLAS_TLS_KEY_FILE"):
+        server_tls.run_web_server("app", tls_cert_file=cert_file, tls_key_file=key_file, **options)
+
+
+def test_a_renewed_certificate_keeps_the_tls_settings(tmp_path):
+    cert_file, key_file = _write_certificate(tmp_path, "first")
+    config = uvicorn.Config(
+        _app, ssl_certfile=cert_file, ssl_keyfile=key_file, ssl_ciphers=server_tls.TLS12_CIPHERS, log_config=None
+    )
+    config.load()
+    renewed = server_tls._load_certificate(cert_file, key_file)
+    for setting in ("minimum_version", "maximum_version", "options", "verify_mode", "verify_flags"):
+        assert getattr(renewed, setting) == getattr(config.ssl, setting), setting
+    assert renewed.get_ciphers() == config.ssl.get_ciphers()
+
+
+@pytest.mark.parametrize("workers, by_name", [("1", False), ("2", True)])
+def test_atlas_server_gives_uvicorn_an_import_string_for_workers(monkeypatch, workers, by_name):
+    from atlas import server_cli
+    from atlas.main import app
+
+    monkeypatch.setenv("ATLAS_HOST", "127.0.0.1")
+    monkeypatch.setattr("atlas.core.security_config.validate_debug_configuration", Mock())
+    run = Mock()
+    monkeypatch.setattr(server_tls, "run_web_server", run)
+    server_cli.run_server(server_cli.build_parser().parse_args(["--workers", workers]))
+    assert run.call_args.args == ("atlas.main:app" if by_name else app,)
+
+
+def test_refuses_plain_http_when_a_certificate_is_configured(monkeypatch, tmp_path):
     server_tls.require_https_server(None)
     with pytest.raises(RuntimeError, match="would serve plain HTTP"):
         server_tls.require_https_server("/etc/atlas/tls/tls.crt")
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: server_tls.require_https_server("c"))
-    server_tls.run_web_server("app", tls_cert_file="c", tls_key_file="k", workers=2)
+    cert_file, key_file = _write_certificate(tmp_path, "first")
+    server_tls.run_web_server("app", tls_cert_file=cert_file, tls_key_file=key_file, workers=2)
 
 
 def test_settings_need_both_files_or_neither(monkeypatch):

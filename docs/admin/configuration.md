@@ -371,8 +371,10 @@ ATLAS_TLS_KEY_FILE=/etc/atlas/tls/tls.key
 - TLS 1.2 and 1.3, with forward-secret AEAD cipher suites only.
 - Bundled MCP servers that download files from ATLAS over
   `CHATUI_BACKEND_BASE_URL` (default `http://127.0.0.1:8000`) need it set to an
-  `https` URL whose name is in the certificate, and `SSL_CERT_FILE` with the CA. This is
-  not needed when `BACKEND_PUBLIC_URL` is set.
+  `https` URL whose name is in the certificate. For a private CA, also set both
+  `REQUESTS_CA_BUNDLE` and `SSL_CERT_FILE` (the servers use different HTTP clients) to a
+  bundle with that CA and the public ones: it replaces the default bundle, for ATLAS's own
+  outgoing connections too. With `BACKEND_PUBLIC_URL` set, downloads go through that URL instead.
 - This does not replace the proxy: authentication, HSTS and public certificates stay there.
 
 ### WebSocket Keepalive

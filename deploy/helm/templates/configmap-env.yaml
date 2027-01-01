@@ -10,6 +10,14 @@
 {{- if .Values.tls.enabled -}}
 {{- $_ := set $env "ATLAS_TLS_CERT_FILE" (printf "%s/%s" .Values.tls.mountPath .Values.tls.certKey) -}}
 {{- $_ := set $env "ATLAS_TLS_KEY_FILE" (printf "%s/%s" .Values.tls.mountPath .Values.tls.keyKey) -}}
+{{- /* Its default is plain HTTP on loopback, a name the certificate does not have. */ -}}
+{{- if not (hasKey $env "CHATUI_BACKEND_BASE_URL") -}}
+{{- $_ := set $env "CHATUI_BACKEND_BASE_URL" (printf "https://%s.%s.svc:%v" (include "atlas.fullname" .) .Release.Namespace .Values.service.port) -}}
+{{- end -}}
+{{- else if .Values.extraEnvFrom -}}
+{{- /* Empty, so that none of those sources can turn HTTPS on without the probes. */ -}}
+{{- $_ := set $env "ATLAS_TLS_CERT_FILE" "" -}}
+{{- $_ := set $env "ATLAS_TLS_KEY_FILE" "" -}}
 {{- end -}}
 {{- if or .Values.config.enabled .Values.config.existingConfigMap -}}
 {{- $_ := set $env "APP_CONFIG_DIR" .Values.config.mountPath -}}

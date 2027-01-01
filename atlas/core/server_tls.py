@@ -37,6 +37,14 @@ GRACEFUL_SHUTDOWN_SECONDS = 10
 _STARTED_WITH_TLS = "_ATLAS_SERVER_STARTED_WITH_TLS"
 
 
+def _load_certificate(cert_file: str, key_file: str) -> ssl.SSLContext:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.set_ciphers(TLS12_CIPHERS)
+    # The empty password keeps an encrypted key from prompting on a terminal.
+    context.load_cert_chain(cert_file, key_file, password="")
+    return context
+
+
 class CertificateReloader:
     """Serves the certificate currently in the files to each new connection.
 
@@ -77,10 +85,7 @@ class CertificateReloader:
             content = self._read()
             if content == self._seen:
                 return
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            context.set_ciphers(TLS12_CIPHERS)
-            # The empty password keeps an encrypted key from prompting on a terminal.
-            context.load_cert_chain(self._cert_file, self._key_file, password="")
+            context = _load_certificate(self._cert_file, self._key_file)
         except (OSError, ValueError) as exc:  # ssl.SSLError is an OSError
             logger.warning(
                 "Cannot load the changed TLS certificate, keeping the previous one: %s", type(exc).__name__
@@ -115,6 +120,14 @@ def run_web_server(app: Any, *, tls_cert_file: Optional[str], tls_key_file: Opti
     if not (tls_cert_file and tls_key_file):
         uvicorn.run(app, **options)
         return
+
+    try:
+        _load_certificate(tls_cert_file, tls_key_file)
+    except (OSError, ValueError) as exc:  # ssl.SSLError is an OSError
+        raise RuntimeError(
+            f"Cannot load the certificate in ATLAS_TLS_CERT_FILE ({tls_cert_file}) with the key in "
+            f"ATLAS_TLS_KEY_FILE ({tls_key_file}): {exc}"
+        ) from exc
 
     os.environ[_STARTED_WITH_TLS] = "1"
     options.update(
