@@ -253,16 +253,21 @@ def test_unusable_files_at_startup_name_the_settings(tmp_path, damage, options):
         server_tls.run_web_server("app", tls_cert_file=cert_file, tls_key_file=key_file, **options)
 
 
-def test_a_renewed_certificate_keeps_the_tls_settings(tmp_path):
+def test_a_renewed_certificate_keeps_the_tls_settings(monkeypatch, tmp_path):
     cert_file, key_file = _write_certificate(tmp_path, "first")
-    config = uvicorn.Config(
-        _app, ssl_certfile=cert_file, ssl_keyfile=key_file, ssl_ciphers=server_tls.TLS12_CIPHERS, log_config=None
-    )
-    config.load()
-    renewed = server_tls._load_certificate(cert_file, key_file)
+    monkeypatch.setattr(server_tls, "CERTIFICATE_CHECK_SECONDS", 0.0)
+    server = Mock(return_value=Mock(started=True))
+    monkeypatch.setattr(uvicorn, "Server", server)
+    server_tls.run_web_server(_app, tls_cert_file=cert_file, tls_key_file=key_file, log_config=None)
+    listening = server.call_args.args[0].ssl
+    _write_certificate(tmp_path, "second")
+    connection = Mock(context=listening)
+    listening.sni_callback(connection, None, listening)
+    renewed = connection.context
+    assert renewed is not listening
     for setting in ("minimum_version", "maximum_version", "options", "verify_mode", "verify_flags"):
-        assert getattr(renewed, setting) == getattr(config.ssl, setting), setting
-    assert renewed.get_ciphers() == config.ssl.get_ciphers()
+        assert getattr(renewed, setting) == getattr(listening, setting), setting
+    assert renewed.get_ciphers() == listening.get_ciphers()
 
 
 @pytest.mark.parametrize("workers, by_name", [("1", False), ("2", True)])

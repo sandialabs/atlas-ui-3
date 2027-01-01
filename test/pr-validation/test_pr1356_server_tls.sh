@@ -142,11 +142,11 @@ print_result $? "atlas-server serves HTTPS"
 stop_server
 start workers.log python -m atlas.server_cli --port "$PORT" --workers 2
 for _ in $(seq 60); do  # the port is open before the workers are ready
-    [ "$(status --cacert "$WORK/ca.crt" "https://localhost:$PORT/api/heartbeat")" = 200 ] && break
+    [ "$(grep -c 'Application startup complete' "$WORK/workers.log")" -ge 2 ] && break
     sleep 1
 done
-[ "$(status --cacert "$WORK/ca.crt" "https://localhost:$PORT/api/heartbeat")" = 200 ] \
-    && [ "$(grep -c 'Started server process' "$WORK/workers.log")" -ge 2 ]
+[ "$(grep -c 'Application startup complete' "$WORK/workers.log")" -ge 2 ] \
+    && [ "$(status --cacert "$WORK/ca.crt" "https://localhost:$PORT/api/heartbeat")" = 200 ]
 print_result $? "atlas-server --workers 2 serves HTTPS"
 stop_server
 

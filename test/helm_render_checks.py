@@ -665,10 +665,11 @@ def _server_tls() -> None:
     render_fails({**tls, "nginx.enabled": True}, "does not work with the bundled nginx")
     render_fails({"env.ATLAS_TLS_CERT_FILE": "/x"}, "Set tls.enabled and tls.secretName")
     route = {**tls, "openshift.route.enabled": True}
-    render_fails(route, "any other Route connects to ATLAS over plain HTTP")  # edge is the default
-    render_fails({**route, "openshift.route.tls.termination": ""}, "any other Route connects to ATLAS over plain HTTP")
-    for termination in ("reencrypt", "passthrough"):
-        render({**route, "openshift.route.tls.termination": termination})
+    needs_reencrypt = "tls.enabled needs openshift.route.tls.termination=reencrypt"
+    render_fails(route, needs_reencrypt)  # edge is the default
+    for termination in ("", "passthrough"):  # OpenShift refuses passthrough with the chart's path
+        render_fails({**route, "openshift.route.tls.termination": termination}, needs_reencrypt)
+    render({**route, "openshift.route.tls.termination": "reencrypt"})
 
 
 def main() -> int:
