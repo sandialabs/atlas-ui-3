@@ -36,6 +36,18 @@ logins in one pod. Only release tags can be compared. */ -}}
 {{- fail "More than one ATLAS replica needs a shared S3 endpoint: set env.S3_ENDPOINT (or an extraEnv S3_ENDPOINT). Without it ATLAS uses http://localhost:9000, which nothing in the pod serves." -}}
 {{- end -}}
 {{- end -}}
+{{- if and .Values.tls.enabled (not .Values.tls.secretName) -}}
+{{- fail "tls.enabled needs tls.secretName: an existing Secret with the certificate and its key." -}}
+{{- end -}}
+{{- if and .Values.tls.enabled .Values.nginx.enabled -}}
+{{- fail "tls.enabled does not work with the bundled nginx, which connects to ATLAS over plain HTTP. Turn one of them off." -}}
+{{- end -}}
+{{- if and .Values.tls.enabled .Values.openshift.route.enabled (ne ((.Values.openshift.route.tls | default dict).termination | default "") "reencrypt") -}}
+{{- fail "tls.enabled needs openshift.route.tls.termination=reencrypt. Also set destinationCACertificate, unless OpenShift's service CA issued the certificate." -}}
+{{- end -}}
+{{- if or (include "atlas.envSet" (dict "ctx" . "key" "ATLAS_TLS_CERT_FILE")) (include "atlas.envSet" (dict "ctx" . "key" "ATLAS_TLS_KEY_FILE")) -}}
+{{- fail "Set tls.enabled and tls.secretName instead of env.ATLAS_TLS_CERT_FILE / env.ATLAS_TLS_KEY_FILE: the probes must follow." -}}
+{{- end -}}
 {{- if and .Values.postgresql.enabled (or .Values.externalDatabase.url .Values.externalDatabase.existingSecret) -}}
 {{- fail "Set either postgresql.enabled or externalDatabase, not both." -}}
 {{- end -}}

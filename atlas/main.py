@@ -1525,6 +1525,8 @@ async def lifespan(app: FastAPI):
         validate_debug_configuration,
     )
     validate_debug_configuration(config.app_settings, resolve_bind_host())
+    from atlas.core.server_tls import require_https_server
+    require_https_server(config.app_settings.atlas_tls_cert_file)
     validate_capability_secret(config.app_settings.capability_token_secret)
 
     # CONFIG: Validate the MCP token encryption key at startup.
@@ -3706,7 +3708,7 @@ if static_dir.exists():
 if __name__ == "__main__":
     import os
 
-    import uvicorn
+    from atlas.core.server_tls import run_web_server
 
     # Use environment variable for host binding, default to localhost for security
     # Set ATLAS_HOST=0.0.0.0 in production environments where needed
@@ -3719,8 +3721,10 @@ if __name__ == "__main__":
     # bind so the lifespan guard resolves the same effective host.
     os.environ["ATLAS_HOST"] = host
 
-    uvicorn.run(
+    run_web_server(
         app,
+        tls_cert_file=config.app_settings.atlas_tls_cert_file,
+        tls_key_file=config.app_settings.atlas_tls_key_file,
         host=host,
         port=port,
         ws_ping_interval=config.app_settings.websocket_keepalive_interval_seconds,

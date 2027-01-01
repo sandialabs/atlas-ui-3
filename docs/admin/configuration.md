@@ -346,6 +346,37 @@ LLM_RETRY_MAX_WAIT_SECONDS=300
 - **Reverse proxies**: same consideration as `atlas_sleep` above -- a turn waiting out a backoff
   sends nothing over its WebSocket; keep proxy idle timeouts longer than the cap you configure.
 
+### HTTPS on the ATLAS Port
+
+ATLAS serves plain HTTP by default and expects a proxy in front to terminate
+HTTPS. To encrypt the hop between that proxy and ATLAS as well, give it a
+certificate:
+
+```bash
+# PEM certificate chain and its private key (not encrypted). Set both or neither.
+ATLAS_TLS_CERT_FILE=/etc/atlas/tls/tls.crt
+ATLAS_TLS_KEY_FILE=/etc/atlas/tls/tls.key
+```
+
+- The port then serves only HTTPS and WSS. Switch the proxy's upstream and any
+  health check to `https` at the same time. The certificate should name the host the
+  proxy connects to, and the proxy should trust its CA.
+- **Renewal**: when the files change, new connections get the new certificate
+  within about 10 seconds. Open connections, such as chats, are not interrupted. If the
+  new files cannot be loaded, ATLAS logs a warning and keeps the previous certificate.
+  `atlas-server --reload` and `--workers` need a restart instead.
+- ATLAS does not start with only one of the two set, or with files it cannot read. Nor
+  does it when started as `uvicorn main:app` (as `agent_start.sh` does), which does not use these
+  settings and would serve plain HTTP: use `python main.py` or `atlas-server`.
+- TLS 1.2 and 1.3, with forward-secret AEAD cipher suites only.
+- Bundled MCP servers that download files from ATLAS over
+  `CHATUI_BACKEND_BASE_URL` (default `http://127.0.0.1:8000`) need it set to an
+  `https` URL whose name is in the certificate. For a private CA, also set both
+  `REQUESTS_CA_BUNDLE` and `SSL_CERT_FILE` (the servers use different HTTP clients) to a
+  bundle with that CA and the public ones: it replaces the default bundle, for ATLAS's own
+  outgoing connections too. With `BACKEND_PUBLIC_URL` set, downloads go through that URL instead.
+- This does not replace the proxy: authentication, HSTS and public certificates stay there.
+
 ### WebSocket Keepalive
 
 The server pings every open chat WebSocket to keep intermediaries from idling

@@ -28,6 +28,7 @@ def _settings(key):
         mcp_token_encryption_key=key,
         debug_mode=False,
         capability_token_secret="",
+        atlas_tls_cert_file=None,
     )
 
 
@@ -39,6 +40,7 @@ def _full_settings(key):
         environment="development",
         allow_debug_non_loopback=False,
         capability_token_secret="",
+        atlas_tls_cert_file=None,
         feature_proxy_secret_enabled=False,
         proxy_secret=None,
         feature_globus_auth_enabled=False,

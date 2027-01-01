@@ -137,9 +137,16 @@ spec:
                 - python
                 - -c
                 - |
+                  {{- if .Values.tls.enabled }}
+                  import json, os, ssl, sys, urllib.request
+                  url = "https://127.0.0.1:%s/api/health" % os.environ.get("PORT", "8000")
+                  # Over loopback: the certificate names the Service.
+                  report = json.load(urllib.request.urlopen(url, timeout=4, context=ssl._create_unverified_context()))
+                  {{- else }}
                   import json, os, sys, urllib.request
                   url = "http://127.0.0.1:%s/api/health" % os.environ.get("PORT", "8000")
                   report = json.load(urllib.request.urlopen(url, timeout=4))
+                  {{- end }}
                   ok = report.get("status") == "healthy"
                   {{- if and $postgres $chatHistoryOn }}
                   ok = ok and report.get("checks", {}).get("chat_history") == "ok"
@@ -158,6 +165,9 @@ spec:
             httpGet:
               path: /api/heartbeat
               port: http
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             {{- end }}
             periodSeconds: {{ .Values.probes.startup.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds }}
@@ -166,6 +176,9 @@ spec:
             httpGet:
               path: {{ .Values.probes.readiness.path }}
               port: http
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
@@ -173,6 +186,9 @@ spec:
             httpGet:
               path: {{ .Values.probes.liveness.path }}
               port: http
+              {{- if .Values.tls.enabled }}
+              scheme: HTTPS
+              {{- end }}
             periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
@@ -200,6 +216,11 @@ spec:
               mountPath: {{ .Values.persistence.runtime.mountPath }}
             - name: logs
               mountPath: {{ .Values.persistence.logs.mountPath }}
+            {{- if .Values.tls.enabled }}
+            - name: server-tls
+              mountPath: {{ .Values.tls.mountPath }}
+              readOnly: true
+            {{- end }}
             {{- if or .Values.config.enabled .Values.config.existingConfigMap }}
             - name: config
               mountPath: {{ .Values.config.mountPath }}
@@ -225,6 +246,11 @@ spec:
           emptyDir:
             sizeLimit: {{ $.Values.persistence.emptyDirSizeLimit }}
           {{- end }}
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: server-tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
         {{- end }}
         {{- if .Values.config.existingConfigMap }}
         - name: config

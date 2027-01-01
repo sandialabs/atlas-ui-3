@@ -633,6 +633,45 @@ def _workspaces_without_chat_history() -> None:
                  "chat history or workspaces needs PostgreSQL")
 
 
+@check("tls: Secret mounted, probes and helm test over HTTPS, refused without a Secret, with nginx or through env")
+def _server_tls() -> None:
+    tls = {"tls.enabled": True, "tls.secretName": "atlas-server-tls"}
+    docs = render(tls)
+    assert_common(docs)
+    cm = env_configmap(docs)
+    assert cm["ATLAS_TLS_CERT_FILE"] == "/etc/atlas/tls/tls.crt" and cm["ATLAS_TLS_KEY_FILE"] == "/etc/atlas/tls/tls.key"
+    spec = api_deployment(docs)["spec"]["template"]["spec"]
+    atlas = spec["containers"][0]
+    assert {"name": "server-tls", "mountPath": "/etc/atlas/tls", "readOnly": True} in atlas["volumeMounts"]
+    assert {"name": "server-tls", "secret": {"secretName": "atlas-server-tls"}} in spec["volumes"]
+    for probe in ("readinessProbe", "livenessProbe"):
+        assert atlas[probe]["httpGet"]["scheme"] == "HTTPS"
+    assert "https://127.0.0.1" in atlas["startupProbe"]["exec"]["command"][-1]
+    relaxed = api_deployment(render({**tls, "probes.startup.strict": False}))["spec"]["template"]["spec"]["containers"][0]
+    assert relaxed["startupProbe"]["httpGet"]["scheme"] == "HTTPS"
+    test_pod = next(d for d in docs if d["kind"] == "Pod")
+    assert f'"https://{FULL}:8000"' in test_pod["spec"]["containers"][0]["command"][-1]
+    assert cm["CHATUI_BACKEND_BASE_URL"].startswith(f"https://{FULL}.") and cm["CHATUI_BACKEND_BASE_URL"].endswith(".svc:8000")
+    own = env_configmap(render({**tls, "env.CHATUI_BACKEND_BASE_URL": "https://files.example.com"}))
+    assert own["CHATUI_BACKEND_BASE_URL"] == "https://files.example.com"
+    # Off: nothing of it is rendered.
+    plain = render()
+    assert not {"ATLAS_TLS_CERT_FILE", "CHATUI_BACKEND_BASE_URL"} & set(env_configmap(plain))
+    # ... except to override an extraEnvFrom source (the ConfigMap comes last), which the probes would not follow.
+    cm = env_configmap(render({"extraEnvFrom[0].secretRef.name": "site-env"}))
+    assert cm["ATLAS_TLS_CERT_FILE"] == "" and cm["ATLAS_TLS_KEY_FILE"] == ""
+    assert "scheme" not in api_deployment(plain)["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]["httpGet"]
+    render_fails({"tls.enabled": True}, "tls.enabled needs tls.secretName")
+    render_fails({**tls, "nginx.enabled": True}, "does not work with the bundled nginx")
+    render_fails({"env.ATLAS_TLS_CERT_FILE": "/x"}, "Set tls.enabled and tls.secretName")
+    route = {**tls, "openshift.route.enabled": True}
+    needs_reencrypt = "tls.enabled needs openshift.route.tls.termination=reencrypt"
+    render_fails(route, needs_reencrypt)  # edge is the default
+    for termination in ("", "passthrough"):  # OpenShift refuses passthrough with the chart's path
+        render_fails({**route, "openshift.route.tls.termination": termination}, needs_reencrypt)
+    render({**route, "openshift.route.tls.termination": "reencrypt"})
+
+
 def main() -> int:
     total = len(results)
     failed = [r for r in results if not r[1]]

@@ -118,6 +118,19 @@ probes:
     timeoutSeconds: 5
     failureThreshold: 3
 
+# Serve HTTPS instead of plain HTTP on the ATLAS port, to encrypt the hop from
+# the ingress controller or router. Probes follow. Tell the ingress to use HTTPS
+# towards ATLAS too (for example
+# nginx.ingress.kubernetes.io/backend-protocol: "HTTPS", or a reencrypt Route).
+tls:
+  enabled: false
+  # -- Existing Secret with the certificate (cert-manager's layout). Name the
+  # Service in the certificate. A renewed one is used without a restart.
+  secretName: ""
+  certKey: tls.crt
+  keyKey: tls.key
+  mountPath: /etc/atlas/tls
+
 nodeSelector: {}
 tolerations: []
 affinity: {}
@@ -529,6 +542,7 @@ tests:
 # Set by the chart, not here:
 #   ATLAS_HOST, PORT                   -- 0.0.0.0 / service.port
 #   APP_CONFIG_DIR                     -- config.mountPath
+#   ATLAS_TLS_CERT_FILE, ATLAS_TLS_KEY_FILE -- tls
 #   CHAT_HISTORY_DB_URL (+ DB_PASSWORD) -- postgresql / externalDatabase
 #   REDIS_URL, SESSION_REPOSITORY_TYPE -- redis / externalRedis
 #   BACKEND_PUBLIC_URL (and the OIDC redirect URIs when OIDC is on) -- publicUrl,

@@ -27,6 +27,8 @@ def _settings(**overrides):
         "capability_token_secret": "a" * 32,
         "websocket_keepalive_interval_seconds": 20,
         "websocket_keepalive_timeout_seconds": 90,
+        "atlas_tls_cert_file": None,
+        "atlas_tls_key_file": None,
     }
     return SimpleNamespace(**(values | overrides))
 

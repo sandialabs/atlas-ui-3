@@ -110,7 +110,7 @@ in an overlay of your own.
   and a PDB with `maxUnavailable: 1`. Before uvicorn gets SIGTERM, a 10s
   `preStop` sleep lets endpoint removal reach the Service and ingress. Uvicorn
   then closes WebSockets with code 1012, and browsers reconnect and resume on
-  another replica. `terminationGracePeriodSeconds` is 60. Runs are not drained: a run in flight on a pod being replaced is recorded as failed (`replica_shutdown`) and its unsaved turn is lost. uvicorn has no `timeout_graceful_shutdown`, so a connection that stays open can hold the pod until the grace period ends.
+  another replica. `terminationGracePeriodSeconds` is 60. Runs are not drained: a run in flight on a pod being replaced is recorded as failed (`replica_shutdown`) and its unsaved turn is lost. uvicorn has no `timeout_graceful_shutdown` here (ATLAS sets 10s only when it serves HTTPS itself), so a connection that stays open can hold the pod until the grace period ends.
 - **Security.** The pods run non-root under the `RuntimeDefault` seccomp
   profile, with no privilege escalation, all capabilities dropped and no
   service-account token. The API pins no UID, so OpenShift can assign one;
