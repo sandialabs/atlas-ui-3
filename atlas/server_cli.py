@@ -92,8 +92,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run_server(args: argparse.Namespace) -> int:
     """Run the Atlas server with the given arguments."""
-    import uvicorn
-
     # Determine host and port
     host = args.host if args.host is not None else os.getenv("ATLAS_HOST", "127.0.0.1")
     port = args.port if args.port is not None else int(os.getenv("PORT", "8000"))
@@ -102,6 +100,7 @@ def run_server(args: argparse.Namespace) -> int:
 
     # Import the FastAPI app
     from atlas.core.security_config import validate_debug_configuration
+    from atlas.core.server_tls import run_web_server
     from atlas.main import app
     from atlas.modules.config import config_manager
 
@@ -109,11 +108,15 @@ def run_server(args: argparse.Namespace) -> int:
     print(f"Starting Atlas server on {host}:{port}")
     ws_keepalive_interval = config_manager.app_settings.websocket_keepalive_interval_seconds
     ws_keepalive_timeout = config_manager.app_settings.websocket_keepalive_timeout_seconds
+    tls_cert_file = config_manager.app_settings.atlas_tls_cert_file
+    tls_key_file = config_manager.app_settings.atlas_tls_key_file
 
     if args.reload:
         print("Warning: --reload is enabled. This is not recommended for production.")
-        uvicorn.run(
+        run_web_server(
             "atlas.main:app",
+            tls_cert_file=tls_cert_file,
+            tls_key_file=tls_key_file,
             host=host,
             port=port,
             reload=True,
@@ -122,8 +125,10 @@ def run_server(args: argparse.Namespace) -> int:
             ws_ping_timeout=ws_keepalive_timeout,
         )
     else:
-        uvicorn.run(
+        run_web_server(
             app,
+            tls_cert_file=tls_cert_file,
+            tls_key_file=tls_key_file,
             host=host,
             port=port,
             workers=args.workers,

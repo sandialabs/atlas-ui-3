@@ -100,6 +100,7 @@ ENV VIRTUAL_ENV=/app/.venv \
 USER 10001:10001
 WORKDIR /app/atlas
 EXPOSE 8000
+# Over loopback, so the certificate (ATLAS_TLS_CERT_FILE) is not checked: it names the service.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8000') + '/api/heartbeat', timeout=4).close()"]
+    CMD ["python", "-c", "import os, urllib.request, ssl; urllib.request.urlopen(('https' if os.environ.get('ATLAS_TLS_CERT_FILE') else 'http') + '://127.0.0.1:' + os.environ.get('PORT', '8000') + '/api/heartbeat', timeout=4, context=ssl._create_unverified_context()).close()"]
 CMD ["python", "main.py"]

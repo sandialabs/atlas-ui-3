@@ -14,7 +14,7 @@ ATLAS URL: {{ $url }}
 No ingress, route or publicUrl is configured. To try it locally:
 
   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "atlas.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
-  curl http://127.0.0.1:{{ .Values.service.port }}/api/health
+  curl {{ ternary "--insecure https" "http" .Values.tls.enabled }}://127.0.0.1:{{ .Values.service.port }}/api/health
 {{- end }}
 
 Run the release test:  helm test {{ .Release.Name }} -n {{ .Release.Namespace }}

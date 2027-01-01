@@ -533,6 +533,20 @@ class AppSettings(BaseSettings):
         ),
         validation_alias="MCP_USER_CLIENT_CLOSE_TIMEOUT_SECONDS",
     )
+    atlas_tls_cert_file: Optional[str] = Field(
+        default=None,
+        description=(
+            "PEM certificate chain to serve HTTPS with on the ATLAS port; needs "
+            "ATLAS_TLS_KEY_FILE. A changed file is used for new connections "
+            "without a restart. Unset: plain HTTP"
+        ),
+        validation_alias="ATLAS_TLS_CERT_FILE",
+    )
+    atlas_tls_key_file: Optional[str] = Field(
+        default=None,
+        description="PEM private key (not encrypted) of ATLAS_TLS_CERT_FILE",
+        validation_alias="ATLAS_TLS_KEY_FILE",
+    )
     websocket_keepalive_interval_seconds: int = Field(
         default=15,
         gt=0,
@@ -1695,6 +1709,13 @@ class AppSettings(BaseSettings):
         validation_alias="CAPTURE_USER_SALT",
         description="Salt for pseudonymizing user identifiers in capture records.",
     )
+
+    @model_validator(mode='after')
+    def require_both_tls_files(self):
+        """Refuse half a TLS configuration, which would silently serve plain HTTP."""
+        if bool(self.atlas_tls_cert_file) != bool(self.atlas_tls_key_file):
+            raise ValueError("Set both ATLAS_TLS_CERT_FILE and ATLAS_TLS_KEY_FILE, or neither")
+        return self
 
     @model_validator(mode='after')
     def assemble_chat_history_db_url(self):

@@ -255,6 +255,26 @@ The image tag defaults to the chart's `appVersion`, which the release workflow
 (`scripts/release_bump.py apply`) sets to each released ATLAS version. The
 chart's own `version` changes only when the chart does.
 
+## HTTPS between the ingress and ATLAS
+
+By default the pods serve plain HTTP behind the ingress controller or router. To
+encrypt that hop too, put a certificate for the Service name
+(`<release>-atlas.<namespace>.svc`, for example from cert-manager) in a Secret:
+
+```yaml
+tls:
+  enabled: true
+  secretName: atlas-server-tls   # keys tls.crt and tls.key
+```
+
+The port then serves only HTTPS, and the probes and `helm test` follow. Kubernetes updates the
+mounted files after a renewal, and ATLAS uses them for new connections without a
+restart. Tell the ingress controller to use HTTPS towards the Service, with its own
+annotation (ingress-nginx: `nginx.ingress.kubernetes.io/backend-protocol: "HTTPS"`), or
+use a Route with `tls.termination: reencrypt` and `destinationCACertificate`. The
+bundled nginx does not support this. See
+[HTTPS on the ATLAS Port](configuration.md#https-on-the-atlas-port).
+
 ## OpenShift
 
 Set `openshift.enabled=true`: the ATLAS pods never pin a UID, and the bundled

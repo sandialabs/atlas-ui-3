@@ -25,10 +25,12 @@ spec:
         - python
         - -c
         - |
-          import json, urllib.request
-          base = "http://{{ include "atlas.fullname" . }}:{{ .Values.service.port }}"
+          import json, ssl, urllib.request
+          # The CA is not known here; the ingress controller is what checks the certificate.
+          context = ssl._create_unverified_context()
+          base = "{{ ternary "https" "http" .Values.tls.enabled }}://{{ include "atlas.fullname" . }}:{{ .Values.service.port }}"
           for path in ("/api/heartbeat", "/api/health"):
-              with urllib.request.urlopen(base + path, timeout=10) as r:
+              with urllib.request.urlopen(base + path, timeout=10, context=context) as r:
                   body = r.read().decode()
                   print(path, r.status, body[:300])
           # /api/health answers 200 even when degraded: read its status.

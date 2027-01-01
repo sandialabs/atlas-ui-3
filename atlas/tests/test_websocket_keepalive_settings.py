@@ -69,6 +69,8 @@ def test_server_cli_passes_interval_and_timeout_separately(monkeypatch, reload):
         capability_token_secret="a" * 32,
         websocket_keepalive_interval_seconds=11,
         websocket_keepalive_timeout_seconds=77,
+        atlas_tls_cert_file=None,
+        atlas_tls_key_file=None,
     )
     monkeypatch.setitem(sys.modules, "atlas.main", SimpleNamespace(app=object()))
     monkeypatch.setattr(type(config_manager), "app_settings", property(lambda self: settings))

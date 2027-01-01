@@ -7,6 +7,10 @@
 {{- /* Chart-managed settings. */ -}}
 {{- $_ := set $env "ATLAS_HOST" "0.0.0.0" -}}
 {{- $_ := set $env "PORT" (toString .Values.service.port) -}}
+{{- if .Values.tls.enabled -}}
+{{- $_ := set $env "ATLAS_TLS_CERT_FILE" (printf "%s/%s" .Values.tls.mountPath .Values.tls.certKey) -}}
+{{- $_ := set $env "ATLAS_TLS_KEY_FILE" (printf "%s/%s" .Values.tls.mountPath .Values.tls.keyKey) -}}
+{{- end -}}
 {{- if or .Values.config.enabled .Values.config.existingConfigMap -}}
 {{- $_ := set $env "APP_CONFIG_DIR" .Values.config.mountPath -}}
 {{- end -}}
