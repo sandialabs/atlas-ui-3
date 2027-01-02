@@ -157,7 +157,9 @@ class AppFactory:
         self.workspace_repository = None
         self.user_settings_repository = None
         self.prompt_library_service = None
+        self.tool_approval_repository = None
         self._init_persistent_storage()
+        self._configure_tool_approval_store()
 
         logger.info("AppFactory initialized")
 
@@ -165,8 +167,8 @@ class AppFactory:
         """Initialize the persistent database and its repositories (issues #992, #1306).
 
         The database comes up when any feature that stores data in it is on:
-        chat history, workspaces or user settings sync. Workspace and user
-        settings repositories are always created with it; the conversation,
+        chat history, workspaces or user settings sync. Workspace, user
+        settings and tool approval repositories are always created with it; the conversation,
         user-prompt and prompt-library services only when chat history itself
         is enabled, so conversations are never persisted merely because
         workspaces are.
@@ -192,6 +194,7 @@ class AppFactory:
                 ConversationRepository,
                 PoolSettings,
                 PromptLibraryRepository,
+                ToolApprovalRepository,
                 UserPromptRepository,
                 UserSettingsRepository,
                 WorkspaceRepository,
@@ -205,6 +208,7 @@ class AppFactory:
             session_factory = get_session_factory()
             self.workspace_repository = WorkspaceRepository(session_factory)
             self.user_settings_repository = UserSettingsRepository(session_factory)
+            self.tool_approval_repository = ToolApprovalRepository(session_factory)
             if history_on:
                 self.conversation_repository = ConversationRepository(session_factory)
                 self.user_prompt_repository = UserPromptRepository(session_factory)
@@ -221,6 +225,7 @@ class AppFactory:
             self.user_prompt_repository = None
             self.workspace_repository = None
             self.user_settings_repository = None
+            self.tool_approval_repository = None
             self.prompt_library_service = None
             self.startup_outcomes["chat_history"] = "failed" if history_on else "disabled"
             self.startup_outcomes["user_data"] = "failed" if user_data_on else "disabled"
@@ -236,6 +241,34 @@ class AppFactory:
                 self.startup_outcomes["chat_history"],
                 self.startup_outcomes["user_data"],
             )
+
+    def _configure_tool_approval_store(self) -> None:
+        """Choose where Always allow approvals live (issue #1310).
+
+        The database when there is one. Without a database, memory is right
+        only for a single server: with Redis configured there may be replicas
+        a removal would not reach, and a database that failed to start may
+        hold approvals nobody can read or remove. Both leave no store, so
+        every tool asks and Always allow is not offered.
+        """
+        from atlas.application.chat.always_allow import (
+            DatabaseToolApprovalStore,
+            MemoryToolApprovalStore,
+            set_tool_approval_store,
+        )
+
+        if self.tool_approval_repository is not None:
+            store = DatabaseToolApprovalStore(self.tool_approval_repository)
+        elif self.redis is None and not self.config_manager.app_settings.persistent_user_data_enabled:
+            store = MemoryToolApprovalStore()
+        else:
+            store = None
+            logger.warning(
+                "Always allow is not offered on tool approvals: it needs the "
+                "persistent database (chat history or workspaces) when Redis "
+                "is configured or a database was asked for."
+            )
+        set_tool_approval_store(store)
 
     def _init_prompt_library(self, library_repository) -> None:
         """Team prompt library (issue #1169): shares the chat-history database.

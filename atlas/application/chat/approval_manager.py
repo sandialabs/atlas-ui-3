@@ -61,6 +61,9 @@ class ToolApprovalRequest:
         self.invocation_id = invocation_id
         self.run_id = run_id
         self.storage_key: Optional[str] = None
+        # The definition an Always allow answer would approve (issue #1310).
+        # None when the request does not offer it.
+        self.definition_fingerprint: Optional[str] = None
         self.future: asyncio.Future = asyncio.Future()
 
     async def wait_for_response(self, timeout: Optional[float] = 300.0) -> Dict[str, Any]:

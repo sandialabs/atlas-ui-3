@@ -104,6 +104,8 @@ const TOOL_APPROVAL_PERSISTED_FIELDS = [
   // launched child). Without it a reloaded pending row would be answered
   // by the browser's own auto-approve.
   'auto_approvable',
+  'can_always_allow',
+  'asking_again',
   'status',
   'auto_approved',
   'rejection_reason',

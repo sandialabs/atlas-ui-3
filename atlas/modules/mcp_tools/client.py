@@ -2,8 +2,8 @@
 
 ``MCPToolManager`` is assembled from focused mixins defined in the sibling
 ``mcp_*`` modules (routing, connection, user-client cache, discovery, result
-processing, execution). This module keeps the public class, its constructor,
-and configuration (re)loading.
+processing, execution, live tool definitions). This module keeps the public
+class, its constructor, and configuration (re)loading.
 
 The third-party/config imports (``Client``, ``StreamableHttpTransport``,
 ``config_manager``) live here so that the mixin modules can reference them via
@@ -37,6 +37,7 @@ from atlas.modules.mcp_tools.mcp_routing import (
     RoutingMixin,
     _ElicitationRoutingContext,
 )
+from atlas.modules.mcp_tools.mcp_tool_definition import ToolDefinitionMixin
 from atlas.modules.mcp_tools.mcp_user_client_cache import (
     _DEFAULT_USER_CLIENT_CACHE_IDLE_TTL_SECONDS,
     _DEFAULT_USER_CLIENT_CACHE_IN_USE_WINDOW_SECONDS,
@@ -118,6 +119,7 @@ class MCPToolManager(
     UserDiscoveryMixin,
     ResultProcessorMixin,
     ExecutionMixin,
+    ToolDefinitionMixin,
 ):
     """Manager for MCP servers and their tools.
 

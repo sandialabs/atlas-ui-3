@@ -11,11 +11,13 @@ from .models import (
     PromptLibraryPromptRecord,
     PromptLibraryVersionRecord,
     TagRecord,
+    ToolApprovalRecord,
     UserPromptRecord,
     UserSettingsRecord,
     UserWorkspaceRecord,
 )
 from .prompt_library_repository import PromptLibraryRepository
+from .tool_approval_repository import ToolApprovalRepository
 from .user_prompt_repository import UserPromptRepository
 from .user_settings_repository import SettingsVersionConflict, UserSettingsRepository
 from .workspace_repository import WorkspaceRepository
@@ -27,6 +29,7 @@ __all__ = [
     "init_database",
     "ConversationRepository",
     "PromptLibraryRepository",
+    "ToolApprovalRepository",
     "UserPromptRepository",
     "UserSettingsRepository",
     "SettingsVersionConflict",
@@ -39,6 +42,7 @@ __all__ = [
     "PromptLibraryPromptRecord",
     "PromptLibraryVersionRecord",
     "TagRecord",
+    "ToolApprovalRecord",
     "UserPromptRecord",
     "UserSettingsRecord",
     "UserWorkspaceRecord",

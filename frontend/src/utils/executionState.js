@@ -187,6 +187,8 @@ function approvalRow(request) {
     allow_edit: request.allow_edit !== false,
     admin_required: !!request.admin_required,
     auto_approvable: request.auto_approvable !== false,
+    can_always_allow: request.can_always_allow,
+    asking_again: request.asking_again,
     status: 'pending',
     timestamp: new Date().toISOString(),
   }

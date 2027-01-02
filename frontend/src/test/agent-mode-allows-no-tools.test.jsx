@@ -214,6 +214,21 @@ describe('auto-approve is announced when the socket connects', () => {
     })
   })
 
+  it('never sends a tool list a browser still has stored (#1310)', async () => {
+    // Always allow lives on the server. A device that kept a list from
+    // anywhere must have no frame that could put a removed tool back.
+    h.connected = true
+    h.settingsLoaded = true
+    h.latest = { autoApproveTools: false, autoApproveToolNames: ['docs_search'] }
+    const { result } = renderChat()
+    await waitFor(() => {
+      expect(h.sendMessage).toHaveBeenCalledWith({ type: 'auto_approve_tools', enabled: false })
+    })
+    act(() => { result.current.sendChatMessage('do a task') })
+    expect(h.sendMessage.mock.calls.some((call) => call[0]?.type === 'chat')).toBe(true)
+    expect(JSON.stringify(h.sendMessage.mock.calls)).not.toContain('docs_search')
+  })
+
   it('forwards a change another tab made on this socket', async () => {
     h.connected = true
     h.settingsLoaded = true

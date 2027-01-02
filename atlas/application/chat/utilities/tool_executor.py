@@ -12,9 +12,11 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from atlas.core.capabilities import create_download_url
 from atlas.core.log_sanitizer import sanitize_for_logging
+from atlas.core.metrics_logger import log_metric
 from atlas.domain.chat.citation_register import CITATION_REGISTER_KEY
 from atlas.domain.errors import ToolError
 from atlas.domain.messages.models import ToolCall, ToolResult
+from atlas.domain.tool_auto_approval import AUTO_APPROVED_BY_SWITCH, AUTO_APPROVED_BY_TOOL
 from atlas.hooks import HookEvent, get_hook_manager
 from atlas.modules.llm.tool_call_guard import repair_structural_json
 from atlas.modules.mcp_tools.atlas_server import (
@@ -28,6 +30,7 @@ from atlas.modules.mcp_tools.mcp_discovery import UNSCOPED
 from atlas.modules.mcp_tools.sleep_tool import TURN_BUDGET_KEY
 from atlas.modules.mcp_tools.token_storage import AuthenticationRequiredException
 
+from ..always_allow import NOT_COVERED, check_always_allow
 from ..approval_manager import get_approval_manager, resolve_approval_timeout
 from ..runs.execution_state import (
     approval_storage_key,
@@ -771,18 +774,40 @@ async def execute_single_tool(
                 and not _hook_forced_approval
                 and user_switch_covers_turn()
             )
-            if (
-                needs_approval
-                and user_auto_approvable
-                and server_auto_approves_user_tool(session_context)
-            ):
+            always_allow = NOT_COVERED
+            auto_approval_source = None
+            if needs_approval and user_auto_approvable:
+                if not server_auto_approves_user_tool(session_context):
+                    # The user's saved approval of this one tool, compared
+                    # with the tool's live definition (issue #1310).
+                    always_allow = await check_always_allow(
+                        tool_call.function.name, session_context, tool_manager
+                    )
+                # The switch is read again: that check can take seconds.
+                if server_auto_approves_user_tool(session_context):
+                    auto_approval_source = AUTO_APPROVED_BY_SWITCH
+                elif always_allow.covered:
+                    auto_approval_source = AUTO_APPROVED_BY_TOOL
+            if auto_approval_source is not None:
+                # `source` says which choice answered: the switch, or this
+                # tool set to Always allow. A call the open page answers
+                # because the server had not yet seen the switch comes back
+                # as an ordinary approval response and is not counted here.
                 logger.info(
                     "Tool %s auto-approved on the server for user %s "
-                    "(run_id=%s, conversation_id=%s); no client is required",
+                    "(source=%s, run_id=%s, conversation_id=%s); no client is required",
                     sanitize_for_logging(tool_call.function.name),
                     sanitize_for_logging(session_context.get("user_email") or ""),
+                    auto_approval_source,
                     sanitize_for_logging(identity.get("run_id") or ""),
                     sanitize_for_logging(session_context.get("conversation_id") or ""),
+                )
+                set_attrs(span, {"auto_approval_source": auto_approval_source})
+                log_metric(
+                    "tool_auto_approved",
+                    session_context.get("user_email"),
+                    tool_name=tool_call.function.name,
+                    source=auto_approval_source,
                 )
                 needs_approval = False
 
@@ -805,6 +830,7 @@ async def execute_single_tool(
                     invocation_id=identity.get("invocation_id"),
                     run_id=identity.get("run_id"),
                 )
+                request.definition_fingerprint = always_allow.fingerprint
 
                 # Send the approval request and wait for the answer. Both exits unwind
                 # through the finally: cancellation (user Stop, or the run
@@ -829,6 +855,15 @@ async def execute_single_tool(
                             # not answer this request: an admin-required
                             # tool, a hook escalation, or a launched child.
                             "auto_approvable": user_auto_approvable,
+                            # Whether an Always allow answer can be kept: the
+                            # definition was read and there is a store.
+                            "can_always_allow": always_allow.can_offer,
+                            # What that answer would approve. For the replica
+                            # that takes it, which reads it from the shared
+                            # copy of this request, not from the page.
+                            "definition_fingerprint": always_allow.fingerprint,
+                            # Why a tool the user had allowed asks again.
+                            "asking_again": always_allow.asking_again,
                         })
 
                     try:

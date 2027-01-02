@@ -41,7 +41,7 @@ import { resolveTurnDataSources } from '../utils/ragSources'
 import { SEARCH_TOOL, ATLAS_SERVER, CANVAS_TOOL, migrateToolName } from '../constants/atlasTools'
 import { isKnownUser } from '../utils/userStorage'
 import { normalizeSaveMode } from '../utils/saveModeConfig'
-import { clientMayAutoApprove } from '../utils/toolApproval'
+import { ALWAYS_ALLOW_CHANGED_EVENT, alwaysAllowNotSavedText, clientMayAutoApprove } from '../utils/toolApproval'
 import {
 	enqueueElicitation as enqueueElicitationRequest,
 	settleElicitation as settleElicitationRequest,
@@ -1158,6 +1158,11 @@ export const ChatProvider = ({ children }) => {
 			retrySteer: (errorFrame) => {
 				const frame = takeSteerRetry(steerRetryRef.current, errorFrame)
 				return !!frame && !!sendMessageRef.current && !!sendMessageRef.current(frame)
+			},
+			// An Always allow answer was kept, or not (#1310).
+			onAlwaysAllowResult: (data) => {
+				if (data?.saved) window.dispatchEvent(new Event(ALWAYS_ALLOW_CHANGED_EVENT))
+				else toast.info(alwaysAllowNotSavedText(data))
 			},
 			onRunStatus: (data) => {
 				if (data?.type === 'run_started' && !activeConversationIdRef.current) {
