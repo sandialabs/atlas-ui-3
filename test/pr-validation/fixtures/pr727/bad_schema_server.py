@@ -1,42 +1,54 @@
-"""Stdio MCP server with two tools whose inputSchema is unusable and one that is fine."""
-import asyncio
+"""Stdio MCP server with two tools whose inputSchema is unusable and one that is fine.
 
-import mcp.types as t
-from mcp.server.lowlevel import Server
-from mcp.server.stdio import stdio_server
+Written as raw JSON-RPC rather than with the Python SDK: SDK v2 refuses to
+serialize a non-object inputSchema, so an SDK server cannot stand in for a
+server written against another SDK (or an older one) that sends one.
+"""
+import json
+import sys
 
-server = Server("docs")
-
-
-@server.list_tools()
-async def list_tools():
-    return [
-        t.Tool(
-            name="lookup",
-            description="Look up a document by title.",
-            inputSchema={"type": "string", "description": "the document title"},
-        ),
-        t.Tool(
-            name="search",
-            description="Search the documents.",
-            inputSchema={"type": "object", "properties": ["query"]},
-        ),
-        t.Tool(
-            name="healthy",
-            description="A correctly specified tool.",
-            inputSchema={"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
-        ),
-    ]
+TOOLS = [
+    {
+        "name": "lookup",
+        "description": "Look up a document by title.",
+        "inputSchema": {"type": "string", "description": "the document title"},
+    },
+    {
+        "name": "search",
+        "description": "Search the documents.",
+        "inputSchema": {"type": "object", "properties": ["query"]},
+    },
+    {
+        "name": "healthy",
+        "description": "A correctly specified tool.",
+        "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    },
+]
 
 
-@server.call_tool()
-async def call_tool(name, arguments):
-    return [t.TextContent(type="text", text="ok")]
+def reply(request_id, result=None, error=None):
+    message = {"jsonrpc": "2.0", "id": request_id}
+    message.update({"error": error} if error else {"result": result})
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
 
 
-async def main():
-    async with stdio_server() as (read, write):
-        await server.run(read, write, server.create_initialization_options())
-
-
-asyncio.run(main())
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue  # a notification
+    method, params = request.get("method"), request.get("params") or {}
+    if method == "initialize":
+        reply(request["id"], {
+            "protocolVersion": params.get("protocolVersion"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "docs", "version": "1.0.0"},
+        })
+    elif method == "tools/list":
+        reply(request["id"], {"tools": TOOLS})
+    elif method == "tools/call":
+        reply(request["id"], {"content": [{"type": "text", "text": "ok"}]})
+    elif method == "ping":
+        reply(request["id"], {})
+    else:
+        reply(request["id"], error={"code": -32601, "message": f"Method not found: {method}"})
